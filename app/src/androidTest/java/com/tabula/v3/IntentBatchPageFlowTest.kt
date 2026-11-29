@@ -788,12 +788,31 @@ class IntentBatchPageFlowTest {
             val extraRowsArg = InstrumentationRegistry.getArguments().getString("mediaBenchExtraRows")
             val extraRows = extraRowsArg?.toIntOrNull() ?: if (extraRowsArg == null) 0 else error("Invalid mediaBenchExtraRows: $extraRowsArg")
             require(extraRows >= 0) { "mediaBenchExtraRows must be non-negative" }
-            val extraUris = (0 until extraRows).map { index ->
-                insertCouponScreenshot(
-                    "media-bench-$fixtureId-$index.png",
-                    relativePath = "DCIM/MediaBench-$fixtureId/"
-                )
-            }.toSet()
+            val extraUris = mutableSetOf<Uri>()
+            if (extraRows > 0) {
+                val image = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+                try {
+                    repeat(extraRows) { index ->
+                        val uri = requireNotNull(ctx.contentResolver.insert(
+                            MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+                            ContentValues().apply {
+                                put(MediaStore.MediaColumns.DISPLAY_NAME, "media-bench-$fixtureId-$index.png")
+                                put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
+                                put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/MediaBench-$fixtureId/")
+                            }
+                        )) { "Background fixture $index insert failed" }
+                        inserted += uri
+                        requireNotNull(ctx.contentResolver.openOutputStream(uri)).use { stream ->
+                            check(image.compress(Bitmap.CompressFormat.PNG, 100, stream)) {
+                                "Background fixture $index PNG write failed"
+                            }
+                        }
+                        extraUris += uri
+                    }
+                } finally {
+                    image.recycle()
+                }
+            }
             if (extraRowsArg != null) {
                 val deadline = now() + 25000
                 var indexed = 0
