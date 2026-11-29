@@ -95,14 +95,14 @@ class IntentBatchPageFlowTest {
      * 不能等「本地识别」：它同时是进行中文案（「正在本地识别文字…」）和
      * 完成状态行（「本地识别 N 张，用时 … ms」）的前缀，一出现就返回会读到中间态
      * （第 4 轮实测：断言时页面还是「正在本地识别文字…」）。
-     * 判据改为页脚出现（「本轮：推荐 …」），那只在 assemble 之后才渲染。
+     * 候选数量标题只在分析完成且确有候选时出现。
      */
     private fun waitForAnalysisSettled(timeout: Long = 180000) {
         val deadline = now() + timeout
         while (now() < deadline) {
             val texts = screenTexts()
             val analyzing = texts.any { it.contains("正在本地识别文字") }
-            val settled = texts.any { it.contains("本轮：推荐") } ||
+            val settled = texts.any { it.contains("候选 ") } ||
                 texts.any { it.contains("没有找到足够明确的候选") }
             if (!analyzing && settled) return
             android.os.SystemClock.sleep(250)
@@ -467,7 +467,7 @@ class IntentBatchPageFlowTest {
         assertTrue("「按整理目的凑一批」列表项必须可点", opened)
         val deadline = now() + 30000
         while (now() < deadline) {
-            if (screenTexts().any { it.contains("只排序，不会自动删除；仍由你决定保留或移入回收站") }) return
+            if (screenTexts().any { it.contains("只排序，处理由你确认") }) return
             android.os.SystemClock.sleep(250)
         }
         error("没能进入凑一批页（屏幕：${screenTexts()}）")
@@ -617,7 +617,7 @@ class IntentBatchPageFlowTest {
             while (!oldReturned.get() && now() < returnedDeadline) android.os.SystemClock.sleep(50)
             assertTrue("旧识别必须实际返回", oldReturned.get())
             android.os.SystemClock.sleep(1500)
-            assertTrue("旧结果返回后新批次仍应完成", screenTexts().any { it.contains("本轮：推荐") || it.contains("没有找到足够明确的候选") })
+            assertTrue("旧结果返回后新批次仍应完成", screenTexts().any { it.startsWith("候选 ") || it.contains("没有找到足够明确的候选") })
             val oldKey = "intent_verdict_external_primary|${android.content.ContentUris.parseId(old)}"
             assertFalse("旧来源的迟到结果不得写缓存", ctx.getSharedPreferences("tabula_intent_verdicts", android.content.Context.MODE_PRIVATE).contains(oldKey))
         } finally {
@@ -733,11 +733,10 @@ class IntentBatchPageFlowTest {
             "未配置 Key 时必须明确说明（屏幕：$texts）",
             texts.any { it.contains("未配置 Key") } || texts.any { it.contains("未提供文字辅助") }
         )
-        // 默认关闭：不出现「已启用」这类反向文案
-        assertFalse(
-            "文字辅助默认必须关闭（屏幕：$texts）",
-            texts.any { it.contains("文字辅助已启用") }
-        )
+        val toggle = requireNotNull(find("本批次文字辅助"))
+        assertTrue("应暴露开关状态", toggle.isCheckable)
+        assertFalse("没有 Key 时开关应禁用", toggle.isEnabled)
+        assertFalse("开关应默认关闭", toggle.isChecked)
     }
 
     @Test
@@ -859,7 +858,7 @@ class IntentBatchPageFlowTest {
 
             val undo = bounds("撤销")
             val retain = bounds("长期保留")
-            val confirm = bounds("选择照片后可移入回收站")
+            val confirm = bounds("移入回收站")
             assertTrue("恢复说明应可见", !bounds("可在回收站恢复").isEmpty)
             assertTrue("撤销提示要位于两个底部操作按钮之上：$undo / $retain / $confirm",
                 !undo.isEmpty && !retain.isEmpty && !confirm.isEmpty &&
@@ -1020,12 +1019,7 @@ class IntentBatchPageFlowTest {
         fun walk(n: AccessibilityNodeInfo?, depth: Int) {
             if (n == null || depth > 24) return
             val text = n.text?.toString().orEmpty()
-            // 只认按钮自身的两条文案：禁用态「选择照片后可移入回收站」与
-            // 可用态「移入回收站（N 张）」。禁用语在 PR A 里改过（原「选择要移入回收站的照片」），
-            // 这里同步更新——**断言强度不变**，仍然只匹配按钮自己的文案。
-            // 不能用 contains("移入回收站")：页头副标题「…仍由你决定保留或移入回收站」
-            // 也含这四个字，会被当成按钮，于是 enabled 判定取的是副标题的祖先链。
-            if (text == "选择照片后可移入回收站" || Regex("^移入回收站（\\d+ 张）$").matches(text)) {
+            if (text == "移入回收站") {
                 matches += n
             }
             for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
@@ -1234,7 +1228,7 @@ class IntentBatchPageFlowTest {
      *
      * Compose 的 `Switch` 在无障碍树里没有 Switch 类名、也不一定可点，
      * 按「实验性」文字点也点不到（第 3 轮实测）。因此按优先级：
-     * 1. `isCheckable` 节点；
+     * 1. 有「本批次文字辅助」标签的开关节点；
      * 2. 含「文字辅助」那一行的**右边缘**（开关在行尾）。
      */
     private fun tapAssistSwitch(): Boolean {
@@ -1259,7 +1253,10 @@ class IntentBatchPageFlowTest {
         var checkable: AccessibilityNodeInfo? = null
         fun findCheckable(n: AccessibilityNodeInfo?, depth: Int) {
             if (n == null || checkable != null || depth > 24) return
-            if (n.isCheckable) { checkable = n; return }
+            if (n.isCheckable && n.contentDescription?.toString() == "本批次文字辅助") {
+                checkable = n
+                return
+            }
             for (i in 0 until n.childCount) findCheckable(n.getChild(i), depth + 1)
         }
         findCheckable(root, 0)
@@ -1350,7 +1347,7 @@ class IntentBatchPageFlowTest {
         var target: AccessibilityNodeInfo? = null
         fun find(n: AccessibilityNodeInfo?, depth: Int) {
             if (n == null || target != null || depth > 24) return
-            if (n.text?.toString()?.contains("移入回收站（") == true) { target = n; return }
+            if (n.text?.toString() == "移入回收站") { target = n; return }
             for (i in 0 until n.childCount) find(n.getChild(i), depth + 1)
         }
         find(root, 0)

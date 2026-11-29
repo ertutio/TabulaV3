@@ -276,8 +276,8 @@ class UiShotVariantTest {
 
         // 凑一批
         if (tap("按整理目的凑一批")) {
-            waitText("只排序，不会自动删除；仍由你决定保留或移入回收站", 30000)
-            waitText("本轮：推荐", 180000)
+            waitText("只排序，处理由你确认", 30000)
+            waitText("候选 ", 180000)
             android.os.SystemClock.sleep(1500)
             shot("03-intent-top.png")
 

@@ -21,8 +21,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.BlurredEdgeTreatment
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
@@ -702,7 +700,7 @@ fun PhysicalLiquidGlassBox(
     enabled: Boolean = true,
     scrollOffset: Float = 0f,  // 滚动偏移量（像素）
     backdropState: LiquidGlassBackdropState? = null,
-    backdropSpec: LiquidGlassBackdropSpec = LiquidGlassBackdropSpec.Default,
+    backdropSpec: LiquidGlassBackdropSpec = LiquidGlassBackdropSpec.Default.copy(blurRadiusDp = config.blurRadius),
     contentAlignment: Alignment = Alignment.Center,
     content: @Composable BoxScope.() -> Unit
 ) {
@@ -878,8 +876,8 @@ private fun PhysicalLiquidGlassBoxImpl(
                 )
             }
             
-            // 层 0: 背景模糊
-            Box(modifier = Modifier.blur(config.blurRadius, BlurredEdgeTreatment.Unbounded))
+            // Keep the material layer index stable. Background blur comes from the sampled layer.
+            Box(modifier = Modifier)
             
             // 层 1: AGSL 玻璃表面
             Box(modifier = Modifier.graphicsLayer {
@@ -1160,8 +1158,8 @@ private fun FallbackGlassBox(
     
     Layout(
         content = {
-            // 层 0: 背景模糊
-            Box(modifier = Modifier.blur(config.blurRadius, BlurredEdgeTreatment.Unbounded))
+            // Keep the material layer index stable. Background blur comes from the sampled layer.
+            Box(modifier = Modifier)
             
             // 层 1: 玻璃表面 (Canvas)
             Box(modifier = Modifier.drawWithCache {

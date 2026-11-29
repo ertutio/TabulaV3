@@ -101,6 +101,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -946,7 +947,9 @@ private fun FullScreenViewer(
                 decision = decision,
                 state = backdropAuditState,
                 viewerSync = viewerSync,
-                page = currentIndex + 1
+                page = currentIndex + 1,
+                photoIdentity = backdropPhoto?.let { displayImage?.mediaIdentityKey() },
+                sampleBitmapSize = backdropPhoto?.let { IntSize(it.width, it.height) }
             )
 
             // 顶部渐变遮罩 + 关闭按钮 + 页码

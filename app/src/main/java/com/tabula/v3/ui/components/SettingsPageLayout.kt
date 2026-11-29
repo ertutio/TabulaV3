@@ -33,6 +33,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
+import com.tabula.v3.ui.theme.LocalIsDarkTheme
 
 @Composable
 internal fun SettingsPageLayout(
@@ -53,6 +54,7 @@ internal fun SettingsPageLayout(
         return
     }
 
+    val darkTheme = LocalIsDarkTheme.current
     val density = LocalDensity.current
     var headerHeightPx by remember { mutableIntStateOf(0) }
     val headerHeight = with(density) { if (headerHeightPx > 0) headerHeightPx.toDp() else 72.dp }
@@ -90,9 +92,11 @@ internal fun SettingsPageLayout(
                         fadeStart to Color.Black,
                         1f to Color.Transparent
                     )
+                    // Hold enough tint throughout the title area while revealing the scrolled layer.
                     val veil = Brush.verticalGradient(
-                        0f to background.copy(alpha = 0.92f),
-                        1f to background.copy(alpha = 0.70f)
+                        0f to background.copy(alpha = if (darkTheme) 0.77f else 0.72f),
+                        fadeStart to background.copy(alpha = if (darkTheme) 0.72f else 0.65f),
+                        1f to background.copy(alpha = if (darkTheme) 0.40f else 0.30f)
                     )
                     val radius = 13.dp.toPx()
                     blurred.renderEffect = BlurEffect(radius, radius, TileMode.Clamp)
