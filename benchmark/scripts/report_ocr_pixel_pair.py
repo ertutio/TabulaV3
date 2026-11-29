@@ -61,10 +61,19 @@ def read_side(path):
 def evaluate(root):
     orders = []
     problems = []
+    previous_provenance = None
     for order in ("AB", "BA"):
         path = root / f"OcrPixelPair-raw-{order}"
         device_gate = json.loads((path / "gate.json").read_text(encoding="utf-8"))
         assert device_gate["passed"] is True, (order, device_gate.get("errors"))
+        job = json.loads((path / "job.json").read_text(encoding="utf-8"))
+        builds = json.loads((path / "build.json").read_text(encoding="utf-8"))
+        fixtures = json.loads((path / "fixture-sha256.json").read_text(encoding="utf-8"))
+        assert job["order"] == order, job["order"]
+        provenance = (job["runId"], job["runAttempt"], builds, fixtures)
+        if previous_provenance is not None:
+            assert provenance == previous_provenance, "AB and BA provenance differ"
+        previous_provenance = provenance
         base_entry, base_bulk, base = read_side(path / "baseline")
         test_entry, test_bulk, test = read_side(path / "experiment")
         assert base.keys() == test.keys()
@@ -94,6 +103,8 @@ def evaluate(root):
                 failures.append("tier-changed")
             if before["expiry"] != after["expiry"]:
                 failures.append("expiry-changed")
+            if before["deadlineMillis"] != after["deadlineMillis"]:
+                failures.append("deadline-time-changed")
             if before["deadlineDate"] != after["deadlineDate"]:
                 failures.append("deadline-date-changed")
             if before["rawDate"] and before["rawDate"] != after["rawDate"]:

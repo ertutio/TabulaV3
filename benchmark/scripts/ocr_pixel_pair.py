@@ -234,7 +234,9 @@ def device():
         "model": output(*adb, "shell", "getprop", "ro.product.model"),
         "abi": output(*adb, "shell", "getprop", "ro.product.cpu.abi"),
         "bootId": output(*adb, "shell", "cat", "/proc/sys/kernel/random/boot_id"),
-        "emulatorVersion": output(Path(os.environ["ANDROID_HOME"]) / "emulator/emulator", "-version"),
+        "emulatorPackageProperties": (
+            Path(os.environ["ANDROID_HOME"]) / "emulator/source.properties"
+        ).read_text(encoding="utf-8"),
         "systemImageProperties": (
             Path(os.environ["ANDROID_HOME"]) / "system-images/android-36/google_apis/x86_64/source.properties"
         ).read_text(encoding="utf-8"),
