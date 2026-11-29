@@ -196,13 +196,49 @@ abstract class ViewerGlassDeviceFixture {
             ?: error("Viewer opened unrelated photo $identity on the test device")
     }
 
-    protected fun advanceCard() {
+    protected fun otherFixture(photo: PhotoFixture): PhotoFixture = inserted.single { it != photo }
+
+    protected fun advanceCard(previous: PhotoFixture, next: PhotoFixture, readings: File) {
         val card = cardBounds() ?: error("Fixture card is not visible")
-        swipe(card.right - card.width() / 8, card.centerY(), card.left + card.width() / 8, card.centerY())
-        // The card stack keeps its background cards in the accessibility tree during the swipe.
-        SystemClock.sleep(1_000)
+        val centerX = displayBounds().centerX()
+        val centerY = card.centerY()
+        await("closed viewer to reveal ${previous.name}", diagnostics = { cardDiagnostics() }) {
+            control(previous.name) != null && foregroundTone(centerX, centerY) == previous.tone
+        }
+        swipe(centerX + card.width() / 3, centerY, centerX - card.width() / 3, centerY)
+        var stable = 0
+        var tone: FixtureTone? = null
+        try {
+            await("foreground card to change from ${previous.name} to ${next.name}", 15_000,
+                diagnostics = { "center=($centerX,$centerY) tone=$tone cards=${cardDiagnostics()}" }) {
+                tone = foregroundTone(centerX, centerY)
+                stable = if (tone == next.tone && control(next.name) != null) stable + 1 else 0
+                stable >= 3
+            }
+        } catch (failure: Throwable) {
+            shot("advance-failed")
+            throw failure
+        }
+        readings.appendText("Deck swipe ${previous.identity} -> ${next.identity} centerTone=$tone cards=${cardDiagnostics()}\n")
+        shot("deck-after-swipe")
     }
 
+    // Stacked rear cards can have larger accessibility bounds due to rotation.
+    // The visible pixels at the center distinguish the two opaque fixture palettes.
+    private fun foregroundTone(x: Int, y: Int): FixtureTone? {
+        val bitmap = ins.uiAutomation.takeScreenshot() ?: return null
+        return try {
+            val pixel = bitmap.getPixel(x, y)
+            when {
+                Color.red(pixel) >= 170 && Color.green(pixel) >= 130 -> FixtureTone.BRIGHT
+                Color.red(pixel) <= 65 && Color.green(pixel) <= 75 &&
+                    Color.blue(pixel) >= 35 && Color.blue(pixel) > Color.red(pixel) -> FixtureTone.DARK
+                else -> null
+            }
+        } finally {
+            bitmap.recycle()
+        }
+    }
     protected fun closeViewer(useAccessibilityAction: Boolean = false) {
         val close = waitForControlAction("关闭")
         if (useAccessibilityAction) {
@@ -327,11 +363,15 @@ abstract class ViewerGlassDeviceFixture {
         }
     }
 
-    private fun cardBounds(): Rect? = nodes().asSequence()
-        .filter { node -> inserted.any { it.name == node.contentDescription?.toString() } }
-        .filter { it.isVisibleToUser }
-        .map(::bounds)
-        .maxByOrNull { it.width() * it.height() }
+    private fun fixtureCards(): List<AccessibilityNodeInfo> = nodes()
+        .filter { node -> inserted.any { it.name == node.contentDescription?.toString() } && node.isVisibleToUser }
+
+    private fun foregroundCard(): AccessibilityNodeInfo? = fixtureCards()
+        .maxByOrNull { bounds(it).let { rect -> rect.width() * rect.height() } }
+
+    private fun cardBounds(): Rect? = foregroundCard()?.let(::bounds)
+
+    private fun cardDiagnostics(): String = fixtureCards().joinToString { "${it.contentDescription}:${bounds(it)}" }
 
     private fun viewerIdentity(): String? = descriptions()
         .firstOrNull { it.startsWith("viewer_overlay:") }
@@ -347,7 +387,7 @@ abstract class ViewerGlassDeviceFixture {
         ins.uiAutomation.rootInActiveWindow?.let(::visit)
     }
 
-    private fun await(
+    protected fun await(
         description: String,
         timeoutMs: Long = 15_000,
         diagnostics: () -> String = { "" },

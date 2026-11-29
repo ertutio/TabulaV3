@@ -10,6 +10,7 @@ import android.util.Log
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.data.preferences.AppPreferences
 import com.tabula.v3.data.repository.LocalImageRepository
 import com.tabula.v3.data.repository.RecycleBinManager
@@ -208,7 +209,9 @@ class RecycleBinViewerBackdropDeviceTest {
             assertEquals("前置：3 张夹具照片都要能被图库读到", 3, rows.size)
             val manager = RecycleBinManager.getInstance(ctx)
             manager.addAllToRecycleBin(rows)
-            val persisted = manager.loadRecycleBin().map { it.mediaIdentityKey() }.toSet()
+            // The viewer starts in the recycle grid's newest-first order.
+            val pages = manager.loadRecycleBin().sortedByDescending { it.deletedAt }
+            val persisted = pages.map { it.mediaIdentityKey() }.toSet()
             assertTrue("Recycle bin must contain all fixture photos", rows.all { it.mediaIdentityKey() in persisted })
 
             // ===== 实验室开关：必须在**首次启动之前**设好 =====
@@ -275,16 +278,7 @@ class RecycleBinViewerBackdropDeviceTest {
 
             // ----- 1. 静止（翻页完成）：必须采样 -----
             val initialPage = currentPageNumber()
-            val settled = awaitAudit { audit ->
-                samplingReady(audit) && audit["page"] == initialPage.toString()
-            }
-            assertNotNull(
-                "翻页完成、未缩放未拖动时必须采样（实际：${latestAuditText()}）",
-                settled
-            )
-            assertEquals("静止时不应有回退原因", "NONE", settled!!["reason"])
-            assertEquals("静止时按钮必须走玻璃路径", "glass", settled["path"])
-            captureReadyEvidence("initial")
+            captureReadyEvidence("initial", initialPage, pages, binNames)
 
             // ----- 2. 翻页中：必须回退，且页码真的变了 -----
             val pageBefore = currentPageNumber()
@@ -307,15 +301,7 @@ class RecycleBinViewerBackdropDeviceTest {
             )
 
             // ----- 3. 翻页完成后：必须恢复采样 -----
-            val afterSwipe = awaitAudit { audit ->
-                samplingReady(audit) && audit["page"] == pageAfter.toString()
-            }
-            assertNotNull(
-                "翻页完成后必须恢复采样，不能永久回退（实际：${latestAuditText()}）",
-                afterSwipe
-            )
-            assertEquals("恢复后必须回到玻璃路径", "glass", afterSwipe!!["path"])
-            captureReadyEvidence("after-swipe")
+            captureReadyEvidence("after-swipe", pageAfter, pages, binNames)
 
             // ----- 4. 放大后：必须回退 -----
             doubleTapCenter()
@@ -360,15 +346,7 @@ class RecycleBinViewerBackdropDeviceTest {
 
             // ----- 6. 复原原比例后：必须恢复采样 -----
             doubleTapCenter()
-            val restored = awaitAudit { audit ->
-                samplingReady(audit) && audit["page"] == pageAfter.toString()
-            }
-            assertNotNull(
-                "缩回原比例后必须恢复采样（实际：${latestAuditText()}）",
-                restored
-            )
-            assertEquals("恢复后必须回到玻璃路径", "glass", restored!!["path"])
-            captureReadyEvidence("restored")
+            captureReadyEvidence("restored", pageAfter, pages, binNames)
         }
     }
 
@@ -394,26 +372,71 @@ class RecycleBinViewerBackdropDeviceTest {
         }
     }
 
-    /** Save only when the visible viewer image is one of this run's fixtures. */
-    private fun captureReadyEvidence(stage: String) {
-        val (centerX, centerY) = screenCenter()
-        fun hasVisibleFixture(node: AccessibilityNodeInfo?): Boolean {
-            if (node == null) return false
-            val bounds = Rect().also { node.getBoundsInScreen(it) }
-            if (node.isVisibleToUser && bounds.contains(centerX, centerY) &&
-                seeded.any { it == node.contentDescription?.toString() }) return true
-            return (0 until node.childCount).any { hasVisibleFixture(node.getChild(it)) }
+    /** Wait for the page, the sampled photo, and the visible viewer photo to agree. */
+    private fun captureReadyEvidence(
+        stage: String,
+        expectedPage: Int,
+        pages: List<ImageFile>,
+        binNames: List<String>
+    ) {
+        val fixture = pages.getOrNull(expectedPage - 1)?.takeIf { it.displayName in binNames }
+        val expectedPageText = "$expectedPage / ${pages.size}"
+        val expectedIdentity = fixture?.mediaIdentityKey()
+        val viewport = requireNotNull(activity).windowManager.currentWindowMetrics.bounds
+        val deadline = SystemClock.uptimeMillis() + 8000
+        var observedPage: String? = null
+        var observedAudit: String? = null
+        var observedPhotos = emptySet<String>()
+
+        while (fixture != null && SystemClock.uptimeMillis() < deadline) {
+            val root = ins.uiAutomation.rootInActiveWindow
+            observedPage = findTextIn(root, PAGE_ANCHOR)?.text?.toString()
+            observedAudit = latestAuditText(root)
+            val sampled = observedAudit?.let(::parseAudit)
+            observedPhotos = mutableSetOf<String>().apply { collectCenteredPhotos(root, viewport, this) }
+            if (observedPage == expectedPageText &&
+                sampled != null && samplingReady(sampled) &&
+                sampled["page"] == expectedPage.toString() &&
+                sampled["photo"] == expectedIdentity &&
+                observedPhotos == setOf(fixture.displayName)
+            ) {
+                saveReadyScreenshot(stage, fixture.displayName, requireNotNull(observedAudit))
+                return
+            }
+            SystemClock.sleep(80)
         }
-        check(findText(PAGE_ANCHOR) != null && hasVisibleFixture(ins.uiAutomation.rootInActiveWindow)) {
-            "Refusing screenshot: viewer fixture identity not visible"
+
+        val details = "Refusing screenshot: $stage viewer fixture identity not confirmed" +
+            " (expected page=$expectedPageText photo=$expectedIdentity name=${fixture?.displayName};" +
+            " observed page=$observedPage centered photos=$observedPhotos; raw audit=$observedAudit)"
+        Log.e(TAG, details)
+        saveEvidence("$stage-identity", includeScreenshot = false)
+        error(details)
+    }
+
+    private fun collectCenteredPhotos(
+        node: AccessibilityNodeInfo?,
+        viewport: Rect,
+        out: MutableSet<String>
+    ) {
+        if (node == null) return
+        val bounds = Rect().also { node.getBoundsInScreen(it) }
+        // The viewer image fills its page. Ignore smaller grid cells behind the viewer.
+        if (node.isVisibleToUser && bounds.contains(viewport.centerX(), viewport.centerY()) &&
+            bounds.width() > viewport.width() / 2 && bounds.height() > viewport.height() / 2
+        ) {
+            node.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { out += it }
         }
-        val audit = requireNotNull(latestAuditText())
-        Log.i(TAG, "$stage AUDIT $audit")
+        for (i in 0 until node.childCount) collectCenteredPhotos(node.getChild(i), viewport, out)
+    }
+
+    private fun saveReadyScreenshot(stage: String, visibleName: String, audit: String) {
+        Log.i(TAG, "$stage visible=$visibleName $audit")
         val dir = File(requireNotNull(ctx.getExternalFilesDir(null)), "liquid-glass-ready")
         check(dir.isDirectory || dir.mkdirs())
         val auditFile = dir.resolve("audit.txt")
         if (stage == "initial") auditFile.writeText("")
-        auditFile.appendText("$stage AUDIT $audit\n")
+        auditFile.appendText("$stage visible=$visibleName $audit\n")
         val bitmap = requireNotNull(ins.uiAutomation.takeScreenshot())
         try {
             dir.resolve("$stage.png").outputStream().use {
@@ -540,17 +563,19 @@ class RecycleBinViewerBackdropDeviceTest {
 
     // ==================== 审计行读取 ====================
 
-    private fun latestAuditText(): String? {
-        val node = auditNodes().firstOrNull() ?: return null
+    private fun latestAuditText(
+        root: AccessibilityNodeInfo? = ins.uiAutomation.rootInActiveWindow
+    ): String? {
+        val node = auditNodes(root).firstOrNull() ?: return null
         val raw = node.text?.toString()?.takeIf { it.startsWith(AUDIT_PREFIX) }
             ?: node.contentDescription?.toString()?.takeIf { it.startsWith(AUDIT_PREFIX) }
             ?: return null
         return raw.substringAfter(AUDIT_PREFIX)
     }
 
-    private fun auditNodes(): List<AccessibilityNodeInfo> {
+    private fun auditNodes(root: AccessibilityNodeInfo?): List<AccessibilityNodeInfo> {
         val out = mutableListOf<AccessibilityNodeInfo>()
-        collectAudit(ins.uiAutomation.rootInActiveWindow, out)
+        collectAudit(root, out)
         return out
     }
 
@@ -572,8 +597,9 @@ class RecycleBinViewerBackdropDeviceTest {
      * `pan=(12.5,-3.0)` 这类带括号/逗号的值会按 `=` 切开后原样保留，
      * 因此可以直接做"前后不相等"的比较。
      */
-    private fun readAudit(): Map<String, String>? {
-        val line = latestAuditText() ?: return null
+    private fun readAudit(): Map<String, String>? = latestAuditText()?.let(::parseAudit)
+
+    private fun parseAudit(line: String): Map<String, String>? {
         val parsed = mutableMapOf<String, String>()
         line.split(" ").forEach { token ->
             val index = token.indexOf('=')
@@ -601,7 +627,7 @@ class RecycleBinViewerBackdropDeviceTest {
         return audit["sampled"] == "true" && audit["ready"] == "true" && audit["path"] == "glass" &&
             audit["reason"] == "NONE" && audit["plan"] == "SAMPLED" &&
             audit["planreason"] == "NONE" && positiveSize("glass") &&
-            positiveSize("layer") && audit["effect"] == "Ok" &&
+            positiveSize("layer") && positiveSize("bitmap") && audit["effect"] == "Ok" &&
             audit["drawplan"] == "true" &&
             (audit["buttondraw"]?.toIntOrNull() ?: 0) > 0 &&
             audit["drawrev"] == audit["rev"] && audit["rev"]?.toIntOrNull() != null
@@ -650,13 +676,13 @@ class RecycleBinViewerBackdropDeviceTest {
      * `tools/run-emulator-evidence.sh` 在失败时整体拉回 CI artifact。
      * 没有这些，"超时"只能靠猜（上一轮就是这样）。
      */
-    private fun saveEvidence(tag: String) {
+    private fun saveEvidence(tag: String, includeScreenshot: Boolean = true) {
         val dir = File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "liquid-glass-failures")
             .apply { mkdirs() }
         val stamp = SystemClock.uptimeMillis()
 
-        // 截图
-        runCatching {
+        // 身份未确认时只保留诊断文本。
+        if (includeScreenshot) runCatching {
             ins.uiAutomation.takeScreenshot()?.let { bitmap ->
                 try {
                     dir.resolve("$tag-$stamp.png").outputStream().use {
