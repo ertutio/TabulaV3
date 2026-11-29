@@ -137,7 +137,7 @@ class IntentLargeBatchEntryUiTest {
             if (screenTexts().any { it.contains(fragment) }) return
             android.os.SystemClock.sleep(250)
         }
-        error("waitForTextContaining timeout: $fragment （屏幕：$screenTexts）")
+        error("waitForTextContaining timeout: $fragment （屏幕：${screenTexts()}）")
     }
 
     private fun find(target: String): android.view.accessibility.AccessibilityNodeInfo? {
@@ -258,7 +258,8 @@ class IntentLargeBatchEntryUiTest {
             com.tabula.v3.data.repository.LocalImageRepository(ctx)
                 .loadAllData().allImages.count { it.uri in uriSet }
         }
-        assertEquals("96 张夹具必须全部进图库索引", 96, indexedFinal)        prefs.hasStagedCleanupSourceChoice = true
+        assertEquals("96 张夹具必须全部进图库索引", 96, indexedFinal)
+        prefs.hasStagedCleanupSourceChoice = true
         prefs.stagedCleanupSourceKeys = setOf("external_primary|${path.trimEnd('/').lowercase()}")
 
         println("[ocr-large-ui-benchmark] " + JSONObject()
