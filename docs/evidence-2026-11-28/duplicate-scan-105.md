@@ -86,7 +86,7 @@ image.size > 0L && image.size in recycleSizes &&
 ### 3.1 CI（ubuntu-24.04）
 
 CI 的绝对耗时比本机高（共享 runner、JIT 更冷），但**比例更干净**。
-四次独立 run 同一份输入：
+五次独立 run 同一份输入：
 
 run [46163623457](https://github.com/ertutio/TabulaV3/actions/runs/46163623457)（`90bf0b9`）：
 
@@ -115,7 +115,7 @@ run [46259515834](https://github.com/ertutio/TabulaV3/actions/runs/46259515834)�
 | 20,000 | 63.90 | 1.01 | 63.4× |
 | 50,000 | 156.10 | 2.46 | 63.6× |
 
-run [46260605809](https://github.com/ertutio/TabulaV3/actions/runs/46260605809)（`22fb4b2`，PR HEAD）：
+run [46260605809](https://github.com/ertutio/TabulaV3/actions/runs/46260605809)（`22fb4b2`）：
 
 | 库内张数 | 旧 (ms) | 新 (ms) | 倍数 |
 |---|---|---|---|
@@ -124,9 +124,18 @@ run [46260605809](https://github.com/ertutio/TabulaV3/actions/runs/46260605809)�
 | 20,000 | 39.63 | 0.90 | 43.8× |
 | 50,000 | 98.23 | 2.12 | 46.3× |
 
-四次都是旧实现 2k→50k 增长约 24–25×（线性），新实现约 4.2–7.6×。
-倍数在 2,000 张时 12–14×（固定开销占比大），库越大稳定在 40–64×。
-最后一轮绝对值整体偏低（runner 更空），趋势与量级在四次 run 里一致。
+run [46261828113](https://github.com/ertutio/TabulaV3/actions/runs/46261828113)（`a7f5ebd`，PR HEAD）：
+
+| 库内张数 | 旧 (ms) | 新 (ms) | 倍数 |
+|---|---|---|---|
+| 2,000 | 5.04 | 0.44 | 11.4× |
+| 10,000 | 25.19 | 0.41 | 62.0× |
+| 20,000 | 50.40 | 0.81 | 62.2× |
+| 50,000 | 124.43 | 2.09 | 59.4× |
+
+五次都是旧实现 2k→50k 增长约 24–25×（线性），新实现约 4.2–7.6×。
+倍数在 2,000 张时 11–14×（固定开销占比大），库越大稳定在 40–64×。
+后两轮绝对值整体偏低（runner 更空），趋势与量级在五次 run 里一致。
 
 `duplicate-scan-measurements.txt` 产物里就是这些行，由 CI 从测试 XML 的
 `system-out` 抽出（`sed` 剥掉 `<system-out><![CDATA[` 外壳；三次产物里
@@ -196,7 +205,7 @@ run3  2000: 4.62/0.34   10000: 16.86/0.29   20000: 32.44/0.63   50000: 81.76/1.6
 - 只把身份集合提到循环外复用，**没有动摘要、分组、删除门任何一处**。
   这是 #105 明确要求的"只把身份集合提到筛选循环外复用"。
 - 改动后筛选段在 5 万张库上本机从 85 ms 降到 1.7 ms，CI 从 98–158 ms 降到 2.1–2.5 ms。
-  本机三轮 + CI 四轮复现，倍数 40–64×（2,000 张时 12–14×，固定开销占比大）。
+  本机三轮 + CI 五轮复现，倍数 40–64×（2,000 张时 11–14×，固定开销占比大）。
 
 ### 5.1 本次没有动的部分
 
@@ -218,10 +227,10 @@ run3  2000: 4.62/0.34   10000: 16.86/0.29   20000: 32.44/0.63   50000: 81.76/1.6
 | 全量 JVM 单测（CI） | `verify-duplicate-versions.yml` build job | `classes=142 tests=1225 failures=0 errors=0 skipped=0` |
 | androidTest 编译 | `:app:compileDebugAndroidTestKotlin` | 通过 |
 | APK 构建 | `:app:assembleDebug :app:assembleDebugAndroidTest` | 通过 |
-| 设备验证 pixel_6 | run 46259515834 device (pixel_6)，1080x2400 @420，night | dup `OK (9 tests)` / gate `OK (4 tests)` / hint `OK (4 tests)` |
-| 设备验证 pixel_4 | run 46259515834 device (pixel_4)，1080x2280 @440，night | dup `OK (9 tests)` / gate `OK (4 tests)` / hint `OK (4 tests)` |
+| 设备验证 pixel_6 | run 46261828113 device (pixel_6)，1080x2400 @420，night | dup `OK (9 tests)` / gate `OK (4 tests)` / hint `OK (4 tests)` |
+| 设备验证 pixel_4 | run 46261828113 device (pixel_4)，1080x2280 @440，night | dup `OK (9 tests)` / gate `OK (4 tests)` / hint `OK (4 tests)` |
 
-PR HEAD `29fe071` 的 CI run：<https://github.com/ertutio/TabulaV3/actions/runs/46259515834>
+PR HEAD `a7f5ebd` 的 CI run：<https://github.com/ertutio/TabulaV3/actions/runs/46261828113>
 （build / device (pixel_6) / device (pixel_4) 三个 job 全 success）
 
 设备侧新增三条（`DuplicateVersionsDeviceTest`，6 → 9）：
