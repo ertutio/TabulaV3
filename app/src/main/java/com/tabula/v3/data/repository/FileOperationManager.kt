@@ -160,7 +160,13 @@ class FileOperationManager(
      */
     suspend fun verifyDeletion(uris: List<Uri>): Set<Uri> = verifyDeletionState(uris).deleted
 
-    suspend fun verifyDeletionState(uris: List<Uri>): DeletionVerification = withContext(Dispatchers.IO) {
+    suspend fun verifyDeletionState(uris: List<Uri>): DeletionVerification =
+        verifyDeletionState(uris, null)
+
+    internal suspend fun verifyDeletionState(
+        uris: List<Uri>,
+        trace: BatchMediaBenchmark?
+    ): DeletionVerification = withContext(Dispatchers.IO) {
         // C0/T04 探针接缝（仅 debug 构建生效）：强制指定 URI 核验为 UNKNOWN，
         // 用于设备验证恢复路径的未知保留与反馈分支。
         if (BuildConfig.DEBUG && debugForceUnknownUris.isNotEmpty()) {
@@ -168,7 +174,7 @@ class FileOperationManager(
             if (forced.isNotEmpty()) {
                 val rest = uris.filter { it.toString() !in debugForceUnknownUris }
                 val base = if (rest.isEmpty()) DeletionVerification(emptySet(), emptySet(), emptySet())
-                else verifyDeletionState(rest)
+                else verifyDeletionState(rest, trace)
                 return@withContext DeletionVerification(
                     deleted = base.deleted,
                     existing = base.existing,
@@ -176,7 +182,7 @@ class FileOperationManager(
                 )
             }
         }
-        val states = uris.distinct().associateWith { queryPresence(it) }
+        val states = uris.distinct().associateWith { queryPresence(it, trace) }
         DeletionVerification(
             states.filterValues { it == UriPresence.MISSING }.keys,
             states.filterValues { it == UriPresence.PRESENT }.keys,
@@ -193,7 +199,9 @@ class FileOperationManager(
         return context.checkSelfPermission(permission) == android.content.pm.PackageManager.PERMISSION_GRANTED
     }
 
-    internal fun queryPresence(uri: Uri): UriPresence {
+    internal fun queryPresence(uri: Uri): UriPresence = queryPresence(uri, null)
+
+    private fun queryPresence(uri: Uri, trace: BatchMediaBenchmark?): UriPresence {
         return try {
             val couldConfirmMissing = hasFullReadPermission() && volumeAvailable(uri)
             val queryArgs = android.os.Bundle().apply {
@@ -203,7 +211,9 @@ class FileOperationManager(
                     putBoolean(MediaStore.QUERY_ARG_INCLUDE_RECENTLY_UNMOUNTED_VOLUMES, true)
                 }
             }
-            contentResolver.query(uri, arrayOf(MediaStore.Images.Media._ID), queryArgs, null)?.use {
+            BatchMediaBenchmark.measured(trace, "presence", open = {
+                contentResolver.query(uri, arrayOf(MediaStore.Images.Media._ID), queryArgs, null)
+            }) {
                 when {
                     it.moveToFirst() -> UriPresence.PRESENT
                     couldConfirmMissing && hasFullReadPermission() && volumeAvailable(uri) -> UriPresence.MISSING

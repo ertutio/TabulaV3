@@ -98,6 +98,7 @@ import com.tabula.v3.permission.DeletePermissionSession
 import com.tabula.v3.data.repository.RecycleBinPersistenceException
 import com.tabula.v3.data.repository.RecycleBinCommitException
 import com.tabula.v3.data.repository.deleteRecycleBinSelection
+import com.tabula.v3.data.repository.BatchMediaBenchmark
 import com.tabula.v3.data.repository.reconcileRecycleBinDeletion
 import com.tabula.v3.ui.navigation.AppScreen
 import com.tabula.v3.ui.navigation.PredictiveBackContainer
@@ -228,12 +229,18 @@ fun decideRestoreAction(uri: Uri, verification: DeletionVerification): RestoreDe
  */
 /** T03 升级兼容：解析 URI 当前指向的卷。查询返回多行（跨卷同 ID 的聚合
  *  二义）或失败时返回 null → 分区判为未确认（保留记录并停止）。 */
-private suspend fun resolveMediaVolumeName(context: Context, uri: Uri): String? =
+private suspend fun resolveMediaVolumeName(
+    context: Context,
+    uri: Uri,
+    trace: BatchMediaBenchmark? = null
+): String? =
     withContext(Dispatchers.IO) {
         runCatching {
-            context.contentResolver.query(
-                uri, arrayOf(MediaStore.MediaColumns.VOLUME_NAME), null, null, null
-            )?.use { c ->
+            BatchMediaBenchmark.measured(trace, "resolve-volume", open = {
+                context.contentResolver.query(
+                    uri, arrayOf(MediaStore.MediaColumns.VOLUME_NAME), null, null, null
+                )
+            }) { c ->
                 when {
                     c.count != 1 -> null
                     c.moveToFirst() -> c.getString(0)?.takeIf { it.isNotBlank() }
@@ -1483,12 +1490,13 @@ fun TabulaApp(
     fun restoreImagesInOneTransaction(images: List<ImageFile>, undo: BatchRecycleUndo? = null) {
         if (images.isEmpty() || isDeletingRecycleBin || deletePermissionInFlight) return
         if (undo != null) batchUndoInFlight = true
+        val trace = undo?.let { BatchMediaBenchmark.start("undo", images.size) }
         scope.launch {
             try {
                 val recovered = reconcileRecycleBinDeletion(
                     recycleBinManager,
-                    resolveVolume = { resolveMediaVolumeName(context, it) },
-                    verify = fileOperationManager::verifyDeletionState
+                    resolveVolume = { resolveMediaVolumeName(context, it, trace) },
+                    verify = { fileOperationManager.verifyDeletionState(it, trace) }
                 )
                 removeConfirmedFromState(recovered.deleted)
                 val candidates = images.filter { it.uri !in recovered.unknown && it.uri !in recovered.deleted }
@@ -1496,19 +1504,19 @@ fun TabulaApp(
                 // 归入保留（UNKNOWN 语义），不参与缺失裁决。
                 val (confirmedUris, unconfirmedUris) = partitionByConfirmedIdentity(
                     candidates.map { it.uri }, candidates
-                ) { resolveMediaVolumeName(context, it) }
+                ) { resolveMediaVolumeName(context, it, trace) }
                 val confirmedSet = confirmedUris.toSet()
                 // 未确认身份的候选不参与核验与裁决：保留在回收站（UNKNOWN 语义）。
                 val verifiable = candidates.filter { it.uri in confirmedSet }
                 val verification = withContext(Dispatchers.IO) {
-                    fileOperationManager.verifyDeletionState(verifiable.map { it.uri })
+                    fileOperationManager.verifyDeletionState(verifiable.map { it.uri }, trace)
                 }
                 // The deletion probe also sees entries in Android's system trash. For
                 // undo, require the exact photo to be visible in the normal media query.
                 val visibleByIdentity = if (undo != null && verifiable.any {
                         decideRestoreAction(it.uri, verification) == RestoreDecision.PROCEED_RESTORE
                     }) {
-                    LocalImageRepository(context).loadAllData().allImages.associateBy { it.mediaIdentityKey() }
+                    LocalImageRepository(context).loadAllData(trace = trace).allImages.associateBy { it.mediaIdentityKey() }
                 } else emptyMap()
                 val restorable = mutableListOf<ImageFile>()
                 val missing = mutableListOf<ImageFile>()
@@ -1619,6 +1627,7 @@ fun TabulaApp(
                     else "未能保存恢复记录，照片仍保留在回收站"
                 Toast.makeText(context, message, Toast.LENGTH_LONG).show()
             } finally {
+                trace?.finish()
                 if (undo != null) batchUndoInFlight = false
             }
         }
@@ -2948,13 +2957,14 @@ fun TabulaApp(
                 if (selectedImages.isEmpty()) return@IntentBatchContent
 
                 intentBatchSaving = true
+                val trace = BatchMediaBenchmark.start("submit", selectedImages.size)
                 scope.launch {
                     try {
                         // ---------- 1. 提交前复核 ----------
                         // 分析是过去某一刻做的：这期间用户可能滚到别的 App 改了图、
                         // 在别处标了长期保留、或权限被收窄。因此**按当前快照重查一遍**，
                         // 不拿分析那一刻的列表直接写回收站。
-                        val latest = LocalImageRepository(context).loadAllData().allImages
+                        val latest = LocalImageRepository(context).loadAllData(trace = trace).allImages
                         val latestRecycled = recycleBinManager.loadRecycleBin()
                         val retainedNow = preferences.stagedCleanupRetainedIdentityKeys
                         val recycledNow = latestRecycled.map { cleanupIdentityKey(it) }.toSet()
@@ -3023,6 +3033,7 @@ fun TabulaApp(
                         Log.e("TabulaApp", "Intent batch could not reach the recycle bin", e)
                         Toast.makeText(context, "未能保存回收站记录，照片未移入；请重试", Toast.LENGTH_LONG).show()
                     } finally {
+                        trace?.finish()
                         intentBatchSaving = false
                     }
                 }

@@ -784,6 +784,29 @@ class IntentBatchPageFlowTest {
 
     private fun verifyBatchRecovery(useUndo: Boolean) = runBlocking {
         val fixtureId = UUID.randomUUID().toString().take(8)
+        if (useUndo) {
+            val extraRowsArg = InstrumentationRegistry.getArguments().getString("mediaBenchExtraRows")
+            val extraRows = extraRowsArg?.toIntOrNull() ?: if (extraRowsArg == null) 0 else error("Invalid mediaBenchExtraRows: $extraRowsArg")
+            require(extraRows >= 0) { "mediaBenchExtraRows must be non-negative" }
+            val extraUris = (0 until extraRows).map { index ->
+                insertCouponScreenshot(
+                    "media-bench-$fixtureId-$index.png",
+                    relativePath = "DCIM/MediaBench-$fixtureId/"
+                )
+            }.toSet()
+            if (extraRowsArg != null) {
+                val deadline = now() + 25000
+                var indexed = 0
+                do {
+                    val images = com.tabula.v3.data.repository.LocalImageRepository(ctx).loadAllData().allImages
+                    indexed = images.count { it.uri in extraUris }
+                    if (indexed == extraRows) break
+                    android.os.SystemClock.sleep(250)
+                } while (now() < deadline)
+                println("[media-bench-fixtures] scope=separate_source requested=$extraRows indexed=$indexed")
+                check(indexed == extraRows) { "Media benchmark fixtures not indexed: $indexed/$extraRows" }
+            }
+        }
         val couponName = "intent-flow-$fixtureId.png"
         val sourcePath = if (useUndo) "DCIM/BatchUndo-$fixtureId/" else "DCIM/Screenshots/"
         val other = insertCouponScreenshot("intent-keep-$fixtureId.png", relativePath = sourcePath)

@@ -527,6 +527,11 @@ class LocalImageRepository(private val context: Context) {
      */
     suspend fun loadAllData(
         sortOrder: SortOrder = SortOrder.DATE_MODIFIED_DESC
+    ): LoadResult = loadAllData(sortOrder, null)
+
+    internal suspend fun loadAllData(
+        sortOrder: SortOrder = SortOrder.DATE_MODIFIED_DESC,
+        trace: BatchMediaBenchmark?
     ): LoadResult = withContext(Dispatchers.IO) {
         val allImages = mutableListOf<ImageFile>()
         val imagesExcludingTabula = mutableListOf<ImageFile>()
@@ -547,13 +552,15 @@ class LocalImageRepository(private val context: Context) {
             MediaStore.MediaColumns.VOLUME_NAME
         )
 
-        contentResolver.query(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            projectionWithPath,
-            null,
-            null,
-            sortOrder.toSqlString()
-        )?.use { cursor ->
+        BatchMediaBenchmark.measured(trace, "library", open = {
+            contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                projectionWithPath,
+                null,
+                null,
+                sortOrder.toSqlString()
+            )
+        }) { cursor ->
             val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
             val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
             val dateColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
