@@ -1,0 +1,2 @@
+11-30 00:38:15.144  5116  5116 D CardStackDebug: dragStart shuffle idx=0 img=1000000036 trans=false locked=NONE hasPrev=false hasNext=true
+11-30 00:38:15.537  5116  5116 D CardStackDebug: dragEnd shuffle idx=0 locked=HORIZONTAL dx=-480.62524 dy=-6.1686406 vX=-1222.965 vY=96.42145 trans=false classify=false
