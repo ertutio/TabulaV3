@@ -15,6 +15,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.tabula.v3.ui.components.liquidglass.LiquidGlassBackdropSpec
 
 /**
  * 液态玻璃配置
@@ -42,15 +43,25 @@ data class BackdropLiquidGlassConfig(
     fun toPhysicalConfig(): PhysicalLiquidGlassConfig {
         return PhysicalLiquidGlassConfig(
             cornerRadius = cornerRadius,
-            refractionCenter = chromaticAberration * 0.035f,
-            refractionEdgePeak = chromaticAberration * 0.08f,
+            blurRadius = blurRadius,
+            refractionCenter = refractionAmount.value * 0.0008f,
+            refractionEdgePeak = refractionAmount.value * 0.003f,
+            edgeRingWidthDp = refractionHeight * 0.12f,
             dispersionEdge = chromaticAberration * 0.008f,
             edgeThickness = depthEffect + 0.1f,
             bulgeHeight = depthEffect * 0.8f,
-            surfaceAlpha = surfaceAlpha * 1.8f,
+            surfaceAlpha = surfaceAlpha,
             tintColor = surfaceColor,
             tintStrength = contrast + 0.08f,
-            borderAlpha = borderAlpha
+            borderAlpha = borderAlpha,
+            primarySpecularIntensity = 0f,
+            secondarySpecularIntensity = highlightAlpha,
+            edgeGlowIntensity = highlightAlpha,
+            topRimLightAlpha = 0f,
+            topInnerDarkAlpha = 0f,
+            bottomSeparatorHeight = 0.dp,
+            bottomInnerHighlightAlpha = 0f,
+            scrollResponseEnabled = false
         )
     }
     
@@ -61,7 +72,7 @@ data class BackdropLiquidGlassConfig(
             cornerRadius = 20.dp,
             blurRadius = 16.dp,
             refractionHeight = 16.dp,
-            refractionAmount = 32.dp,
+            refractionAmount = 8.dp,
             surfaceAlpha = 0.35f,
             borderAlpha = 0.35f,
             highlightAlpha = 0.25f
@@ -71,7 +82,7 @@ data class BackdropLiquidGlassConfig(
             cornerRadius = 16.dp,
             blurRadius = 12.dp,
             refractionHeight = 12.dp,
-            refractionAmount = 24.dp,
+            refractionAmount = 6.dp,
             surfaceAlpha = 0.08f,
             borderAlpha = 0.42f,
             highlightAlpha = 0.2f
@@ -81,7 +92,7 @@ data class BackdropLiquidGlassConfig(
             cornerRadius = 100.dp,
             blurRadius = 16.dp,
             refractionHeight = 12.dp,
-            refractionAmount = 28.dp,
+            refractionAmount = 5.dp,
             surfaceAlpha = 0.45f,
             borderAlpha = 0.35f,
             highlightAlpha = 0.22f
@@ -91,7 +102,7 @@ data class BackdropLiquidGlassConfig(
             cornerRadius = 100.dp,
             blurRadius = 20.dp,
             refractionHeight = 10.dp,
-            refractionAmount = 24.dp,
+            refractionAmount = 6.dp,
             surfaceAlpha = 0.38f,
             borderAlpha = 0.28f,
             highlightAlpha = 0.18f
@@ -101,7 +112,7 @@ data class BackdropLiquidGlassConfig(
             cornerRadius = 0.dp,
             blurRadius = 16.dp,
             refractionHeight = 8.dp,
-            refractionAmount = 20.dp,
+            refractionAmount = 5.dp,
             surfaceAlpha = 0.35f,
             borderAlpha = 0.25f,
             highlightAlpha = 0.15f
@@ -139,6 +150,13 @@ fun BackdropLiquidGlassBox(
         shape = actualShape,
         config = physicalConfig,
         enabled = isBackdropLiquidGlassSupported(),
+        backdropState = LocalLiquidGlassBackdrop.current,
+        backdropSpec = LiquidGlassBackdropSpec(
+            blurRadiusDp = config.blurRadius,
+            refractionHeightDp = config.refractionHeight,
+            refractionAmountDp = config.refractionAmount,
+            dispersion = config.chromaticAberration
+        ),
         contentAlignment = contentAlignment,
         content = content
     )

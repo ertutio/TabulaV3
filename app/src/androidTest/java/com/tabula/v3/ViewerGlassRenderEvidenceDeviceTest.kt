@@ -2,6 +2,7 @@ package com.tabula.v3
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
+import java.io.File
 import kotlin.math.abs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -14,20 +15,27 @@ class ViewerGlassRenderEvidenceDeviceTest : ViewerGlassDeviceFixture() {
 
     @Test
     fun photoIdentityFollowsAB() {
-        val tones = FixtureTone.entries
+        val tones = listOf(FixtureTone.BRIGHT, FixtureTone.DARK)
         startDeck(glassEnabled = true, *tones.toTypedArray())
-        val rendered = mutableSetOf<FixtureTone>()
+        val directory = requireNotNull(ctx.getExternalFilesDir("viewer-glass-evidence"))
+        val readings = File(directory, "ab-audit.txt")
+        readings.writeText("")
+        val first = openCard()
+        recordPhoto("A", first, readings)
+        closeViewer()
+        advanceCard(first, otherFixture(first), readings)
+        val second = openCard()
+        assertTrue("Card swipe must select a different photo: $second", first.identity != second.identity)
+        assertEquals(tones.toSet(), setOf(first.tone, second.tone))
+        recordPhoto("B", second, readings)
+        closeViewer()
+    }
 
-        repeat(tones.size) { index ->
-            val photo = openCard()
-            assertTrue("Card swipe must select a different photo: $photo", rendered.add(photo.tone))
-            assertCurrentSample(photo)
-            shot("photo-${photo.tone.name.lowercase()}")
-            closeViewer()
-            if (index < tones.lastIndex) advanceCard()
-        }
-
-        assertEquals(tones.toSet(), rendered)
+    private fun recordPhoto(stage: String, photo: PhotoFixture, readings: File) {
+        await("visible photo " + photo.name) { control(photo.name) != null }
+        val audit = assertCurrentSample(photo)
+        readings.appendText("$stage visible=${photo.name} viewerIdentity=${photo.identity} $audit\n")
+        shot("ab-${stage.lowercase()}-${photo.tone.name.lowercase()}")
     }
 
     @Test
@@ -60,7 +68,7 @@ class ViewerGlassRenderEvidenceDeviceTest : ViewerGlassDeviceFixture() {
         assertEquals("false", audit["ready"])
     }
 
-    private fun assertCurrentSample(photo: PhotoFixture) {
+    private fun assertCurrentSample(photo: PhotoFixture): Audit {
         val audit = waitForAudit {
             it["photo"] == photo.identity && it["sampled"] == "true" && it["ready"] == "true"
         }
@@ -89,6 +97,7 @@ class ViewerGlassRenderEvidenceDeviceTest : ViewerGlassDeviceFixture() {
             "Measured photo must be inside the sampling host: $audit",
             width < hostWidth && height < hostHeight
         )
+        return audit
     }
 
     private fun assertPositiveSize(audit: Audit, key: String): Pair<Int, Int> {

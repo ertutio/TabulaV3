@@ -255,7 +255,7 @@ class IntentAssistServiceSwitchDeviceTest {
         assertTrue("入口必须可点", tap("按整理目的凑一批"))
         assertTrue(
             "必须进入凑一批页",
-            waitText("只排序，不会自动删除；仍由你决定保留或移入回收站", 30000)
+            waitText("只排序，处理由你确认", 30000)
         )
     }
 
@@ -532,7 +532,9 @@ class IntentAssistServiceSwitchDeviceTest {
     /** 开关点击（Compose Switch 在无障碍树上是 checkable）。 */
     private fun tapAssistSwitch(): Boolean {
         repeat(6) {
-            val checkable = allNodes().firstOrNull { it.isCheckable }
+            val checkable = allNodes().firstOrNull {
+                it.isCheckable && it.contentDescription?.toString() == "本批次文字辅助"
+            }
             if (checkable != null && checkable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                 android.os.SystemClock.sleep(1200)
                 val t = texts()
