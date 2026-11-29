@@ -2,19 +2,19 @@ package com.tabula.v3
 
 import android.content.ContentValues
 import android.content.Context
-import android.graphics.BitmapFactory
+import android.graphics.Rect
 import android.net.Uri
 import android.provider.MediaStore
+import android.os.SystemClock
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tabula.v3.data.intent.IntentVerdictCache
 import java.io.File
-import java.util.Locale
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -26,8 +26,8 @@ import org.junit.runner.RunWith
  *
  * 与 12 张版 `IntentBatchPageFlowTest.measuresTimeToFirstUsableBatchFromCleanup` 的分工：
  * 那条钉入口链路行为；本条把候选放大到 96 张，**同时记录两个时钟**：
- * - `firstReadyMs`：点进凑一批 → 状态栏出现「本地识别…」+ 首个可操作候选行（页面时钟）；
- * - `pageElapsedMs` 与 `analyzerMs`：页面时钟 vs 状态栏里「用时 N ms」的分析器时钟。
+ * - `pageElapsedMs`：发出入口点击前 → 同一快照可见识别状态和首个可操作候选。
+ * - `analyzerMs`：状态栏报告的分析器内部时钟。
  *
  * 硬断言：冷轮零命中、暖轮复用缓存、两次的识别+命中数覆盖 96 张。
  */
@@ -186,28 +186,50 @@ class IntentLargeBatchEntryUiTest {
         return false
     }
 
-    /** 只认「凑一批列表行」里的缩略图（有可点祖先、行高小于半屏），不点背景 Deck 卡片。 */
-    private fun intentListThumbNodes(fileName: String): List<Any> {
-        val root = ins.uiAutomation.rootInActiveWindow ?: return emptyList()
-        val out = mutableListOf<Any>()
-        fun walk(n: android.view.accessibility.AccessibilityNodeInfo?, depth: Int) {
-            if (n == null || depth > 40) return
-            if (n.contentDescription?.toString() == fileName) {
-                var cur = n.parent
-                var hops = 0
-                while (cur != null && hops < 6) {
-                    if (cur.isClickable) {
-                        val r = android.graphics.Rect(); cur.getBoundsInScreen(r)
-                        if (r.height() in 1..(ctx.resources.displayMetrics.heightPixels / 2)) out += n
-                        break
-                    }
-                    cur = cur.parent; hops++
-                }
-            }
-            for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+    private data class ReadyBatch(val status: String, val candidate: String)
+
+    private fun readyBatch(names: Set<String>): ReadyBatch? {
+        val root = ins.uiAutomation.rootInActiveWindow ?: return null
+        if (root.packageName?.toString() != ctx.packageName) return null
+        var status: String? = null
+        var candidate: String? = null
+
+        fun scan(node: AccessibilityNodeInfo?, insideCandidate: Boolean) {
+            if (node == null || !node.isVisibleToUser) return
+            val label = node.text?.toString()
+            if (label?.startsWith("本地识别") == true) status = label
+            // The staged list and Deck may also expose the same filenames.
+            // The batch row is an enabled, actionable checkbox.
+            val action = node.isEnabled && node.isCheckable && node.isClickable &&
+                node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
+            val inRow = insideCandidate || action
+            val name = node.contentDescription?.toString()
+            if (inRow && candidate == null && name in names) candidate = name
+            for (index in 0 until node.childCount) scan(node.getChild(index), inRow)
         }
-        walk(root, 0)
-        return out
+        scan(root, false)
+        return ReadyBatch(status ?: return null, candidate ?: return null)
+    }
+
+    private fun awaitEntryTarget(): Rect? {
+        val deadline = now() + 30_000L
+        while (now() < deadline) {
+            val target = find("按整理目的凑一批")
+            if (target?.isVisibleToUser == true && target.isEnabled && target.isClickable) {
+                val bounds = Rect().also(target::getBoundsInScreen)
+                if (!bounds.isEmpty) return bounds
+            }
+            SystemClock.sleep(50)
+        }
+        return null
+    }
+
+    private fun recordInvalidEntry(pass: String, reason: String, started: Long? = null): Nothing {
+        println("[ocr-large-ui-benchmark] " + JSONObject()
+            .put("phase", "invalid-entry").put("cacheState", pass)
+            .put("reason", reason)
+            .put("attemptElapsedMs", started?.let { SystemClock.elapsedRealtime() - it } ?: JSONObject.NULL))
+        error("凑一批（$pass）：$reason，屏幕：${screenTexts()}")
     }
 
     private fun startApp() {
@@ -272,58 +294,40 @@ class IntentLargeBatchEntryUiTest {
         openStagedCleanupCandidates()
 
         for (pass in listOf("cold", "warm")) {
-            // 进入凑一批页：点列表项后必须确认真的换页（页头副标题只在该页出现），
-            // 单次 input tap 可能落空（Compose 行点击与 a11y 时序），带重试。
-            val entered = {
-                var ok = false
-                val entryDeadline = now() + 30_000L
-                while (now() < entryDeadline && !ok) {
-                    val target = find("按整理目的凑一批") ?: run {
-                        android.os.SystemClock.sleep(400); continue
-                    }
-                    val b = android.graphics.Rect().also { target.getBoundsInScreen(it) }
-                    if (!b.isEmpty) {
-                        shell("input tap ${b.centerX()} ${b.centerY()}")
-                        android.os.SystemClock.sleep(1200)
-                    }
-                    ok = screenTexts().any {
-                        it.contains("只排序，不会自动删除；仍由你决定保留或移入回收站")
-                    }
-                }
-                ok
-            }()
-            assertTrue("凑一批页必须能进入（pass=$pass）", entered)
-            val started = now()
-            val deadline = started + 240_000L
-            var firstReadyMs = -1L
-            var ocrStatus: String? = null
-            while (now() < deadline) {
-                ocrStatus = screenTexts().firstOrNull { it.startsWith("本地识别") }
-                if (ocrStatus != null) {
-                    val ready = names.firstOrNull { intentListThumbNodes(it).isNotEmpty() }
-                    if (ready != null) {
-                        firstReadyMs = now() - started
-                        break
-                    }
-                }
-                android.os.SystemClock.sleep(50)
+            val target = awaitEntryTarget() ?: recordInvalidEntry(pass, "entry-target-not-found")
+            if (readyBatch(names) != null) recordInvalidEntry(pass, "result-visible-before-click")
+            val tap = "input tap ${target.centerX()} ${target.centerY()}"
+            val started = SystemClock.elapsedRealtime()
+            // Dispatch once. A late action may have already started a cold analysis.
+            try {
+                shell(tap)
+            } catch (failure: Exception) {
+                recordInvalidEntry(pass, "tap-dispatch-failed: ${failure.javaClass.simpleName}", started)
             }
-            assertNotNull("凑一批必须显示可操作的结果", ocrStatus)
-            assertTrue("必须在时限内等到首个可操作行", firstReadyMs > 0)
+            val deadline = started + 240_000L
+            var ready: ReadyBatch? = null
+            while (SystemClock.elapsedRealtime() < deadline) {
+                ready = readyBatch(names)
+                if (ready != null) break
+                SystemClock.sleep(50)
+            }
+            val pageElapsedMs = SystemClock.elapsedRealtime() - started
+            val result = ready ?: recordInvalidEntry(pass, "result-not-ready-after-single-tap", started)
+            val ocrStatus = result.status
             val attempts = checkNotNull(
-                Regex("本地识别 (\\d+) 张").find(ocrStatus!!)
+                Regex("本地识别 (\\d+) 张").find(ocrStatus)
             ).groupValues[1].toInt()
             val hits = Regex("复用缓存 (\\d+) 张").find(ocrStatus)?.groupValues?.get(1)?.toInt() ?: 0
-            val analyzerMs = Regex("用时 (\\d+) ms").find(ocrStatus)?.groupValues?.get(1)?.toLong() ?: -1L
+            val analyzerMs = Regex("用时 (\\d+) ms").find(ocrStatus)?.groupValues?.get(1)?.toLong()
+                ?: error("缺少分析器耗时：$ocrStatus")
             assertEquals(96, attempts + hits)
             if (pass == "cold") assertEquals(0, hits) else assertTrue("暖轮必须复用缓存", hits > 0)
             println("[ocr-large-ui-benchmark] " + JSONObject()
                 .put("phase", "measure").put("cacheState", pass)
-                .put("candidateCount", 96).put("width", 720).put("height", 1280)
+                .put("candidateCount", 96).put("firstCandidate", result.candidate)
                 .put("textAssist", false)
-                .put("firstReadyMs", firstReadyMs)
+                .put("pageElapsedMs", pageElapsedMs)
                 .put("analyzerMs", analyzerMs)
-                .put("pageOverheadMs", firstReadyMs - analyzerMs)
                 .put("ocrAttempts", attempts).put("cacheHits", hits)
                 .put("ocrStatus", ocrStatus))
             if (pass == "cold") {
