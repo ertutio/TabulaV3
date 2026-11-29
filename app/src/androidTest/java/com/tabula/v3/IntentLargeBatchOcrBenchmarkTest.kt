@@ -9,6 +9,7 @@ import android.provider.MediaStore
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tabula.v3.data.intent.IntentBatchAnalyzer
+import com.tabula.v3.data.intent.IntentBatchBuilder
 import com.tabula.v3.data.intent.IntentBatchTimings
 import com.tabula.v3.data.intent.IntentVerdictCache
 import com.tabula.v3.data.intent.TesseractTextRecognizer
@@ -325,7 +326,35 @@ class IntentLargeBatchOcrBenchmarkTest {
             assertEquals(0, cold.usedCacheCount)
             assertEquals("超出容量后缓存必须封顶 400 条", 400, cache.size())
 
-            // 暖轮：96 张原夹具中，在淘汰中幸存的那部分命中；被淘汰的重识别。
+            // ---- 冷轮后、暖轮前：按媒体身份核对留存与淘汰名单 ----
+            // 原 96 张的身份键（卷|ID）；复制体名以 capacity- 开头，可区分两群。
+            val originalNames = manifest.map { it.file }.toSet()
+            val identitiesOf = images.associate {
+                IntentBatchBuilder.cleanupIdentity(it) to it.displayName
+            }
+            val inCacheAfterCold = cache.retainedIdentityKeys()
+            val originalRetainedKeys = inCacheAfterCold.filter { identitiesOf[it] in originalNames }
+            val copyRetainedKeys = inCacheAfterCold.filter { identitiesOf[it] !in originalNames }
+            assertEquals(
+                "留存名单必须恰好 400 条（缓存条目数=身份键数）",
+                400, inCacheAfterCold.size
+            )
+            val evictedIdentities = identitiesOf.keys - inCacheAfterCold
+            val evictedOriginals = evictedIdentities.count { identitiesOf[it] in originalNames }
+            val evictedCopies = evictedIdentities.count { identitiesOf[it] !in originalNames }
+            assertEquals("淘汰总数 = 410 - 400", 10, evictedIdentities.size)
+            println("[ocr-large-benchmark] " + JSONObject()
+                .put("phase", "capacity-inventory")
+                .put("cacheEntriesAfterCold", inCacheAfterCold.size)
+                .put("originalRetained", originalRetainedKeys.size)
+                .put("copyRetained", copyRetainedKeys.size)
+                .put("evictedTotal", evictedIdentities.size)
+                .put("evictedOriginals", evictedOriginals)
+                .put("evictedCopies", evictedCopies)
+                .put("evictedNames", JSONArray(evictedIdentities.sorted().map { identitiesOf[it] }))
+            )
+
+            // 暖轮：命中名单应与冷轮留存名单一致；重识别 = 被淘汰的那批。
             timings = null
             val warmStart = System.nanoTime()
             val warm = analyzer.analyze(
@@ -335,8 +364,9 @@ class IntentLargeBatchOcrBenchmarkTest {
             val warmReadyMs = (System.nanoTime() - warmStart) / 1_000_000.0
             val warmTimings = checkNotNull(timings)
             assertEquals(410, warm.ocrAttemptCount + warm.usedCacheCount)
+            assertEquals("暖轮重新识别数必须等于淘汰数", evictedIdentities.size, warm.ocrAttemptCount)
+            assertEquals("暖轮命中数必须等于留存数", inCacheAfterCold.size, warm.usedCacheCount)
             assertEquals("暖轮后缓存仍为 400 条", 400, cache.size())
-            val retainedOriginal = images.size - warm.ocrAttemptCount
             println("[ocr-large-benchmark] " + JSONObject()
                 .put("phase", "capacity")
                 .put("candidateCount", images.size)
@@ -352,8 +382,10 @@ class IntentLargeBatchOcrBenchmarkTest {
                 .put("warmNativeMs", warmTimings.nativeRecognitionNanos / 1_000_000.0)
                 .put("warmOcrAttempts", warm.ocrAttemptCount)
                 .put("warmCacheHits", warm.usedCacheCount)
-                .put("retainedOriginals", retainedOriginal)
-                .put("evictedCount", 410 - 400)
+                .put("originalsRetainedInCache", originalRetainedKeys.size)
+                .put("evictedCount", evictedIdentities.size)
+                .put("evictedOriginals", evictedOriginals)
+                .put("evictedCopies", evictedCopies)
             )
         } finally {
             cache.clear()

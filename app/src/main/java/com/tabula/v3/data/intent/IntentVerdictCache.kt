@@ -149,6 +149,12 @@ class IntentVerdictCache(
     /** 当前缓存条目数（测试与设置页展示用）。 */
     fun size(): Int = prefs.all.keys.count { it.startsWith(KEY_PREFIX) }
 
+    /** 在缓存的媒体身份键集合（测量与诊断用；identityKey = `卷|ID`）。 */
+    fun retainedIdentityKeys(): Set<String> = prefs.all.keys
+        .filter { it.startsWith(KEY_PREFIX) }
+        .map { it.removePrefix(KEY_PREFIX) }
+        .toSet()
+
     // ---------------- 编码 ----------------
 
     private fun keyOf(identityKey: String): String = "$KEY_PREFIX$identityKey"

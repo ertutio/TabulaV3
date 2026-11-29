@@ -7,6 +7,11 @@ on:
       - feature/intent-opencode-go-2026-11-25
       - perf/ocr-large-batch-baseline
   workflow_dispatch:
+    inputs:
+      run_large_batch:
+        description: 'Run #105 large-batch OCR measurements (96 + 410 fixtures); default off'
+        required: false
+        default: 'false'
 
 permissions:
   contents: read
@@ -138,6 +143,8 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 70
+    env:
+      RUN_LARGE_BATCH: ${{ github.event.inputs.run_large_batch || 'false' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -207,17 +214,35 @@ jobs:
             grep -Fx 'OK (11 tests)' device-results/instrumentation-page.txt
             grep -F '[ocr-ui-benchmark] ' device-results/stdout-page.txt > device-results/ocr-ui-benchmark.txt
             test "$(wc -l < device-results/ocr-ui-benchmark.txt)" -eq 2
-            # #105 大批量 OCR 基线（96 张夹具 + 410 张容量边界）：独立测试类，单独跑
-            adb logcat -c || true
-            timeout 2400s adb shell am instrument -w -r -e class com.tabula.v3.IntentLargeBatchOcrBenchmarkTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-large.txt 2>&1 || true
-            cat device-results/instrumentation-large.txt
-            adb logcat -d -s System.out > device-results/stdout-large.txt || true
-            grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-large.txt > device-results/summary-large.txt || true
-            cat device-results/summary-large.txt
-            grep -Fx 'OK (2 tests)' device-results/instrumentation-large.txt
-            grep -F '[ocr-large-benchmark] ' device-results/stdout-large.txt > device-results/ocr-large-benchmark.txt
-            # 3 rounds x (cold+warm) + setup + capacity = 8 lines
-            test "$(wc -l < device-results/ocr-large-benchmark.txt)" -eq 8
+            # #105 大批量 OCR 基线（96 张夹具 + 410 张容量边界）：只在显式开启时跑，
+            # 常规 push 验证保持原有三条链路不增加耗时。emulator-runner 的 script
+            # 通过 env 注入 dispatch 输入；push 触发时 env 为空串 → 跳过。
+            if [ "${RUN_LARGE_BATCH:-}" = "true" ]; then
+              adb logcat -c || true
+              timeout 2400s adb shell am instrument -w -r -e class com.tabula.v3.IntentLargeBatchOcrBenchmarkTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-large.txt 2>&1 || true
+              cat device-results/instrumentation-large.txt
+              adb logcat -d -s System.out > device-results/stdout-large.txt || true
+              grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-large.txt > device-results/summary-large.txt || true
+              cat device-results/summary-large.txt
+              grep -Fx 'OK (2 tests)' device-results/instrumentation-large.txt
+              grep -F '[ocr-large-benchmark] ' device-results/stdout-large.txt > device-results/ocr-large-benchmark.txt
+              # setup + inventory + 3 rounds x (cold+warm) + capacity = 9 lines
+              test "$(wc -l < device-results/ocr-large-benchmark.txt)" -eq 9
+              # 实际入口的首张可操作时间（同 96 张夹具）：页面时钟 vs 分析器时钟
+              adb logcat -c || true
+              timeout 1800s adb shell am instrument -w -r -e class com.tabula.v3.IntentLargeBatchEntryUiTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-large-ui.txt 2>&1 || true
+              cat device-results/instrumentation-large-ui.txt
+              adb logcat -d -s System.out > device-results/stdout-large-ui.txt || true
+              grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-large-ui.txt > device-results/summary-large-ui.txt || true
+              cat device-results/summary-large-ui.txt
+              grep -Fx 'OK (1 test)' device-results/instrumentation-large-ui.txt
+              grep -F '[ocr-large-ui-benchmark] ' device-results/stdout-large-ui.txt > device-results/ocr-large-ui-benchmark.txt
+              # setup + cold + warm = 3 lines
+              test "$(wc -l < device-results/ocr-large-ui-benchmark.txt)" -eq 3
+            else
+              echo "large-batch measurement skipped (run_large_batch != true)" > device-results/ocr-large-benchmark.txt
+              echo "large-batch UI measurement skipped (run_large_batch != true)" > device-results/ocr-large-ui-benchmark.txt
+            fi
       - name: Summarise
         if: always()
         run: |
