@@ -1,0 +1,13 @@
+INSTRUMENTATION_STATUS: class=com.tabula.v3.IntentLargeBatchOcrBenchmarkTest
+INSTRUMENTATION_STATUS: numtests=2
+INSTRUMENTATION_STATUS: test=measuresColdAndWarmOnLargeBatch
+INSTRUMENTATION_STATUS: class=com.tabula.v3.IntentLargeBatchOcrBenchmarkTest
+INSTRUMENTATION_STATUS: numtests=2
+INSTRUMENTATION_STATUS: test=measuresColdAndWarmOnLargeBatch
+INSTRUMENTATION_STATUS: class=com.tabula.v3.IntentLargeBatchOcrBenchmarkTest
+INSTRUMENTATION_STATUS: numtests=2
+INSTRUMENTATION_STATUS: test=measuresReopenBeyondCacheCapacity
+INSTRUMENTATION_STATUS: class=com.tabula.v3.IntentLargeBatchOcrBenchmarkTest
+INSTRUMENTATION_STATUS: numtests=2
+INSTRUMENTATION_STATUS: test=measuresReopenBeyondCacheCapacity
+OK (2 tests)

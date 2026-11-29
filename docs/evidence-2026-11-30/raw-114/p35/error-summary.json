@@ -1,0 +1,22 @@
+{
+  "evidence_kind": "EMULATOR",
+  "note": "本目录全部为模拟器（CI emulator）采集，不代表真机表现。",
+  "sdk": 35,
+  "checks": [
+    {
+      "step": "install debug apk",
+      "ok": true,
+      "detail": ""
+    }
+  ],
+  "failures": [],
+  "model": "sdk_gphone64_x86_64",
+  "fingerprint": "google/sdk_gphone64_x86_64/emu64xa:15/AE3A.240806.043/12960925:userdebug/dev-keys",
+  "screen": [
+    1080,
+    2400
+  ],
+  "error": "RuntimeError: adb shell uiautomator dump /sdcard/ui.xml -> 1\nadb: device 'emulator-5554' not found\n",
+  "success": false,
+  "environment_unavailable": "RuntimeError: adb shell uiautomator dump /sdcard/ui.xml -> 1\nadb: device 'emulator-5554' not found\n"
+}

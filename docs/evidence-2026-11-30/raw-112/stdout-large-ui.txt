@@ -1,0 +1,4 @@
+--------- beginning of main
+11-29 18:05:47.066  7096  7109 I System.out: [ocr-large-ui-benchmark] {"phase":"setup","candidateCount":96,"textAssist":false,"entry":"staged-cleanup -> intent-batch"}
+11-29 18:07:05.975  7096  7109 I System.out: [ocr-large-ui-benchmark] {"phase":"measure","cacheState":"cold","candidateCount":96,"width":720,"height":1280,"textAssist":false,"firstReadyMs":47943,"analyzerMs":49816,"pageOverheadMs":-1873,"ocrAttempts":96,"cacheHits":0,"ocrStatus":"本地识别 96 张，用时 49816 ms"}
+11-29 18:07:08.939  7096  7109 I System.out: [ocr-large-ui-benchmark] {"phase":"measure","cacheState":"warm","candidateCount":96,"width":720,"height":1280,"textAssist":false,"firstReadyMs":3,"analyzerMs":101,"pageOverheadMs":-98,"ocrAttempts":0,"cacheHits":96,"ocrStatus":"本地识别 0 张，复用缓存 96 张，用时 101 ms"}

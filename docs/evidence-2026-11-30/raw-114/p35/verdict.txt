@@ -1,0 +1,9 @@
+ENV_UNAVAILABLE RuntimeError: adb shell uiautomator dump /sdcard/ui.xml -> 1
+adb: device 'emulator-5554' not found
+
+INCONSISTENT success=false 但没有失败检查项，按未完成处理
+viewer(n/a: MODE=probe 本 job 不跑设备测试)
+[API 35] probe: probe(checks=1,failed=0,env=1,success=False)
+[API 35] viewer: viewer(n/a: MODE=probe 本 job 不跑设备测试)
+[API 35] assertion_failed=False env_error=True -> exit 2
+[API 35] detail=probe(checks=1,failed=0,env=1,success=False); viewer(n/a: MODE=probe 本 job 不跑设备测试)

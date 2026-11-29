@@ -1,0 +1,5 @@
+viewer(n/a: MODE=probe 本 job 不跑设备测试)
+[API 31] probe: probe(checks=3,failed=0,env=0,success=True)
+[API 31] viewer: viewer(n/a: MODE=probe 本 job 不跑设备测试)
+[API 31] assertion_failed=False env_error=False -> exit 0
+[API 31] detail=probe(checks=3,failed=0,env=0,success=True); viewer(n/a: MODE=probe 本 job 不跑设备测试)

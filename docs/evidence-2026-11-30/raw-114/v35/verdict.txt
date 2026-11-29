@@ -1,0 +1,5 @@
+probe(n/a: MODE=viewer 本 job 不跑探针)
+[API 35] probe: probe(n/a: MODE=viewer 本 job 不跑探针)
+[API 35] viewer: viewer(exit=2)
+[API 35] assertion_failed=False env_error=True -> exit 2
+[API 35] detail=probe(n/a: MODE=viewer 本 job 不跑探针); viewer(exit=2)

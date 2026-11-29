@@ -1,0 +1,7 @@
+INSTRUMENTATION_STATUS: class=com.tabula.v3.IntentLargeBatchEntryUiTest
+INSTRUMENTATION_STATUS: numtests=1
+INSTRUMENTATION_STATUS: test=measuresFirstUsableBatchOn96Fixtures
+INSTRUMENTATION_STATUS: class=com.tabula.v3.IntentLargeBatchEntryUiTest
+INSTRUMENTATION_STATUS: numtests=1
+INSTRUMENTATION_STATUS: test=measuresFirstUsableBatchOn96Fixtures
+OK (1 test)
