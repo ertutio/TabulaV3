@@ -140,7 +140,7 @@ class TesseractTextRecognizer(
          * 缩到长边 [maxSide] 像素：Tesseract 对超大图没有额外收益，却会显著变慢。
          * 用 inSampleSize 逐级减半，避免一次分配整张大图。
          */
-        fun decodeForOcr(context: Context, uri: Uri, maxSide: Int = 1600): Bitmap? {
+        fun decodeForOcr(context: Context, uri: Uri, maxSide: Int = 1200): Bitmap? {
             return try {
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 context.contentResolver.openInputStream(uri)?.use {

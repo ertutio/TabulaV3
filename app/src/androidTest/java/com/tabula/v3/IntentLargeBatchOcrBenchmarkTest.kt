@@ -174,7 +174,8 @@ class IntentLargeBatchOcrBenchmarkTest {
         )
 
         try {
-            repeat(3) { round ->
+            val rounds = if (InstrumentationRegistry.getArguments().getString("pixelPair") == "true") 1 else 3
+            repeat(rounds) { round ->
                 cache.clear()
                 recognizer.close()
                 recognizer = TesseractTextRecognizer(context)

@@ -1,0 +1,127 @@
+name: Compare OCR decode pixels on API 36
+
+on:
+  push:
+    branches: [perf/ocr-lower-decode-pixels]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  OCR_BASELINE_SHA: 856fc4eadcdbea7aa61698ea9824b547a62a5c89
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          path: experiment
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          ref: ${{ env.OCR_BASELINE_SHA }}
+          path: baseline
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Install build SDK
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
+      - name: Build exact baseline app
+        working-directory: baseline
+        run: |
+          test "$(git rev-parse HEAD)" = "$OCR_BASELINE_SHA"
+          test -z "$(git status --porcelain)"
+          bash ./gradlew --no-daemon --stacktrace :app:assembleDebug
+      - name: Build experiment app and common instrumentation
+        working-directory: experiment
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          bash ./gradlew --no-daemon --stacktrace :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: Verify app and test APK identity and hash packaged fixtures
+        run: python3 experiment/benchmark/scripts/ocr_pixel_pair.py build
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: OcrPixelPair-apks
+          path: pair-apks/
+          if-no-files-found: error
+          retention-days: 30
+
+  device:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [AB, BA]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      OCR_PAIR_ORDER: ${{ matrix.order }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: OcrPixelPair-apks
+          path: pair-apks/
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Measure both app APKs on the same emulator
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 3072M
+          disk-size: 8G
+          avd-name: tabula-ocr-pixel-pair
+          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics -camera-back none -camera-front none -timezone UTC
+          disable-animations: true
+          script: python3 benchmark/scripts/ocr_pixel_pair.py device
+      - name: Validate raw test counts and paired device state
+        if: always()
+        run: python3 benchmark/scripts/ocr_pixel_pair.py gate
+      - name: Upload raw measurements and diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: OcrPixelPair-raw-${{ matrix.order }}
+          path: pair-raw/
+          if-no-files-found: error
+          retention-days: 30
+
+  report:
+    needs: device
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: OcrPixelPair-raw-*
+          path: pair-input/
+      - name: Compare paired timing and quality evidence
+        if: always()
+        run: python3 benchmark/scripts/report_ocr_pixel_pair.py pair-input pair-report
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: OcrPixelPair-report
+          path: pair-report/
+          if-no-files-found: warn
+          retention-days: 30
