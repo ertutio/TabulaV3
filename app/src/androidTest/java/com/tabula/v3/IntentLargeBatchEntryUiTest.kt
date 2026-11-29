@@ -27,7 +27,7 @@ import org.junit.runner.RunWith
  * 与 12 张版 `IntentBatchPageFlowTest.measuresTimeToFirstUsableBatchFromCleanup` 的分工：
  * 那条钉入口链路行为；本条把候选放大到 96 张，**同时记录两个时钟**：
  * - `pageElapsedMs`：发出入口点击前 → 同一快照可见识别状态和首个可操作候选。
- * - `analyzerMs`：状态栏报告的分析器内部时钟。
+ * - `analyzerMs`：同一轮分析结果的调试计时记录。
  *
  * 硬断言：冷轮零命中、暖轮复用缓存、两次的识别+命中数覆盖 96 张。
  */
@@ -232,6 +232,21 @@ class IntentLargeBatchEntryUiTest {
         error("凑一批（$pass）：$reason，屏幕：${screenTexts()}")
     }
 
+    private fun analyzerDuration(started: Long, readyAt: Long, attempts: Int, hits: Int): Long {
+        val record = Regex("finished=(\\d+) analyzerMs=(\\d+) attempts=(\\d+) hits=(\\d+)")
+        val records = shell("logcat -d --pid=${android.os.Process.myPid()} -s IntentBatchBenchmark:I")
+            .lineSequence()
+            .mapNotNull(record::find)
+            .filter {
+                val (_, _, recordedAttempts, recordedHits) = it.destructured
+                it.groupValues[1].toLong() in started..readyAt &&
+                    recordedAttempts.toInt() == attempts && recordedHits.toInt() == hits
+            }
+            .toList()
+        check(records.size == 1) { "本轮分析完成记录应有一条，实际 ${records.size} 条" }
+        return records.single().groupValues[2].toLong()
+    }
+
     private fun startApp() {
         val intent = android.content.Intent(ctx, MainActivity::class.java)
             .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -311,15 +326,15 @@ class IntentLargeBatchEntryUiTest {
                 if (ready != null) break
                 SystemClock.sleep(50)
             }
-            val pageElapsedMs = SystemClock.elapsedRealtime() - started
+            val readyAt = SystemClock.elapsedRealtime()
+            val pageElapsedMs = readyAt - started
             val result = ready ?: recordInvalidEntry(pass, "result-not-ready-after-single-tap", started)
             val ocrStatus = result.status
             val attempts = checkNotNull(
                 Regex("本地识别 (\\d+) 张").find(ocrStatus)
             ).groupValues[1].toInt()
             val hits = Regex("复用缓存 (\\d+) 张").find(ocrStatus)?.groupValues?.get(1)?.toInt() ?: 0
-            val analyzerMs = Regex("用时 (\\d+) ms").find(ocrStatus)?.groupValues?.get(1)?.toLong()
-                ?: error("缺少分析器耗时：$ocrStatus")
+            val analyzerMs = analyzerDuration(started, readyAt, attempts, hits)
             assertEquals(96, attempts + hits)
             if (pass == "cold") assertEquals(0, hits) else assertTrue("暖轮必须复用缓存", hits > 0)
             println("[ocr-large-ui-benchmark] " + JSONObject()
