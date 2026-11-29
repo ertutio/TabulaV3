@@ -272,12 +272,28 @@ class IntentLargeBatchEntryUiTest {
         openStagedCleanupCandidates()
 
         for (pass in listOf("cold", "warm")) {
-            waitForTextContaining("按整理目的凑一批")
-            val target = checkNotNull(find("按整理目的凑一批"))
-            val bounds = android.graphics.Rect().also { target.getBoundsInScreen(it) }
-            assertTrue("凑一批入口必须可见", !bounds.isEmpty)
+            // 进入凑一批页：点列表项后必须确认真的换页（页头副标题只在该页出现），
+            // 单次 input tap 可能落空（Compose 行点击与 a11y 时序），带重试。
+            val entered = {
+                var ok = false
+                val entryDeadline = now() + 30_000L
+                while (now() < entryDeadline && !ok) {
+                    val target = find("按整理目的凑一批") ?: run {
+                        android.os.SystemClock.sleep(400); continue
+                    }
+                    val b = android.graphics.Rect().also { target.getBoundsInScreen(it) }
+                    if (!b.isEmpty) {
+                        shell("input tap ${b.centerX()} ${b.centerY()}")
+                        android.os.SystemClock.sleep(1200)
+                    }
+                    ok = screenTexts().any {
+                        it.contains("只排序，不会自动删除；仍由你决定保留或移入回收站")
+                    }
+                }
+                ok
+            }()
+            assertTrue("凑一批页必须能进入（pass=$pass）", entered)
             val started = now()
-            shell("input tap ${bounds.centerX()} ${bounds.centerY()}")
             val deadline = started + 240_000L
             var firstReadyMs = -1L
             var ocrStatus: String? = null
@@ -311,7 +327,7 @@ class IntentLargeBatchEntryUiTest {
                 .put("ocrAttempts", attempts).put("cacheHits", hits)
                 .put("ocrStatus", ocrStatus))
             if (pass == "cold") {
-                // 返回凑一批入口，重开（同进程暖轮）
+                // 返回凑一批入口（候选页），暖轮重进；退回判据 = 入口行重新可见
                 var back: android.view.accessibility.AccessibilityNodeInfo? = null
                 fun collectBack(n: android.view.accessibility.AccessibilityNodeInfo?) {
                     if (n == null) return
@@ -324,7 +340,7 @@ class IntentLargeBatchEntryUiTest {
                 assertTrue("前景返回按钮必须响应", node?.performAction(
                     android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK
                 ) == true)
-                waitForTextContaining("按整理目的凑一批")
+                waitForTextContaining("换来源")
             }
         }
     }
