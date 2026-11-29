@@ -86,7 +86,7 @@ image.size > 0L && image.size in recycleSizes &&
 ### 3.1 CI（ubuntu-24.04）
 
 CI 的绝对耗时比本机高（共享 runner、JIT 更冷），但**比例更干净**。
-两次独立 run 同一份输入：
+三次独立 run 同一份输入：
 
 run [46163623457](https://github.com/ertutio/TabulaV3/actions/runs/46163623457)（`90bf0b9`）：
 
@@ -97,7 +97,7 @@ run [46163623457](https://github.com/ertutio/TabulaV3/actions/runs/46163623457)�
 | 20,000 | 64.07 | 1.00 | 64.4× |
 | 50,000 | 157.53 | 2.49 | 63.4× |
 
-run [46164971978](https://github.com/ertutio/TabulaV3/actions/runs/46164971978)（`306d1e8`，最终提交）：
+run [46164971978](https://github.com/ertutio/TabulaV3/actions/runs/46164971978)（`306d1e8`）：
 
 | 库内张数 | 旧 (ms) | 新 (ms) | 倍数 |
 |---|---|---|---|
@@ -106,12 +106,21 @@ run [46164971978](https://github.com/ertutio/TabulaV3/actions/runs/46164971978)�
 | 20,000 | 52.70 | 0.91 | 57.8× |
 | 50,000 | 126.02 | 2.14 | 58.8× |
 
-两次都是旧实现 2k→50k 增长约 24×（线性），新实现约 4.7–5.0×。
-倍数在 2,000 张时偏低（11.8×）是因为固定开销占比大；库越大倍数越稳定在 58–64×。
+run [46259515834](https://github.com/ertutio/TabulaV3/actions/runs/46259515834)（`29fe071`，PR 当前 HEAD）：
+
+| 库内张数 | 旧 (ms) | 新 (ms) | 倍数 |
+|---|---|---|---|
+| 2,000 | 6.28 | 0.52 | 12.0× |
+| 10,000 | 31.47 | 0.50 | 62.4× |
+| 20,000 | 63.90 | 1.01 | 63.4× |
+| 50,000 | 156.10 | 2.46 | 63.6× |
+
+三次都是旧实现 2k→50k 增长约 24–25×（线性），新实现约 4.7–5.0×。
+倍数在 2,000 张时偏低（约 12×）是因为固定开销占比大；库越大越稳定在 58–64×。
 
 `duplicate-scan-measurements.txt` 产物里就是这些行，由 CI 从测试 XML 的
-`system-out` 抽出（`sed` 剥掉 `<system-out><![CDATA[` 外壳，已确认产物里
-不含 `CDATA` 字样）。
+`system-out` 抽出（`sed` 剥掉 `<system-out><![CDATA[` 外壳；三次产物里
+`CDATA` 出现次数均为 0）。
 
 三轮独立运行的原始数字（本机，同一份输入，`--rerun-tasks`）：
 
@@ -198,11 +207,11 @@ run3  2000: 4.62/0.34   10000: 16.86/0.29   20000: 32.44/0.63   50000: 81.76/1.6
 | 全量 JVM 单测（CI） | `verify-duplicate-versions.yml` build job | `classes=142 tests=1225 failures=0 errors=0 skipped=0` |
 | androidTest 编译 | `:app:compileDebugAndroidTestKotlin` | 通过 |
 | APK 构建 | `:app:assembleDebug :app:assembleDebugAndroidTest` | 通过 |
-| 设备验证 pixel_6 | run 46164971978 device (pixel_6)，1080x2400 @420，night | dup `OK (9 tests)` / gate `OK (4 tests)` / hint `OK (4 tests)` |
-| 设备验证 pixel_4 | run 46164971978 device (pixel_4)，1080x2280 @440，night | dup `OK (9 tests)` / gate `OK (4 tests)` / hint `OK (4 tests)` |
+| 设备验证 pixel_6 | run 46259515834 device (pixel_6)，1080x2400 @420，night | dup `OK (9 tests)` / gate `OK (4 tests)` / hint `OK (4 tests)` |
+| 设备验证 pixel_4 | run 46259515834 device (pixel_4)，1080x2280 @440，night | dup `OK (9 tests)` / gate `OK (4 tests)` / hint `OK (4 tests)` |
 
-最终提交 `306d1e8` 的 CI run：<https://github.com/ertutio/TabulaV3/actions/runs/46164971978>
-（build 16:24:19Z→16:27:41Z，两个 device job 16:27:44Z 起，均 success）
+PR HEAD `29fe071` 的 CI run：<https://github.com/ertutio/TabulaV3/actions/runs/46259515834>
+（build / device (pixel_6) / device (pixel_4) 三个 job 全 success）
 
 设备侧新增三条（`DuplicateVersionsDeviceTest`，6 → 9）：
 
