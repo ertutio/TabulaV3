@@ -822,7 +822,7 @@ class IntentBatchPageFlowTest {
         startApp()
         openStagedCleanupCandidates(hasSelectedSource = useUndo)
         openIntentBatch()
-        if (!useUndo) waitForAnalysisSettled()
+        waitForAnalysisSettled()
 
         // 1) 未选任何图时，提交按钮必须是禁用态
         val submitBefore = submitButtonState()
