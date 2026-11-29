@@ -1,7 +1,7 @@
 package com.tabula.v3.ui.components
 
 import android.content.pm.ActivityInfo
-import android.graphics.Bitmap
+import android.os.Build
 import android.os.SystemClock
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
@@ -40,6 +40,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.pointer.pointerInput
@@ -48,12 +49,12 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
-import coil.request.ImageRequest
-import coil.size.Precision
+import coil.decode.DataSource
 import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.di.CoilSetup
 import com.tabula.v3.ui.util.deckViewerThumbnailRequest
@@ -62,23 +63,18 @@ import com.tabula.v3.ui.util.gridThumbnailCacheKey
 import com.tabula.v3.ui.util.viewerHdRequest
 import com.tabula.v3.ui.util.findActivity
 import com.tabula.v3.ui.util.rememberImageFeatures
+import com.tabula.v3.ui.components.liquidglass.ViewerBackdropWiring
+import com.tabula.v3.ui.components.liquidglass.fitInsideRect
+import com.tabula.v3.ui.components.liquidglass.rememberViewerBackdropPhoto
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.tabula.v3.ui.components.liquidglass.LiquidGlassPhotoBackdropViewer
 import com.tabula.v3.ui.components.liquidglass.LiquidGlassBackdropSpec
 import com.tabula.v3.ui.components.liquidglass.ViewerBackdropSync
-import com.tabula.v3.ui.components.liquidglass.ViewerBackdropDecision
 import com.tabula.v3.ui.components.liquidglass.rememberLiquidGlassBackdropState
 import com.tabula.v3.ui.components.liquidglass.PhotoDisplayRect
 import com.tabula.v3.ui.components.liquidglass.ViewerBackdropAuditLine
-import com.tabula.v3.ui.components.liquidglass.rememberViewerBackdropWiring
-import com.tabula.v3.ui.components.ActionIconButton
-import com.tabula.v3.ui.components.LocalLiquidGlassEnabled
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.foundation.layout.statusBars
 
 /**
  * 查看器覆盖层状态
@@ -167,7 +163,23 @@ fun ViewerOverlay(
     val pressDelayMs = 80L
     
     // 高清图加载状态
-    var isHdImageLoaded by remember(photoIdentity, image.dateModified) { mutableStateOf(false) }
+    var hdPhotoState by remember(photoIdentity, image.dateModified) {
+        mutableStateOf<AsyncImagePainter.State>(AsyncImagePainter.State.Empty)
+    }
+    var settledHdPhoto by remember(photoIdentity, image.dateModified) {
+        mutableStateOf<AsyncImagePainter.State.Success?>(null)
+    }
+    LaunchedEffect(photoIdentity, image.dateModified, hdPhotoState) {
+        settledHdPhoto = null
+        val photo = hdPhotoState as? AsyncImagePainter.State.Success ?: return@LaunchedEffect
+        val intrinsicSize = photo.painter.intrinsicSize
+        if (intrinsicSize == Size.Unspecified || intrinsicSize.width <= 0f || intrinsicSize.height <= 0f) {
+            return@LaunchedEffect
+        }
+        // The displayed HD request crossfades over the thumbnail on a cache miss.
+        if (photo.result.dataSource != DataSource.MEMORY_CACHE) delay(200L)
+        settledHdPhoto = photo
+    }
     
     // 超高清图加载状态（用于放大时）
     var isUltraHdLoaded by remember { mutableStateOf(false) }
@@ -394,46 +406,44 @@ fun ViewerOverlay(
         }
     }
 
-    // ========== 液态玻璃试点：退出控件的背景采样（本轮 PR B） ==========
-    //
-    // 采样接线的共用部分（门控 → 加载 → 遮罩高度）走 `ViewerBackdropWiring`，
-    // 与回收站查看器是同一段代码。**门控在加载之前**：开关关着或系统不支持时，
-    // 不会把 data 交给 Coil，图片请求根本不会发出（有单测钉住这个顺序）。
-    //
-    // 采样能否与屏幕照片一致由 `ViewerBackdropSync` 判定——放大、拖动时都不可采，
-    // 必须回退普通按钮。普通查看器用同一个门控等待进出场动画结束。
     val liquidGlassEnabled = LocalLiquidGlassEnabled.current
-    val statusBarInsetPxLocal: Float = WindowInsets.statusBars
-        .asPaddingValues()
-        .calculateTopPadding()
-        .value * density.density
-    val viewerBackdrop = rememberViewerBackdropWiring(
+    val backdropGateOpen = ViewerBackdropWiring.shouldLoadBackdropPhoto(
         liquidGlassEnabled = liquidGlassEnabled,
-        currentPhotoData = image.uri,
-        statusBarInsetPx = statusBarInsetPxLocal,
+        sdkInt = Build.VERSION.SDK_INT
+    )
+    val viewerBackdropPhoto = rememberViewerBackdropPhoto(
+        gateOpen = backdropGateOpen,
+        data = image.uri,
         photoCacheKey = gridThumbnailCacheKey("viewer_backdrop_", image)
     )
     val viewerTransitionSettled = !isExiting && !animProgress.isRunning && progress == 1f
     val viewerSync = ViewerBackdropSync(
-        pagerSettled = viewerTransitionSettled,
+        pagerSettled = viewerTransitionSettled && !(motionInfo != null && isLivePressed),
         scale = animScale,
         panX = animOffsetX,
         panY = animOffsetY
     )
     // Use the measured size only once it matches the final layout. The image and
     // sampling host share an origin, so these are the same translations as graphicsLayer.
-    val hasSettledPhotoLayout = isHdImageLoaded && viewerSync.canSample &&
+    val hasSettledPhotoLayout = viewerSync.canSample &&
         targetWidth > 0f && targetHeight > 0f &&
         with(density) {
             contentSize.width == currentWidthDp.roundToPx().toFloat() &&
                 contentSize.height == currentHeightDp.roundToPx().toFloat()
         }
-    val settledPhotoRect = if (hasSettledPhotoLayout) {
-        PhotoDisplayRect.of(
-            Rect(currentX, currentY, currentX + contentSize.width, currentY + contentSize.height)
-        )
-    } else {
-        null
+    val settledPhotoRect = settledHdPhoto?.takeIf { hasSettledPhotoLayout && it == hdPhotoState }?.let { photo ->
+        val photoSize = photo.painter.intrinsicSize
+        // Match the decoded painter's centered ContentScale.Fit inside the measured image box.
+        fitInsideRect(
+            contentWidth = photoSize.width.toInt(),
+            contentHeight = photoSize.height.toInt(),
+            boxWidth = contentSize.width,
+            boxHeight = contentSize.height
+        )?.let { fit ->
+            val left = currentX + fit.left
+            val top = currentY + fit.top
+            PhotoDisplayRect.of(Rect(left, top, left + fit.width, top + fit.height))
+        }
     }
     val backdropSpec = remember(viewerSync, settledPhotoRect) {
         LiquidGlassBackdropSpec.Default.copy(
@@ -444,10 +454,12 @@ fun ViewerOverlay(
     val viewerBackdropState = rememberLiquidGlassBackdropState()
 
     LiquidGlassPhotoBackdropViewer(
-        photo = viewerBackdrop.photo,
+        photo = viewerBackdropPhoto,
         liquidGlassEnabled = liquidGlassEnabled,
-        scrimHeightPx = viewerBackdrop.scrimHeightPx,
-        modifier = modifier.fillMaxSize(),
+        scrimHeightPx = 0f,
+        modifier = modifier
+            .fillMaxSize()
+            .semantics { contentDescription = "viewer_overlay:$photoIdentity" },
         backdropSpec = backdropSpec,
         requirePhotoRect = true,
         state = viewerBackdropState,
@@ -459,18 +471,34 @@ fun ViewerOverlay(
                 viewerSync = viewerSync,
                 page = 1,
                 photoIdentity = photoIdentity,
-                sampleBitmapSize = viewerBackdrop.photo?.let { IntSize(it.width, it.height) }
+                sampleBitmapSize = viewerBackdropPhoto?.let { IntSize(it.width, it.height) }
             )
             if (decision.pilotActive) {
-                ExitButtonWithBackdrop(decision, isExiting, ::exitViewer)
+                ViewerControl(
+                    icon = Icons.Outlined.Close,
+                    contentDescription = "关闭",
+                    onClick = ::exitViewer,
+                    enabled = !isExiting,
+                    sampled = decision.sampling,
+                    modifier = Modifier.align(Alignment.TopEnd),
+                    endInset = ViewerControlInset + ViewerControlSize + ViewerControlGap
+                )
             }
+            ViewerControl(
+                icon = Icons.Outlined.Share,
+                contentDescription = "分享当前照片",
+                onClick = { sharePhoto(image) },
+                enabled = !isExiting && !animProgress.isRunning,
+                sampled = decision.sampling,
+                modifier = Modifier.align(Alignment.TopEnd),
+                endInset = ViewerControlInset
+            )
         },
         content = {
         BoxWithConstraints(
-            // 外层玻璃层已 fillMaxSize，这里只承载语义与手势
+            // 外层玻璃层已 fillMaxSize，这里只承载照片与手势
             modifier = Modifier
                 .fillMaxSize()
-                .semantics { contentDescription = "viewer_overlay:$photoIdentity" }
                 .background(Color.Black.copy(alpha = backgroundAlpha))
                 .pointerInput(Unit) {
                     // 点击背景退出
@@ -660,8 +688,8 @@ fun ViewerOverlay(
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize(),
                         onState = { state ->
+                            if (backdropGateOpen) hdPhotoState = state
                             if (state is AsyncImagePainter.State.Success) {
-                                isHdImageLoaded = true
                                 if (shouldLoadUltraHd) {
                                     isUltraHdLoaded = true
                                 }
@@ -682,16 +710,6 @@ fun ViewerOverlay(
                     }
                 }
             }
-            IconButton(
-                onClick = { sharePhoto(image) },
-                enabled = !isExiting && !animProgress.isRunning,
-                modifier = Modifier.align(Alignment.TopEnd)
-                    .statusBarsPadding().padding(top = ViewerControlInset, end = ViewerControlInset)
-                    .size(ViewerControlSize).clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xFF2C2C2E))
-            ) {
-                Icon(Icons.Outlined.Share, contentDescription = "分享当前照片", tint = Color.White)
-            }
         }
         }
     )
@@ -701,60 +719,39 @@ private val ViewerControlSize = 48.dp
 private val ViewerControlInset = 12.dp
 private val ViewerControlGap = 12.dp
 
-// Keep the close control in the sampling scope and align it with Share.
 @Composable
-private fun BoxScope.ExitButtonWithBackdrop(
-    decision: ViewerBackdropDecision,
-    isExiting: Boolean,
-    onExit: () -> Unit
-) {
-    val sampled = decision.sampling
-    ViewerExitButton(
-        onClick = onExit,
-        enabled = !isExiting,
-        sampled = sampled,
-        modifier = Modifier
-            .align(Alignment.TopEnd)
-            .statusBarsPadding()
-            .padding(
-                top = ViewerControlInset,
-                end = ViewerControlInset + ViewerControlSize + ViewerControlGap
-            )
-            .size(ViewerControlSize)
-    )
-}
-
-/**
- * 退出按钮本体：同一份触控范围与语义，两种外观。
- *
- * @param sampled true = 玻璃样式（背景来自采样层）；false = 普通实色样式
- */
-@Composable
-private fun ViewerExitButton(
+private fun ViewerControl(
+    icon: ImageVector,
+    contentDescription: String,
     onClick: () -> Unit,
     enabled: Boolean,
     sampled: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier,
+    endInset: Dp
 ) {
+    val control = modifier
+        .statusBarsPadding()
+        .padding(top = ViewerControlInset, end = endInset)
+        .size(ViewerControlSize)
     if (sampled) {
         ActionIconButton(
-            icon = Icons.Outlined.Close,
-            contentDescription = "关闭",
+            icon = icon,
+            contentDescription = contentDescription,
             onClick = onClick,
             backgroundColor = Color.Transparent,
             iconColor = Color.White,
             enabled = enabled,
-            modifier = modifier
+            modifier = control
         )
     } else {
         IconButton(
             onClick = onClick,
             enabled = enabled,
-            modifier = modifier
+            modifier = control
                 .clip(RoundedCornerShape(12.dp))
                 .background(Color(0xFF2C2C2E))
         ) {
-            Icon(Icons.Outlined.Close, contentDescription = "关闭", tint = Color.White)
+            Icon(icon, contentDescription = contentDescription, tint = Color.White)
         }
     }
 }

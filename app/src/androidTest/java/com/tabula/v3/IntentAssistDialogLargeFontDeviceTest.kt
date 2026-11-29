@@ -281,7 +281,7 @@ class IntentAssistDialogLargeFontDeviceTest {
         assertTrue("入口必须可点", tap("按整理目的凑一批"))
         assertTrue(
             "必须进入凑一批页",
-            waitText("只排序，不会自动删除；仍由你决定保留或移入回收站", 30000)
+            waitText("只排序，处理由你确认", 30000)
         )
     }
 

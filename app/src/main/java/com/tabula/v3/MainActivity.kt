@@ -2885,6 +2885,7 @@ fun TabulaApp(
             isSaving = intentBatchSaving,
             engineNote = intentBatchEngineNote,
             statusLine = intentBatchStatus,
+            sourceCount = preferences.stagedCleanupSourceKeys.size,
             assistAvailable = true,
             assistKeyConfigured = intentAssistKeyStates[intentAssistService] == true,
             // 两个服务各自的 Key 状态：界面据此显示「哪家已配 Key」，也让对话框并列展示。

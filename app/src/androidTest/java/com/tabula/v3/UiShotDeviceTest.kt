@@ -233,12 +233,12 @@ class UiShotDeviceTest {
 
         // 进凑一批
         if (tap("按整理目的凑一批")) {
-            waitText("只排序，不会自动删除；仍由你决定保留或移入回收站", 20000)
+            waitText("只排序，处理由你确认", 20000)
             android.os.SystemClock.sleep(1500)
             shot("05-intent-batch.png")
 
             // 点一张缩略图 → 选中态 + 底栏
-            if (waitText("本轮：推荐", 180000)) {
+            if (waitText("候选 ", 180000)) {
                 val thumb = texts().firstOrNull { it.startsWith("ui-shot-coupon-1") && it.endsWith(".png") }
                 if (thumb != null) {
                     tap(thumb)
