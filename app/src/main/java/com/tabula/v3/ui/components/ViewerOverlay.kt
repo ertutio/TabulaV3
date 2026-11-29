@@ -38,9 +38,12 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.VectorPath
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.pointer.pointerInput
@@ -735,11 +738,11 @@ private fun ViewerControl(
         .size(ViewerControlSize)
     if (sampled) {
         ActionIconButton(
-            icon = icon,
+            icon = remember(icon) { icon.withViewerContrastOutline() },
             contentDescription = contentDescription,
             onClick = onClick,
             backgroundColor = Color.Transparent,
-            iconColor = Color.White,
+            iconColor = Color.Unspecified,
             enabled = enabled,
             modifier = control
         )
@@ -754,6 +757,29 @@ private fun ViewerControl(
             Icon(icon, contentDescription = contentDescription, tint = Color.White)
         }
     }
+}
+
+/** The viewer's close and share vectors contain flat, filled paths. */
+private fun ImageVector.withViewerContrastOutline(): ImageVector {
+    val paths = root.filterIsInstance<VectorPath>()
+    val outline = SolidColor(Color(0xFF161619))
+    val fill = SolidColor(Color.White)
+    return ImageVector.Builder(name, defaultWidth, defaultHeight, viewportWidth, viewportHeight).apply {
+        // Paint under the glyph so its white silhouette keeps the original width.
+        paths.forEach { path ->
+            addPath(
+                pathData = path.pathData,
+                pathFillType = path.pathFillType,
+                fill = outline,
+                stroke = outline,
+                strokeLineWidth = 2.6f,
+                strokeLineJoin = StrokeJoin.Round
+            )
+        }
+        paths.forEach { path ->
+            addPath(pathData = path.pathData, pathFillType = path.pathFillType, fill = fill)
+        }
+    }.build()
 }
 
 /**
