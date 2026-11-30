@@ -88,12 +88,17 @@ def record(step: str, ok: bool, detail: str = "", failure: str | None = None) ->
 # 17 项检查全过，第 18 次 dump 掉了一下，后面全没了。
 TRANSIENT_ADB = (
     "device offline",
-    "device 'emulator-",
-    "not found",
+    "no devices/emulators found",
     "error: closed",
     "protocol fault",
     "connection reset",
 )
+
+
+def is_adb_transport_error(output: str) -> bool:
+    return any(token in output for token in TRANSIENT_ADB) or bool(
+        re.search(r"\bdevice(?: '[^']+')? not found\b", output)
+    )
 
 
 def device_wait_seconds(default: float = 30.0) -> float:
@@ -116,21 +121,23 @@ def wait_for_device(seconds: float | None = None) -> bool:
     if seconds is None:
         seconds = device_wait_seconds()
     deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
+    while True:
         try:
             state = subprocess.run(
                 ["adb", "get-state"],
                 text=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                timeout=10,
+                timeout=min(10.0, max(0.1, deadline - time.monotonic())),
             )
         except (subprocess.TimeoutExpired, OSError):
             return False
-        if state.returncode == 0 and "device" in (state.stdout or ""):
+        if state.returncode == 0 and (state.stdout or "").strip() == "device":
             return True
-        time.sleep(1.5)
-    return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(1.5, remaining))
 
 
 def adb(
@@ -156,17 +163,17 @@ def adb(
         last = proc.stdout or ""
         if proc.returncode == 0:
             return last
-        transient = any(token in last for token in TRANSIENT_ADB)
-        if not transient or attempt >= retries:
+        failure = f"adb {' '.join(args)} -> {proc.returncode}\n{last}"
+        if not is_adb_transport_error(last):
             if check:
-                raise RuntimeError(
-                    f"adb {' '.join(args)} -> {proc.returncode}\n{last}"
-                )
+                raise RuntimeError(failure)
             return last
-        # 等设备回来再试。**必须有上限且不抛**：模拟器真的没了的时候
-        # `adb wait-for-device` 会一直挂着，超时抛 TimeoutExpired 会把整轮
-        # 取证打断（run 45400686137 的 API 35 就是这样）。
-        wait_for_device(seconds=30)
+        print(f"[ADB] attempt {attempt + 1}: {failure}", flush=True)
+        with (OUT / "adb-transport.txt").open("a", encoding="utf-8") as log:
+            log.write(f"attempt {attempt + 1}: {failure.rstrip()}\n")
+        if attempt >= retries or not wait_for_device():
+            raise EmulatorUnavailable(failure)
+        print("[ADB] device ready, retrying command", flush=True)
         time.sleep(settle)
     return last
 
@@ -328,32 +335,16 @@ def as_size(audit: dict | None, key: str) -> tuple[int, int] | None:
         return None
 
 
-def screenshot(name: str, attempts: int = 3) -> Path:
-    """截屏并拉回。
-
-    `adb shell screencap` 在模拟器上是已知不稳定点（偶发 `error: closed`），
-    与采样层无关。这里做有界重试，并在每次失败后短暂等待 adbd 恢复；
-    重试仍失败才真正抛出，避免把基础设施抖动误报成实现缺陷。
-    """
+def screenshot(name: str) -> Path:
+    """截屏并拉回。ADB 传输重试由 adb() 统一处理。"""
     remote = f"/sdcard/{name}.png"
     local = OUT / f"{name}.png"
-    last_error: Exception | None = None
-    for attempt in range(1, attempts + 1):
-        try:
-            adb("shell", "screencap", "-p", remote)
-            adb("pull", remote, str(local))
-            adb("shell", "rm", "-f", remote)
-            if local.exists() and local.stat().st_size > 0:
-                return local
-            last_error = RuntimeError(f"screencap produced empty file on attempt {attempt}")
-        except Exception as error:  # noqa: BLE001
-            last_error = error
-            print(f"[retry] screencap {name} attempt {attempt} failed: {error}", flush=True)
-            # 只用短超时的轻量探测确认 adbd 还在；不用 wait-for-device，
-            # 它在模拟器抖动时会挂满超时并让整轮取证无谓中断。
-            adb("shell", "echo", "ping", check=False, timeout=15)
-            time.sleep(2.0)
-    raise RuntimeError(f"screencap {name} failed after {attempts} attempts: {last_error}")
+    adb("shell", "screencap", "-p", remote)
+    adb("pull", remote, str(local))
+    adb("shell", "rm", "-f", remote)
+    if not local.is_file() or local.stat().st_size == 0:
+        raise RuntimeError(f"screencap {name} produced no image")
+    return local
 
 
 def start_preview(

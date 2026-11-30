@@ -46,30 +46,38 @@ EXIT_PASS = 0
 EXIT_ASSERTION_FAILED = 1
 EXIT_ENVIRONMENT_INTERRUPTED = 2
 
-VIEWER_EXIT_RE = re.compile(r"viewer exit=(\d+|na)")
+VIEWER_EXIT_RE = re.compile(r"^viewer exit=(\d+|na)(?: reason=(\w+))?(?:\s|$)", re.MULTILINE)
+ADB_TRANSPORT_RE = re.compile(
+    r"device offline|device(?: '[^']+')? not found|no devices/emulators found|"
+    r"error: closed|protocol fault|connection reset",
+    re.IGNORECASE,
+)
 
 
-def read_probe(summary: Path | None) -> tuple[int, bool, str, list[str]]:
-    """读探针 summary，返回 (失败断言数, 是否环境不可用, 明细, 失败行)。
-
-    summary 缺失本身就是证据缺失，按环境中断处理，不按通过处理。
-    """
+def read_probe(summary: Path | None) -> tuple[int, str | None, str, list[str]]:
+    """返回失败断言数、未完成原因、明细和诊断行。"""
     if summary is None or not summary.is_file():
-        return 0, True, "probe(no-summary)", ["探针没有产出 summary 文件"]
+        return 0, "missing_evidence", "probe(no-summary)", ["探针没有产出 summary 文件"]
 
     try:
         data = json.loads(summary.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        return 0, True, f"probe(unreadable:{type(exc).__name__})", [f"summary 读不出来：{exc}"]
+    except (OSError, ValueError) as exc:
+        return 0, "missing_evidence", f"probe(unreadable:{type(exc).__name__})", [f"summary 读不出来：{exc}"]
 
-    checks = data.get("checks") or []
-    failed = [c for c in checks if not c.get("ok")]
-    env = bool(data.get("environment_unavailable"))
+    if not isinstance(data, dict) or not isinstance(data.get("checks"), list):
+        return 0, "missing_evidence", "probe(invalid-summary)", ["summary 缺少有效检查项"]
+
+    checks = data["checks"]
+    valid_checks = [c for c in checks if isinstance(c, dict) and isinstance(c.get("ok"), bool)]
+    failed = [c for c in valid_checks if not c["ok"]]
+    error = data.get("environment_unavailable")
+    reason = None
     lines = [
         f"  FAIL {c.get('step')}: {str(c.get('detail', ''))[:200]}" for c in failed
     ]
-    if env:
-        lines.append(f"ENV_UNAVAILABLE {data.get('environment_unavailable')}")
+    if error:
+        reason = "device_offline" if ADB_TRANSPORT_RE.search(str(error)) else "environment_interrupted"
+        lines.append(f"ENV_UNAVAILABLE {error}")
 
     # `success` 是探针自己的结论，三种取值语义不同：
     #   true  = 跑完了、全过
@@ -82,41 +90,53 @@ def read_probe(summary: Path | None) -> tuple[int, bool, str, list[str]]:
     # 区分"键不存在"（更早的 summary，那时还没有这个字段）与"显式 null"
     # （本版探针增量落盘的半截文件 / 环境中断）。前者按失败数判，后者一律
     # 判未完成——把半截文件读成通过是比丢证据更糟的假绿。
-    if "success" in data:
+    has_success = "success" in data
+    if has_success:
         success = data.get("success")
-        if success is None and not env:
-            env = True
+        if success is None and reason is None:
+            reason = "missing_evidence"
             lines.append("INCOMPLETE probe summary 没有结论（success=null），取证未完成")
     else:
         success = "legacy"
     if success is False and not failed:
         # 探针自己判了失败但没留下失败项：证据自相矛盾，按未完成处理
-        env = True
+        reason = reason or "missing_evidence"
         lines.append("INCONSISTENT success=false 但没有失败检查项，按未完成处理")
+    if not checks or len(valid_checks) != len(checks) or (
+        has_success and not isinstance(success, bool)
+    ):
+        reason = reason or "missing_evidence"
 
     detail = (
         f"probe(checks={len(checks)},failed={len(failed)},"
-        f"env={int(env)},success={success})"
+        f"incomplete={reason or 'no'},success={success})"
     )
-    return len(failed), env, detail, lines
+    return len(failed), reason, detail, lines
 
 
-def read_viewer(path: Path | None) -> tuple[str | None, str, str]:
-    """读设备测试退出码，返回 (退出码字符串或 None, 明细, 说明)。
-
-    `0`=通过，`1`=断言失败，`2`=环境中断，`na`=本 API 没有采样层、按设计不跑。
-    文件缺失或读不出码 → None（证据缺失，按环境中断处理）。
-    """
-    if path is None or not path.is_file():
-        return None, "viewer(not-run)", "设备测试没有写出 viewer-exit.txt"
-    text = path.read_text(encoding="utf-8", errors="replace")
-    found = VIEWER_EXIT_RE.findall(text)
-    if not found:
-        return None, "viewer(no-code)", "viewer-exit.txt 里没有退出码"
-    code = found[-1]
+def read_viewer(path: Path | None, log: Path | None) -> tuple[str | None, str | None, str]:
+    """读退出码与原始输出，返回退出码、未完成原因和明细。"""
+    found = VIEWER_EXIT_RE.findall(read_text(path))
+    code, reason = found[-1] if found else (None, "")
+    if log is None and path is not None:
+        log = path.with_name("instrumentation-viewer.txt")
+    raw = read_text(log)
+    if "FAILURES!!!" in raw or code == "1":
+        return "1", None, "viewer(exit=1)"
     if code == "na":
-        return "na", "viewer(n/a: API<33 无采样层)", ""
-    return code, f"viewer(exit={code})", ""
+        return "na", None, "viewer(n/a: API<33 无采样层)"
+    if code == "0":
+        return "0", None, "viewer(exit=0)"
+    if reason == "device_offline" or ADB_TRANSPORT_RE.search(raw):
+        return "2", "device_offline", "viewer(device_offline)"
+    return code, "missing_evidence", f"viewer(exit={code},incomplete)"
+
+
+def read_text(path: Path | None) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace") if path else ""
+    except OSError:
+        return ""
 
 
 def classify(assertion_failed: bool, env_error: bool) -> int:
@@ -132,6 +152,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="汇总 liquid glass 取证结果")
     ap.add_argument("--summary", type=Path, default=None, help="探针 summary json")
     ap.add_argument("--viewer-exit", type=Path, default=None, help="viewer-exit.txt")
+    ap.add_argument("--viewer-log", type=Path, default=None, help="原始 instrumentation 输出，默认与 viewer-exit.txt 同目录")
     ap.add_argument("--api", default="", help="仅用于日志标注")
     ap.add_argument(
         "--mode",
@@ -151,32 +172,39 @@ def main(argv: list[str] | None = None) -> int:
     expect_viewer = args.mode in ("all", "viewer")
 
     if expect_probe:
-        failed, probe_env, probe_detail, failed_lines = read_probe(args.summary)
+        failed, probe_reason, probe_detail, failed_lines = read_probe(args.summary)
         for line in failed_lines:
             print(line)
     else:
-        failed, probe_env = 0, False
+        failed, probe_reason = 0, None
         probe_detail = f"probe(n/a: MODE={args.mode} 本 job 不跑探针)"
         print(probe_detail)
 
     if expect_viewer:
-        viewer_code, viewer_detail, viewer_note = read_viewer(args.viewer_exit)
-        if viewer_note:
-            print(viewer_note)
+        viewer_code, viewer_reason, viewer_detail = read_viewer(args.viewer_exit, args.viewer_log)
     else:
-        viewer_code = "na"
+        viewer_code, viewer_reason = "na", None
         viewer_detail = f"viewer(n/a: MODE={args.mode} 本 job 不跑设备测试)"
         print(viewer_detail)
 
     # `na` 既不贡献失败也不贡献环境中断：API<33 本来就没有采样层，
     # 把它算成"未完成"会让合法的矩阵项永远红。
     assertion_failed = failed > 0 or viewer_code == "1"
-    env_error = probe_env or viewer_code is None or viewer_code == "2"
-    code = classify(assertion_failed, env_error)
+    incomplete = {probe_reason, viewer_reason} - {None}
+    code = classify(assertion_failed, bool(incomplete))
+    result = "pass"
+    if assertion_failed:
+        result = "assertion_failed"
+    elif incomplete:
+        result = next(
+            reason for reason in ("device_offline", "environment_interrupted", "missing_evidence")
+            if reason in incomplete
+        )
 
     print(f"{prefix}probe: {probe_detail}")
     print(f"{prefix}viewer: {viewer_detail}")
-    print(f"{prefix}assertion_failed={assertion_failed} env_error={env_error} -> exit {code}")
+    print(f"result={result}")
+    print(f"{prefix}incomplete={','.join(sorted(incomplete)) or 'no'} -> exit {code}")
     print(f"{prefix}detail={probe_detail}; {viewer_detail}")
     return code
 

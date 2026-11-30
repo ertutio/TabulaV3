@@ -14,9 +14,11 @@ CI 之前用 `continue-on-error: true`，导致**断言失败也显示绿色**�
 """
 
 import importlib.util
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -242,6 +244,26 @@ class GlassEvidenceClassificationTest(unittest.TestCase):
             root = Path(tmp)
             summary = write_summary(root, [{"step": "a", "ok": True}])
             self.assertEqual(2, run_cli(summary, None, mode="all"))
+
+    def test_historical_raw_evidence_distinguishes_offline_assertion_and_missing(self):
+        evidence = ROOT / "docs" / "evidence-2026-11-24"
+        offline = evidence / "pr91-api33-error-summary.json"
+        assertion = evidence / "pr92-api33-instrumentation-viewer.txt"
+        for args, code, verdict in [
+            (["--mode", "probe", "--summary", str(offline)], 2, "device_offline"),
+            (["--mode", "viewer", "--viewer-log", str(assertion)], 1, "assertion_failed"),
+            (["--mode", "probe"], 2, "missing_evidence"),
+        ]:
+            with self.subTest(verdict=verdict), redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(code, summarize.main(args))
+                self.assertIn(f"result={verdict}\n", output.getvalue())
+
+    def test_unknown_viewer_exit_is_missing_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            viewer = write_viewer(Path(tmp), 3)
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(2, run_cli(None, viewer, mode="viewer"))
+            self.assertIn("result=missing_evidence", output.getvalue())
 
 
 if __name__ == "__main__":
