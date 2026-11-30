@@ -474,6 +474,13 @@ class IntentSubmitUndoBenchmarkTest {
         runBlocking { runCatching { bin.clearRecycleBin() } }
         val binBefore = binUris()
 
+        // 上一轮若留下未消费的撤销提示（snackbar 最多 3s），等它消失再继续，
+        // 避免陈旧「撤销」节点干扰本轮定位与勾选。
+        val staleDeadline = now() + 6000
+        while (now() < staleDeadline && screenTexts().any { it.contains("已移入回收站") }) {
+            android.os.SystemClock.sleep(300)
+        }
+
         // 首轮（进程刚起）才走 startActivitySync；后续轮在同一进程内导航回
         // 候选页再进凑一批——startActivitySync 要求事件队列完全空闲，而上一轮
         // 的撤销/重建常让 45s 超时（两次运行实测）。
@@ -598,7 +605,9 @@ class IntentSubmitUndoBenchmarkTest {
         // 不先做任何其它操作（文本确认 / logcat / 查询都挪到点击之后）。
         var undoTapOk = false
         var undoStartMono = 0L
-        val undoTapDeadlineMono = mono() + 4_000L
+        // 提示挂起后 3s 自动消失，但提交后 rebuild 可能占住主线程几百 ms~2s，
+        // a11y 树晚一拍。窗口放宽到 6s 覆盖慢帧；找不到就轮询重试。
+        val undoTapDeadlineMono = mono() + 6_000L
         while (mono() < undoTapDeadlineMono && !undoTapOk) {
             val node = find("撤销")
             if (node != null) {
