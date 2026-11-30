@@ -604,9 +604,13 @@ class IntentSubmitUndoBenchmarkTest {
         }
         val undoElapsedMs = mono() - undoStartMono
         if (!restoreVisible) {
+            // 失败现场：屏幕快照 + 回收站状态，供诊断（原始日志保留在产物里）
             return JSONObject().put("phase", "round").put("librarySize", librarySize)
                 .put("select", selectCount).put("round", round)
                 .put("valid", false).put("reason", "ui-click").put("step", "undo-restore")
+                .put("screenAtFailure", org.json.JSONArray(screenTexts().sorted().take(30)))
+                .put("binRowsAtFailure", binRows())
+                .put("addedToBinSize", addedToBin.size)
         }
         // 同口径补测（在撤销链完成后进行，不占 snackbar 窗口）：
         // - 提交前复核查询（loadAllData + loadRecycleBin）
