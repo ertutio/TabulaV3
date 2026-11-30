@@ -7,7 +7,8 @@
 
 1. **预览页探针**（`tools/run-liquid-glass-preview-probe.py`）写出的
    `api<N>-summary.json`，里面是 `checks[]` 与 `environment_unavailable`；
-2. **真实回收站查看器设备测试**写出的 `viewer-exit.txt`（一行 `viewer exit=N`）。
+2. **真实回收站查看器设备测试**写出的 `viewer-exit.txt` 和同轮原始
+   `instrumentation-viewer.txt`。
 
 之前的汇总直接内联在 workflow 的 shell 里，用 heredoc 调 python。问题是
 heredoc 的结束符被 YAML 缩进带着一起缩进，bash 认不出终止行，整段
@@ -48,6 +49,7 @@ EXIT_ENVIRONMENT_INTERRUPTED = 2
 
 VIEWER_EXIT_RE = re.compile(r"^viewer exit=(\d+|na)(?: reason=(\w+))?(?:\s|$)", re.MULTILINE)
 VIEWER_FAILURE_RE = re.compile(r"^(?:FAILURES!!!|INSTRUMENTATION_STATUS_CODE: -2)(?:\s|$)", re.MULTILINE)
+VIEWER_SUCCESS_RE = re.compile(r"^OK \(1 test\)[ \t]*$", re.MULTILINE)
 ADB_TRANSPORT_RE = re.compile(
     r"device offline|device(?: '[^']+')? not found|no devices/emulators found|"
     r"error: closed|protocol fault|connection reset",
@@ -115,7 +117,7 @@ def read_probe(summary: Path | None) -> tuple[int, str | None, str, list[str]]:
     return len(failed), reason, detail, lines
 
 
-def read_viewer(path: Path | None, log: Path | None) -> tuple[str | None, str | None, str]:
+def read_viewer(path: Path | None, log: Path | None, allow_skip: bool) -> tuple[str | None, str | None, str]:
     """读退出码与原始输出，返回退出码、未完成原因和明细。"""
     found = VIEWER_EXIT_RE.findall(read_text(path))
     code, reason = found[-1] if found else (None, "")
@@ -125,8 +127,10 @@ def read_viewer(path: Path | None, log: Path | None) -> tuple[str | None, str | 
     if VIEWER_FAILURE_RE.search(raw) or code == "1":
         return "1", None, "viewer(exit=1)"
     if code == "na":
-        return "na", None, "viewer(n/a: API<33 无采样层)"
-    if code == "0":
+        if allow_skip:
+            return "na", None, "viewer(n/a: API<33 无采样层)"
+        return "na", "missing_evidence", "viewer(unexpected n/a)"
+    if code == "0" and VIEWER_SUCCESS_RE.search(raw):
         return "0", None, "viewer(exit=0)"
     if reason == "device_offline" or ADB_TRANSPORT_RE.search(raw):
         return "2", "device_offline", "viewer(device_offline)"
@@ -154,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--summary", type=Path, default=None, help="探针 summary json")
     ap.add_argument("--viewer-exit", type=Path, default=None, help="viewer-exit.txt")
     ap.add_argument("--viewer-log", type=Path, default=None, help="原始 instrumentation 输出，默认与 viewer-exit.txt 同目录")
-    ap.add_argument("--api", default="", help="仅用于日志标注")
+    ap.add_argument("--api", type=int, help="设备 API，低于 33 时允许跳过查看器测试")
     ap.add_argument(
         "--mode",
         default="all",
@@ -182,7 +186,9 @@ def main(argv: list[str] | None = None) -> int:
         print(probe_detail)
 
     if expect_viewer:
-        viewer_code, viewer_reason, viewer_detail = read_viewer(args.viewer_exit, args.viewer_log)
+        viewer_code, viewer_reason, viewer_detail = read_viewer(
+            args.viewer_exit, args.viewer_log, allow_skip=args.api is not None and args.api < 33,
+        )
     else:
         viewer_code, viewer_reason = "na", None
         viewer_detail = f"viewer(n/a: MODE={args.mode} 本 job 不跑设备测试)"

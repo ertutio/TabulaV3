@@ -29,12 +29,12 @@ gh run rerun "$RUN_ID" -R ertutio/TabulaV3 --job "$JOB_ID"
 
 | 判定 | 退出码 | 证据 |
 | --- | --- | --- |
-| `pass` | 0 | 查看器实际运行 1 项测试，或探针完整结束并通过本 API 的检查 |
+| `pass` | 0 | 查看器有 `viewer exit=0` 和同轮原始日志中的 `OK (1 test)`，或探针完整结束并通过本 API 的检查 |
 | `assertion_failed` | 1 | instrumentation 的 `FAILURES!!!`、JUnit 失败状态 `-2` 或探针记录的失败项。即使随后掉线，断言结果仍保留 |
-| `device_offline` | 2 | ADB 传输中断。查看 `adb-transport.txt`、首次失败命令和已完成检查 |
-| `missing_evidence` | 2 | 预期的日志、退出码或 summary 缺失或不完整 |
+| `device_offline` | 2 | ADB 传输中断。查看 `adb-transport.txt`、`host-kernel.txt`、首次失败命令和已完成检查 |
+| `missing_evidence` | 2 | 日志、退出码、测试 APK 或 summary 缺失或不完整，或 API 33+ 查看器报告 `na` |
 | `environment_interrupted` | 2 | 探针明确记录了其他环境中断，查看 summary 中的原始原因 |
 
 玻璃产物包含 `verdict.txt`、`instrumentation-viewer-attempt-*.txt` 或 `api<N>-summary.json`。同时保留可用的截图、UI dump、logcat 和完整 Actions 日志。OCR 与预览版保留各自的 instrumentation 原文和汇总，记录首次结果、是否重试、最终结果、耗时及产物链接。
 
-离线复核玻璃查看器时，将 `viewer-exit.txt` 和 `instrumentation-viewer.txt` 放在同一目录并运行 `python3 tools/summarize-glass-evidence.py --mode viewer --viewer-exit <路径>`。探针使用 `--mode probe --summary <路径>`。
+离线复核玻璃查看器时，将同轮的 `viewer-exit.txt` 和 `instrumentation-viewer.txt` 放在同一目录，并指定实际 API，例如 `python3 tools/summarize-glass-evidence.py --mode viewer --api 35 --viewer-exit <路径>`。API 低于 33 的查看器和探针专用任务允许跳过查看器测试。探针使用 `--mode probe --summary <路径>`。

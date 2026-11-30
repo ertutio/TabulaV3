@@ -41,14 +41,22 @@ def write_summary(root: Path, checks, environment_unavailable=None) -> Path:
     return path
 
 
-def write_viewer(root: Path, code: int) -> Path:
+def write_viewer(root: Path, code: int | str) -> Path:
     path = root / "viewer-exit.txt"
     path.write_text(f"viewer exit={code}\n", encoding="utf-8")
     return path
 
 
-def run_cli(summary: Path | None, viewer: Path | None, mode: str = "all") -> int:
+def write_viewer_pass(root: Path) -> Path:
+    viewer = write_viewer(root, 0)
+    viewer.with_name("instrumentation-viewer.txt").write_text("OK (1 test)\n", encoding="utf-8")
+    return viewer
+
+
+def run_cli(summary: Path | None, viewer: Path | None, mode: str = "all", api: int | None = None) -> int:
     argv = ["--mode", mode]
+    if api is not None:
+        argv += ["--api", str(api)]
     if summary is not None:
         argv += ["--summary", str(summary)]
     if viewer is not None:
@@ -61,7 +69,7 @@ class GlassEvidenceClassificationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             summary = write_summary(root, [{"step": "size contract", "ok": True}])
-            viewer = write_viewer(root, 0)
+            viewer = write_viewer_pass(root)
             self.assertEqual(0, run_cli(summary, viewer))
 
     def test_probe_assertion_failure_fails_the_job(self):
@@ -136,7 +144,8 @@ class GlassEvidenceClassificationTest(unittest.TestCase):
             viewer.write_text(
                 "viewer exit=na  # API 31 < 33，无采样层\n", encoding="utf-8"
             )
-            self.assertEqual(0, run_cli(summary, viewer))
+            self.assertEqual(0, run_cli(summary, viewer, api=31))
+            self.assertEqual(0, run_cli(None, viewer, mode="viewer", api=31))
 
     def test_na_viewer_still_fails_when_probe_asserts_false(self):
         """`na` 不掩盖探针的真失败。"""
@@ -189,7 +198,7 @@ class GlassEvidenceClassificationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             summary = write_summary(root, [{"step": "a", "ok": True}])
-            viewer = write_viewer(root, 0)
+            viewer = write_viewer_pass(root)
             self.assertEqual(0, run_cli(summary, viewer))
 
     def test_success_false_without_failed_checks_is_incomplete(self):
@@ -215,15 +224,36 @@ class GlassEvidenceClassificationTest(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            viewer = write_viewer(root, 0)
-            self.assertEqual(0, run_cli(None, viewer, mode="viewer"))
+            viewer = write_viewer_pass(root)
+            self.assertEqual(0, run_cli(None, viewer, mode="viewer", api=35))
+
+    def test_api35_viewer_requires_complete_instrumentation(self):
+        for marker, raw in [
+            (0, None),
+            ("na", None),
+            (0, "INSTRUMENTATION_STATUS_CODE: 1\n"),
+            (0, "OK (0 tests)\n"),
+            (0, "OK (1 tests)\n"),
+            (0, "OK (11 tests)\n"),
+            (0, "OK (1 test) extra\n"),
+            (2, "OK (1 test)\n"),
+            ("na", "OK (1 test)\n"),
+        ]:
+            with self.subTest(marker=marker, raw=raw), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                viewer = write_viewer(root, marker)
+                if raw is not None:
+                    viewer.with_name("instrumentation-viewer.txt").write_text(raw, encoding="utf-8")
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(2, run_cli(None, viewer, mode="viewer", api=35))
+                self.assertIn("result=missing_evidence\n", output.getvalue())
 
     def test_probe_mode_does_not_require_a_viewer_result(self):
         """MODE=probe 的 job 不跑设备测试：没有 viewer-exit 不算证据缺失。"""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             summary = write_summary(root, [{"step": "a", "ok": True}])
-            self.assertEqual(0, run_cli(summary, None, mode="probe"))
+            self.assertEqual(0, run_cli(summary, None, mode="probe", api=35))
 
     def test_viewer_mode_still_fails_on_real_assertion(self):
         """放宽的只是"另一段没跑"，不是断言失败。"""

@@ -32,6 +32,11 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Run emulator evidence script tests
+        run: |
+          python3 -B -m unittest discover -s tools/tests -p test_summarize_glass_evidence.py
+          python3 -B -m unittest discover -s tools/tests -p test_emulator_evidence_script.py
+          python3 -B -m unittest discover -s tools/tests -p test_evidence_order_and_retry.py
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
@@ -308,10 +313,15 @@ jobs:
           mkdir -p device-results
           mkdir -p app/build/outputs/apk/debug
           mkdir -p app/build/outputs/apk/androidTest/debug
+          TEST_APK=ci-artifacts/artifacts/TabulaV3-liquid-glass-androidTest.apk
+          if [ ! -f "$TEST_APK" ]; then
+            echo 'viewer exit=2 reason=missing_evidence' > device-results/viewer-exit.txt
+            echo "::error::缺少查看器测试 APK（$TEST_APK）"
+            exit 2
+          fi
           cp ci-artifacts/artifacts/TabulaV3-liquid-glass-debug.apk \
              app/build/outputs/apk/debug/app-debug.apk
-          cp ci-artifacts/artifacts/TabulaV3-liquid-glass-androidTest.apk \
-             app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          cp "$TEST_APK" app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           sha256sum app/build/outputs/apk/debug/app-debug.apk \
                     app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 
@@ -332,7 +342,7 @@ jobs:
           script: |
             grep -E '^Pkg\.Revision=' "$ANDROID_HOME/system-images/android-${{ matrix.api }}/google_apis/x86_64/source.properties" || true
             timeout -k 1s 5s adb shell getprop ro.build.fingerprint || true
-            API_LEVEL=${{ matrix.api }} MODE=viewer bash tools/run-emulator-evidence.sh
+            API_LEVEL=${{ matrix.api }} MODE=viewer CAPTURE_HOST_KERNEL=1 bash tools/run-emulator-evidence.sh
 
       - name: Summarize viewer outcome
         if: always()
@@ -344,6 +354,7 @@ jobs:
             --mode viewer \
             --api "${{ matrix.api }}" \
             --summary "device-results/api${{ matrix.api }}-summary.json" \
+            --viewer-log "device-results/instrumentation-viewer.txt" \
             --viewer-exit "device-results/viewer-exit.txt" | tee device-results/verdict.txt
           CODE=${PIPESTATUS[0]}
           set -e
@@ -440,7 +451,7 @@ jobs:
           script: |
             grep -E '^Pkg\.Revision=' "$ANDROID_HOME/system-images/android-${{ matrix.api }}/google_apis/x86_64/source.properties" || true
             timeout -k 1s 5s adb shell getprop ro.build.fingerprint || true
-            API_LEVEL=${{ matrix.api }} MODE=probe bash tools/run-emulator-evidence.sh
+            API_LEVEL=${{ matrix.api }} MODE=probe CAPTURE_HOST_KERNEL=1 bash tools/run-emulator-evidence.sh
 
       - name: Summarize probe outcome
         if: always()
