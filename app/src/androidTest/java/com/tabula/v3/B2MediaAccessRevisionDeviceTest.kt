@@ -15,7 +15,9 @@ import com.tabula.v3.data.preferences.SwipeStyle
 import com.tabula.v3.FullPartialFullStateContract.visibleDisplayNameList
 import com.tabula.v3.FullPartialFullStateContract.visibleDisplayNameListOrNull
 import com.tabula.v3.data.intent.IntentVerdictCache
+import com.tabula.v3.data.repository.RecycleBinManager
 import com.tabula.v3.permission.MediaPermissionPolicy
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -137,8 +139,9 @@ class B2MediaAccessRevisionDeviceTest {
 
     // ==================== 夹具契约（shell 身份，Pictures/B2MediaAccessRevisionFixtures/） ====================
 
-    private val partialOcrScenario =
-        InstrumentationRegistry.getArguments().getString("b2MediaAccessScenario") == "partial-ocr"
+    private val scenario = InstrumentationRegistry.getArguments().getString("b2MediaAccessScenario")
+    private val narrowPartialOcrScenario = scenario == "partial-ocr-narrowed"
+    private val partialOcrScenario = scenario == "partial-ocr" || narrowPartialOcrScenario
     private val FIXTURE_DIR = if (partialOcrScenario) {
         "DCIM/Screenshots/B2MediaAccessRevisionFixtures/"
     } else {
@@ -519,6 +522,60 @@ class B2MediaAccessRevisionDeviceTest {
         ui.dumpTree("partial-ocr-checked-two")
         ui.saveScreenshot("partial-ocr-checked-two")
         Log.i(TAG, "PARTIAL OCR verified: checked=2, selected=${B_NAMES.joinToString()}, unseen=${unselected.size}")
+        if (narrowPartialOcrScenario) verifyNarrowedPartialOcr(storeRows)
+    }
+
+    /** 真正修改系统部分授权后，从同一批次提交仍有权限且已选中的照片。 */
+    private fun verifyNarrowedPartialOcr(storeRows: Map<String, String>) {
+        val pid = appPid()
+        val recycleBin = RecycleBinManager.getInstance(ctx)
+        val originalIds = runBlocking { recycleBin.loadRecycleBin().map { it.id } }
+        assertTrue("独立验收的回收站初始应为空", originalIds.isEmpty())
+        B_NAMES.forEachIndexed { index, name ->
+            ui.clickNode(ui.waitFor(name), "partial-ocr-pick-${index + 1}")
+            ui.waitFor("已选 ${index + 1} 张")
+        }
+
+        ui.launchSettingsPhotosPage()
+        ui.tapWithNavigationVerify(
+            listOf("Permissions", "权限"),
+            goneMarkers = listOf("Force stop", "Storage & cache"),
+            tag = "partial-ocr-narrow-app-permissions",
+            verifyPkgs = ui.PERMISSIONS_PAGE_PKGS
+        )
+        assertTrue(
+            "系统照片权限页必须可达",
+            ui.tapAnyScrollableToMarker(
+                ui.SETTINGS_PHOTOS_ENTRY_CANDIDATES,
+                verifyMarker = "Allow limited access",
+                tag = "partial-ocr-narrow-photos-permission"
+            )
+        )
+        ui.tapSettingsSelectionGear()
+        // 网格顺序 [g3, b2, b1, g2, g1, n1, s1]，只保留 b1。
+        ui.driveCheckedCells(expected = setOf(2), tileColors = GRID_TILE_COLORS)
+        ui.confirmSelection()
+        awaitCollectionFace(setOf(B1_NAME), timeoutMs = 20000, tag = "partial-ocr-narrow-ground-truth")
+        ui.launch()
+        ui.waitFor("只排序，处理由你确认")
+        assertEquals("收窄授权后必须返回同进程的批次页", pid, appPid())
+        ui.waitFor("全部检查完成")
+        ui.waitFor("候选 1 张")
+        ui.waitFor("已选 1 张")
+        ui.waitFor(B1_NAME)
+        ui.awaitGone(B2_NAME, timeoutMs = 1500)
+        assertTrue("权限刷新不能自动提交", runBlocking { recycleBin.loadRecycleBin().isEmpty() })
+        ui.dumpTree("partial-ocr-narrowed-one")
+        ui.saveScreenshot("partial-ocr-narrowed-one")
+
+        ui.clickNode(ui.waitFor("移入回收站"), "partial-ocr-narrow-submit")
+        assertTrue("只可提交仍获授权的 b1", awaitDeadline("partial-ocr-narrow-bin") {
+            runBlocking { recycleBin.loadRecycleBin().map { it.id } } ==
+                listOf(storeRows.getValue(B1_NAME).toLong())
+        })
+        ui.waitFor("未选择照片")
+        assertEquals("提交只写回收站记录，不删除系统媒体", storeRows, shellStoreRows())
+        Log.i(TAG, "PARTIAL OCR narrowing verified: visible=1 submitted=1 removed=0")
     }
 
     // ==================== 测试主体（单方法，probe OK(1) 精确门） ====================

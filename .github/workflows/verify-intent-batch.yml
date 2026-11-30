@@ -17,7 +17,7 @@ on:
         type: boolean
         default: false
       run_partial_ocr:
-        description: 'Verify selected-photo OCR and multi-volume selection on a fresh API 36 emulator'
+        description: 'Also verify selected-photo OCR, narrowed access and multi-volume selection on a fresh API 36 emulator'
         type: boolean
         default: false
 
@@ -200,7 +200,6 @@ jobs:
           path: device-apks/
 
   device:
-    if: github.event.inputs.run_partial_ocr != 'true' || github.event.inputs.run_large_batch == 'true' || github.event.inputs.run_paired_96 == 'true'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ github.event.inputs.run_paired_96 == 'true' && github.event.inputs.run_large_batch == 'true' && 100 || 70 }}
@@ -259,7 +258,7 @@ jobs:
             adb logcat -d -s System.out > device-results/stdout-page.txt || true
             grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-page.txt > device-results/summary-page.txt || true
             cat device-results/summary-page.txt
-            # 13 条：分段检查、上一段结果在继续检查时的可见性，以及实际入口的冷暖用时、进度、停止与迟到返回，以及入口、辅助默认关闭、订单截图不进推荐、
+            # 14 条：三段扫描期间的后台恢复、分段检查、上一段结果在继续检查时的可见性，以及实际入口的冷暖用时、进度、停止与迟到返回，以及入口、辅助默认关闭、订单截图不进推荐、
             # 真实交互提交→回收站→大图浮层恢复、三种「世界变了」不得提交、
             # 授权不随批次重建存活、Key 落盘
             #
@@ -272,7 +271,7 @@ jobs:
             # 现在定位改为「只取有可点祖先的列表行缩略图」，并轮询等到
             # 「已选 N 张」真的更新（a11y 快照比状态慢一拍），本机复跑
             # `OK (1 test)` 全链路通过。断言恢复为精确匹配。
-            grep -Fx 'OK (13 tests)' device-results/instrumentation-page.txt
+            grep -Fx 'OK (14 tests)' device-results/instrumentation-page.txt
             grep -F '[ocr-ui-benchmark] ' device-results/stdout-page.txt > device-results/ocr-ui-benchmark.txt
             test "$(wc -l < device-results/ocr-ui-benchmark.txt)" -eq 2
             # #105 大批量 OCR 基线（96 张夹具 + 410 张容量边界）：只在显式开启时跑。
@@ -389,7 +388,7 @@ jobs:
             adb shell content query --uri content://media/external/images/media --projection _id > device-results/partial-ocr/media-before.txt 2>&1
             grep -Fx 'No result found.' device-results/partial-ocr/media-before.txt
             adb logcat -c || true
-            timeout 480s adb shell am instrument -w -r -e allowSyntheticMediaProbe true -e b2MediaAccessScenario partial-ocr -e class 'com.tabula.v3.B2MediaAccessRevisionDeviceTest#partialToFullUpgradeViaInSessionGrantRerunsScanAndConsumesFullPool' com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/partial-ocr/instrumentation.txt 2>&1 || echo "$?" > device-results/partial-ocr/instrumentation-exit.txt
+            timeout 480s adb shell am instrument -w -r -e allowSyntheticMediaProbe true -e b2MediaAccessScenario partial-ocr-narrowed -e class 'com.tabula.v3.B2MediaAccessRevisionDeviceTest#partialToFullUpgradeViaInSessionGrantRerunsScanAndConsumesFullPool' com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/partial-ocr/instrumentation.txt 2>&1 || echo "$?" > device-results/partial-ocr/instrumentation-exit.txt
             adb logcat -d -v threadtime > device-results/partial-ocr/logcat.txt 2>&1 || true
             adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/cloud-ui-failures device-results/partial-ocr/ui || true
             cat device-results/partial-ocr/instrumentation.txt
@@ -402,7 +401,9 @@ jobs:
             test ! -s device-results/partial-ocr/instrumentation-exit.txt
             grep -Fx 'OK (1 test)' device-results/partial-ocr/instrumentation.txt
             grep -F 'PARTIAL OCR verified: checked=2' device-results/partial-ocr/evidence.txt
+            grep -F 'PARTIAL OCR narrowing verified: visible=1 submitted=1 removed=0' device-results/partial-ocr/evidence.txt
             test -s device-results/partial-ocr/ui/partial-selection-partial-ocr-checked-two.png
+            test -s device-results/partial-ocr/ui/partial-selection-partial-ocr-narrowed-one.png
             test ! -s device-results/partial-ocr/instrumentation-volume-exit.txt
             grep -Fx 'OK (1 test)' device-results/partial-ocr/instrumentation-volume.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

@@ -104,10 +104,15 @@ class RecycleBinManager internal constructor(
 
     internal suspend fun addBatchToRecycleBin(
         images: List<ImageFile>,
-        persistIfCurrent: ((persist: () -> Unit) -> Boolean)? = null
+        claimIfCurrent: (() -> Boolean)? = null
     ) = transaction {
-        val original = loadUnlocked()
-        val items = original.toMutableList()
+        // The caller may hold a generation lock to claim here. Release it before any
+        // storage access, including legacy migration and AtomicFile read-back.
+        if (claimIfCurrent?.invoke() == false) {
+            return@transaction BatchAddition(emptyList(), emptyList(), stale = true)
+        }
+        var needsMigration = false
+        val items = loadUnlocked { needsMigration = true }.toMutableList()
         val added = mutableListOf<ImageFile>()
         // Even two writes in the same millisecond must have distinct undo receipts.
         val now = maxOf(System.currentTimeMillis(), lastInsertionTime + 1)
@@ -118,16 +123,8 @@ class RecycleBinManager internal constructor(
                 added.add(row)
             }
         }
-        val persist = {
-            if (added.isNotEmpty()) {
-                saveUnlocked(items)
-                lastInsertionTime = now
-            }
-        }
-        if (persistIfCurrent != null && !persistIfCurrent(persist)) {
-            return@transaction BatchAddition(emptyList(), original, stale = true)
-        }
-        if (persistIfCurrent == null) persist()
+        if (needsMigration || added.isNotEmpty()) saveUnlocked(items)
+        if (added.isNotEmpty()) lastInsertionTime = now
         BatchAddition(added, items)
     }
 
@@ -170,6 +167,9 @@ class RecycleBinManager internal constructor(
     }
 
     suspend fun loadRecycleBin(): List<ImageFile> = transaction { loadUnlocked() }
+
+    internal suspend fun readRecycleBinForReview(): List<ImageFile> =
+        transaction { loadUnlocked { } }
     suspend fun getRecycleBinCount(): Int = loadRecycleBin().size
 
     suspend fun pendingDeletionUris(): List<Uri> = transaction { pendingUnlocked() }
@@ -220,7 +220,7 @@ class RecycleBinManager internal constructor(
         pendingStorage.write(JSONArray(uris.map { it.toString() }).toString())
     }
 
-    private fun loadUnlocked(): List<ImageFile> {
+    private fun loadUnlocked(persistMigration: (List<ImageFile>) -> Unit = ::saveUnlocked): List<ImageFile> {
         val raw = storage.read() ?: return emptyList()
         // A present but truncated/blank file is corruption, not an empty recycle bin.
         val array = JSONArray(raw)
@@ -246,7 +246,7 @@ class RecycleBinManager internal constructor(
         val migrated = items.mapIndexed { index, image ->
             if (image.deletedAt == 0L) image.copy(deletedAt = (index + 1).toLong()) else image
         }
-        saveUnlocked(migrated)
+        persistMigration(migrated)
         return migrated
     }
 

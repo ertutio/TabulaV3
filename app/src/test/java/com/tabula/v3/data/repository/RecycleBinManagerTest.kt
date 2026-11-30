@@ -5,9 +5,14 @@ import com.tabula.v3.data.model.ImageFile
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -61,6 +66,97 @@ class RecycleBinManagerTest {
         val undone = manager.removeBatchRecords(addition.added, emptyList())
         assertEquals(listOf(newPhoto.uri), undone.restored.map { it.uri })
         assertEquals(listOf(preexisting.uri), manager.loadRecycleBin().map { it.uri })
+    }
+
+    @Test fun invalidatedBeforeClaimDoesNotAccessStorageOrIssueReceipts() = runBlocking {
+        val storage = MemoryRecycleBinStorage().apply { failRead = true }
+        val manager = RecycleBinManager(storage, MemoryRecycleBinStorage())
+        val observedGeneration = 1
+        val currentGeneration = 2
+
+        val addition = manager.addBatchToRecycleBin(listOf(fixturePhoto(1))) {
+            currentGeneration == observedGeneration
+        }
+
+        assertTrue(addition.stale)
+        assertTrue(addition.added.isEmpty())
+        assertEquals(0, storage.writes)
+        assertNull(storage.content)
+    }
+
+    @Test fun invalidationCompletesWhileClaimedWriteIsBlockedAndOnlyNewRowsCanBeUndone() = runBlocking {
+        val existing = fixturePhoto(1)
+        val newlySelected = fixturePhoto(2)
+        val seed = MemoryRecycleBinStorage()
+        RecycleBinManager(seed, MemoryRecycleBinStorage()).addToRecycleBin(existing)
+        val legacy = org.json.JSONArray(seed.content).apply { getJSONObject(0).remove("deletedAt") }
+        val stored = MemoryRecycleBinStorage(legacy.toString())
+        val writeStarted = CompletableDeferred<Unit>()
+        val releaseWrite = CountDownLatch(1)
+        val storage = object : RecycleBinStorage {
+            override fun read() = stored.read()
+            override fun write(content: String) {
+                writeStarted.complete(Unit)
+                check(releaseWrite.await(10, TimeUnit.SECONDS)) { "Timed out waiting to release storage" }
+                stored.write(content)
+            }
+        }
+        val manager = RecycleBinManager(storage, MemoryRecycleBinStorage())
+        val generationLock = Any()
+        var generation = 1
+        val observedGeneration = generation
+        val submit = async {
+            manager.addBatchToRecycleBin(listOf(existing, newlySelected, newlySelected)) {
+                synchronized(generationLock) { generation == observedGeneration }
+            }
+        }
+
+        try {
+            withTimeout(5_000) { writeStarted.await() }
+            val invalidate = async(Dispatchers.Default) {
+                synchronized(generationLock) { ++generation }
+            }
+            assertEquals(2, withTimeout(5_000) { invalidate.await() })
+            assertFalse(submit.isCompleted)
+            assertEquals(0, stored.writes)
+        } finally {
+            releaseWrite.countDown()
+        }
+
+        val addition = submit.await()
+        assertFalse(addition.stale)
+        assertEquals(1, stored.writes)
+        assertEquals(listOf(newlySelected.id), addition.added.map { it.id })
+        assertEquals(listOf(existing.id, newlySelected.id), addition.records.map { it.id })
+        assertEquals(addition.records, manager.loadRecycleBin())
+        assertEquals(addition.added, manager.removeBatchRecords(addition.added, emptyList()).restored)
+        assertEquals(listOf(existing.id), manager.loadRecycleBin().map { it.id })
+    }
+
+    @Test fun failedClaimedWriteAndUnconfirmedAtomicCommitIssueNoReceipt() = runBlocking {
+        val directory = Files.createTempDirectory("tabula-claim-failure").toFile()
+        val file = File(directory, "records.json")
+        val healthy = RecycleBinManager(AtomicRecycleBinStorage(file), MemoryRecycleBinStorage())
+        healthy.addToRecycleBin(fixturePhoto(1))
+        val committed = file.readText()
+        val partialWrite = AtomicRecycleBinStorage(file, writeBytes = { stream, bytes ->
+            stream.write(bytes, 0, bytes.size / 2)
+            throw IOException("Injected disk failure during write")
+        })
+        val unconfirmedCommit = AtomicRecycleBinStorage(file, commit = { _, stream ->
+            stream.close()
+        })
+
+        for (storage in listOf(partialWrite, unconfirmedCommit)) {
+            val manager = RecycleBinManager(storage, MemoryRecycleBinStorage())
+            var receipt: RecycleBinManager.BatchAddition? = null
+            expectFailure {
+                receipt = manager.addBatchToRecycleBin(listOf(fixturePhoto(2))) { true }
+            }
+            assertNull(receipt)
+            assertEquals(committed, file.readText())
+            assertEquals(listOf(1L), healthy.loadRecycleBin().map { it.id })
+        }
     }
 
     @Test fun consecutiveBatchesAndDuplicateUndoNeverRemoveNewerEntries() = runBlocking {

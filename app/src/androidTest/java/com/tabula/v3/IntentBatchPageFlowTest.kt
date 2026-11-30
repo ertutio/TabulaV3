@@ -816,6 +816,92 @@ class IntentBatchPageFlowTest {
         }
     }
 
+    @Test
+    fun backgroundResumeDuringThirdSegmentPreservesPublishedResults() {
+        val fixture = UUID.randomUUID().toString().take(8)
+        val images = stageSegmentImages(fixture, count = 50)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val returned = CountDownLatch(1)
+        val calls = AtomicInteger()
+        val cache = IntentVerdictCache(
+            ctx.getSharedPreferences("tabula_intent_verdicts", android.content.Context.MODE_PRIVATE)
+        )
+        IntentTesseractFactory.override(segmentRecognizer(fixture) {
+            when (calls.incrementAndGet()) {
+                24, 48, 50 -> expiredCoupon
+                49 -> {
+                    entered.countDown()
+                    check(release.await(90, TimeUnit.SECONDS))
+                    returned.countDown()
+                    expiredCoupon
+                }
+                else -> protectedOrder
+            }
+        })
+        try {
+            startApp()
+            openStagedCleanupCandidates(hasSelectedSource = true)
+            openIntentBatch()
+            waitForTextContaining("已检查 24 / 50 张")
+            val first = images.keys.single { intentListThumbNodes(it).isNotEmpty() }
+            assertTrue("第一段候选可勾选", tapIntentThumb(first, expectedSelected = 1))
+            tap("继续扫描")
+            waitForTextContaining("已检查 48 / 50 张")
+            val published = images.keys.filter { intentListThumbNodes(it).isNotEmpty() }.toSet()
+            assertEquals(2, published.size)
+            assertTrue("第二段新增候选默认未勾选", waitForSelectedCount(1))
+            val publishedCache = cache.retainedIdentityKeys()
+            assertEquals(48, publishedCache.size)
+
+            tap("继续扫描")
+            assertTrue("切到后台时第三段确实在途", entered.await(30, TimeUnit.SECONDS))
+            waitForTextContaining("停止")
+            shell("input keyevent KEYCODE_HOME")
+            val stoppedDeadline = now() + 10000
+            while (now() < stoppedDeadline &&
+                ins.uiAutomation.rootInActiveWindow?.packageName?.toString() == ctx.packageName
+            ) {
+                android.os.SystemClock.sleep(100)
+            }
+            assertTrue(
+                "Home 必须确实离开应用",
+                ins.uiAutomation.rootInActiveWindow?.packageName?.toString()?.let { it != ctx.packageName } == true
+            )
+            shell("am start -n ${ctx.packageName}/com.tabula.v3.MainActivity")
+            waitForTextContaining("继续扫描")
+            waitForTextContaining("已检查 48 / 50 张")
+            assertTrue("回前台必须保留原勾选", waitForSelectedCount(1))
+            assertEquals(published, images.keys.filter { intentListThumbNodes(it).isNotEmpty() }.toSet())
+
+            release.countDown()
+            assertTrue("被取消的识别必须实际返回", returned.await(10, TimeUnit.SECONDS))
+            android.os.SystemClock.sleep(600)
+            assertEquals("迟到返回不得写第三段缓存", publishedCache, cache.retainedIdentityKeys())
+            assertEquals("回前台不得重跑前两段或自动进入下一张", 49, calls.get())
+            waitForTextContaining("已检查 48 / 50 张")
+            waitForTextContaining("继续扫描")
+            assertEquals(published, images.keys.filter { intentListThumbNodes(it).isNotEmpty() }.toSet())
+
+            tap("继续扫描")
+            waitForTextContaining("全部检查完成")
+            waitForTextContaining("候选 3 张")
+            assertEquals("第三段从已发布检查点重试两张", 51, calls.get())
+            assertEquals(50, cache.size())
+            assertTrue("重试完成后新增候选仍默认未勾选", waitForSelectedCount(1))
+            assertTrue("原勾选仍可提交", clickSubmit())
+            val recycled = runBlocking { RecycleBinManager.getInstance(ctx).loadRecycleBin() }
+            assertEquals(
+                listOf(android.content.ContentUris.parseId(images.getValue(first))),
+                recycled.map { it.id }
+            )
+            println("[intent-background-resume] checked=48 preserved=2 selected=1 lateWrite=0 completed=50")
+        } finally {
+            release.countDown()
+            IntentTesseractFactory.override(null)
+        }
+    }
+
     private fun stageSegmentImages(fixture: String, count: Int): Map<String, Uri> {
         val path = "DCIM/Segments-$fixture/"
         val images = (1..count).associate { index ->
