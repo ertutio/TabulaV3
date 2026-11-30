@@ -16,6 +16,11 @@ on:
       - 'app/src/test/java/com/tabula/v3/ui/components/liquidglass/**'
       - '.github/workflows/verify-liquid-glass-backdrop.yml'
   workflow_dispatch:
+    inputs:
+      compare_gpu:
+        description: Also run the previous GPU mode on API 35 viewer and API 33/35 probe
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -278,11 +283,14 @@ jobs:
   # API 35 优先：生产入口只在 35+ 启用液态玻璃，六步断言只在这个版本上有意义。
   # API 33 也跑一次，验的是**符合生产门控的回退**（不是采样通过）。
   emulator-viewer-evidence:
+    name: emulator-viewer-evidence (${{ matrix.api }}${{ matrix.gpu == 'swiftshader_indirect' && ', control' || '' }})
     needs: verify
     strategy:
       fail-fast: false
       matrix:
         api: [35, 33]
+        gpu: [swiftshader]
+        include: ${{ inputs.compare_gpu && fromJSON('[{"api":35,"gpu":"swiftshader_indirect"}]') || fromJSON('[]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -327,9 +335,12 @@ jobs:
           cores: 2
           ram-size: 3072M
           disk-size: 8G
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -no-metrics
+          emulator-options: -no-window -gpu ${{ matrix.gpu }} -no-snapshot -noaudio -no-boot-anim -no-metrics
           disable-animations: true
-          script: API_LEVEL=${{ matrix.api }} MODE=viewer bash tools/run-emulator-evidence.sh
+          script: |
+            grep -E '^Pkg\.Revision=' "$ANDROID_HOME/system-images/android-${{ matrix.api }}/google_apis/x86_64/source.properties" || true
+            adb shell getprop ro.build.fingerprint || true
+            API_LEVEL=${{ matrix.api }} MODE=viewer bash tools/run-emulator-evidence.sh
 
       - name: Summarize viewer outcome
         if: always()
@@ -366,7 +377,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: Tabula-liquid-glass-viewer-API${{ matrix.api }}
+          name: Tabula-liquid-glass-viewer-API${{ matrix.api }}${{ matrix.gpu == 'swiftshader_indirect' && '-control' || '' }}
           path: device-results/
           if-no-files-found: warn
 
@@ -384,12 +395,15 @@ jobs:
   # 23 项检查约 4 分钟，掉线都发生在后半段。与设备测试分开跑，
   # 两个会话各自失败、各自留证据，互不拖累。
   emulator-probe-evidence:
+    name: emulator-probe-evidence (${{ matrix.api }}${{ matrix.gpu == 'swiftshader_indirect' && ', control' || '' }})
     needs: verify
     strategy:
       fail-fast: false
       matrix:
         # 31 = 应该仍走原有显示；33 = 采样层最低门槛；35 = 生产入口实际生效
         api: [31, 33, 35]
+        gpu: [swiftshader]
+        include: ${{ inputs.compare_gpu && fromJSON('[{"api":33,"gpu":"swiftshader_indirect"},{"api":35,"gpu":"swiftshader_indirect"}]') || fromJSON('[]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -431,11 +445,14 @@ jobs:
           cores: 2
           ram-size: 3072M
           disk-size: 8G
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -no-metrics
+          emulator-options: -no-window -gpu ${{ matrix.gpu }} -no-snapshot -noaudio -no-boot-anim -no-metrics
           disable-animations: true
           # MODE=probe：只跑预览探针。设备测试在这个 job 里写 na（按设计不跑），
           # 不冒充通过也不假装未完成。
-          script: API_LEVEL=${{ matrix.api }} MODE=probe bash tools/run-emulator-evidence.sh
+          script: |
+            grep -E '^Pkg\.Revision=' "$ANDROID_HOME/system-images/android-${{ matrix.api }}/google_apis/x86_64/source.properties" || true
+            adb shell getprop ro.build.fingerprint || true
+            API_LEVEL=${{ matrix.api }} MODE=probe bash tools/run-emulator-evidence.sh
 
       - name: Summarize probe outcome
         if: always()
@@ -472,7 +489,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: Tabula-liquid-glass-probe-API${{ matrix.api }}
+          name: Tabula-liquid-glass-probe-API${{ matrix.api }}${{ matrix.gpu == 'swiftshader_indirect' && '-control' || '' }}
           path: device-results/
           if-no-files-found: warn
 
