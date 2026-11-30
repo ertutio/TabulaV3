@@ -578,7 +578,12 @@ class B2MediaAccessRevisionDeviceTest {
             runBlocking { recycleBin.loadRecycleBin().map { it.id } } ==
                 listOf(storeRows.getValue(B1_NAME).toLong())
         })
-        ui.waitFor("未选择照片")
+        ui.waitFor("这些来源里没有候选")
+        assertTrue("批次为空时不应显示提交入口", awaitDeadline("partial-ocr-empty-submit") {
+            val nodes = mutableListOf<AccessibilityNodeInfo>()
+            ui.findAll(ui.ins.uiAutomation.rootInActiveWindow, "移入回收站", nodes)
+            nodes.none { it.text?.toString() == "移入回收站" }
+        })
         assertEquals("提交只写回收站记录，不删除系统媒体", storeRows, shellStoreRows())
         Log.i(TAG, "PARTIAL OCR narrowing verified: visible=1 submitted=1 removed=0")
     }
