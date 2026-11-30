@@ -136,6 +136,7 @@ import com.tabula.v3.ui.components.UNDO_SNACKBAR_DURATION_MS
 import com.tabula.v3.ui.components.UndoSnackbar
 import com.tabula.v3.ui.components.LocalLiquidGlassEnabled
 import com.tabula.v3.service.FluidCloudService
+import org.json.JSONObject
 import android.content.Context
 import android.net.Uri
 import android.provider.MediaStore
@@ -1508,16 +1509,30 @@ fun TabulaApp(
                 val confirmedSet = confirmedUris.toSet()
                 // 未确认身份的候选不参与核验与裁决：保留在回收站（UNKNOWN 语义）。
                 val verifiable = candidates.filter { it.uri in confirmedSet }
+                // #105 基线：删除状态核验计时（实际调用处，仅 Debug）。
+                val verifyStart = if (BuildConfig.DEBUG && undo != null) android.os.SystemClock.elapsedRealtime() else 0L
                 val verification = withContext(Dispatchers.IO) {
                     fileOperationManager.verifyDeletionState(verifiable.map { it.uri })
                 }
                 // The deletion probe also sees entries in Android's system trash. For
                 // undo, require the exact photo to be visible in the normal media query.
+                val visibilityQueryStart = if (BuildConfig.DEBUG && undo != null) android.os.SystemClock.elapsedRealtime() else 0L
                 val visibleByIdentity = if (undo != null && verifiable.any {
                         decideRestoreAction(it.uri, verification) == RestoreDecision.PROCEED_RESTORE
                     }) {
                     LocalImageRepository(context).loadAllData().allImages.associateBy { it.mediaIdentityKey() }
                 } else emptyMap()
+                if (BuildConfig.DEBUG && undo != null) {
+                    Log.i(
+                        "SubmitUndoBenchmark",
+                        JSONObject()
+                            .put("phase", "undo-in-call")
+                            .put("verifyDeletionStateMs", visibilityQueryStart - verifyStart)
+                            .put("restoreVisibilityQueryMs", android.os.SystemClock.elapsedRealtime() - visibilityQueryStart)
+                            .put("verifiableUris", verifiable.size)
+                            .toString()
+                    )
+                }
                 val restorable = mutableListOf<ImageFile>()
                 val missing = mutableListOf<ImageFile>()
                 var keptUnknown = images.count { it.uri in recovered.unknown } + unconfirmedUris.size
@@ -1538,7 +1553,20 @@ fun TabulaApp(
                 val dropped: List<ImageFile>
                 val alreadyRestored: Int
                 if (undo != null) {
+                    // #105 基线：回收站记录移除耗时（实际调用处，仅 Debug）。
+                    val recordRemovalStart = if (BuildConfig.DEBUG) android.os.SystemClock.elapsedRealtime() else 0L
                     val result = recycleBinManager.removeBatchRecords(restorable, missing)
+                    if (BuildConfig.DEBUG) {
+                        Log.i(
+                            "SubmitUndoBenchmark",
+                            JSONObject()
+                                .put("phase", "undo-record-removal")
+                                .put("recordRemovalMs", android.os.SystemClock.elapsedRealtime() - recordRemovalStart)
+                                .put("restoredRows", result.restored.size)
+                                .put("droppedRows", result.missing.size)
+                                .toString()
+                        )
+                    }
                     restored = result.restored
                     dropped = result.missing
                     alreadyRestored = result.alreadyRestored
@@ -2962,8 +2990,21 @@ fun TabulaApp(
                         // 分析是过去某一刻做的：这期间用户可能滚到别的 App 改了图、
                         // 在别处标了长期保留、或权限被收窄。因此**按当前快照重查一遍**，
                         // 不拿分析那一刻的列表直接写回收站。
+                        // #105 提交/撤销基线：实际调用处计时（仅 Debug 打日志）。
+                        val submitReviewStart = if (BuildConfig.DEBUG) android.os.SystemClock.elapsedRealtime() else 0L
                         val latest = LocalImageRepository(context).loadAllData().allImages
                         val latestRecycled = recycleBinManager.loadRecycleBin()
+                        if (BuildConfig.DEBUG) {
+                            Log.i(
+                                "SubmitUndoBenchmark",
+                                JSONObject()
+                                    .put("phase", "submit-review")
+                                    .put("loadAllDataMs", android.os.SystemClock.elapsedRealtime() - submitReviewStart)
+                                    .put("binRows", latestRecycled.size)
+                                    .put("selected", selectedImages.size)
+                                    .toString()
+                            )
+                        }
                         val retainedNow = preferences.stagedCleanupRetainedIdentityKeys
                         val recycledNow = latestRecycled.map { cleanupIdentityKey(it) }.toSet()
                         val sourceKeysNow = preferences.stagedCleanupSourceKeys
@@ -2996,7 +3037,19 @@ fun TabulaApp(
                         }
 
                         // ---------- 2. 只写通过复核的那些 ----------
+                        // #105 基线：回收站写入耗时（实际调用处，仅 Debug）。
+                        val binWriteStart = if (BuildConfig.DEBUG) android.os.SystemClock.elapsedRealtime() else 0L
                         val addition = recycleBinManager.addBatchToRecycleBin(report.eligible)
+                        if (BuildConfig.DEBUG) {
+                            Log.i(
+                                "SubmitUndoBenchmark",
+                                JSONObject()
+                                    .put("phase", "submit-bin-write")
+                                    .put("binWriteMs", android.os.SystemClock.elapsedRealtime() - binWriteStart)
+                                    .put("addedRows", addition.added.size)
+                                    .toString()
+                            )
+                        }
 
                         // ---------- 3. 按本次实际新增的记录更新状态 ----------
                         val confirmed = addition.added
