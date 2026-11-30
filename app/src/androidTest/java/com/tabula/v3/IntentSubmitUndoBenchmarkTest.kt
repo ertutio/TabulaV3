@@ -387,14 +387,32 @@ class IntentSubmitUndoBenchmarkTest {
     private fun binRows(): Int = runBlocking { RecycleBinManager.getInstance(ctx).loadRecycleBin().size }
     private fun binUris(): Set<Uri> = runBlocking { RecycleBinManager.getInstance(ctx).loadRecycleBin().map { it.uri }.toSet() }
 
-    /** 从 logcat 里拉最近一条 IntentBatchBenchmark finished= 行（重建 OCR 批次耗时）。 */
-    private fun latestRebuild(): Pair<Long, Int>? {
+    /** logcat 里 IntentBatchBenchmark finished= 行（parsed ms, attempts）列表。 */
+    private fun rebuildLogSnapshot(): List<Pair<Long, Int>> {
         val raw = shell("logcat -d -s IntentBatchBenchmark:I *:S")
-        val lines = raw.split('\n').filter { "finished=" in it }
-        val last = lines.lastOrNull() ?: return null
-        val ms = Regex("analyzerMs=(\\d+)").find(last)?.groupValues?.get(1)?.toLong()
-        val attempts = Regex("attempts=(\\d+)").find(last)?.groupValues?.get(1)?.toInt()
-        return if (ms != null) ms to (attempts ?: -1) else null
+        return raw.split('\n').filter { "finished=" in it }.mapNotNull { line ->
+            val ms = Regex("analyzerMs=(\\d+)").find(line)?.groupValues?.get(1)?.toLong()
+            val attempts = Regex("attempts=(\\d+)").find(line)?.groupValues?.get(1)?.toInt()
+            if (ms != null) ms to (attempts ?: -1) else null
+        }
+    }
+
+    /** 从 logcat 里拉最近一条 IntentBatchBenchmark finished= 行（重建 OCR 批次耗时）。 */
+    private fun latestRebuild(): Pair<Long, Int>? = rebuildLogSnapshot().lastOrNull()
+
+    /**
+     * 按快照行号切分提交后 / 撤销后的重建证据：
+     * - 提交后重建 = 快照内最后一行（撤销点击前 logcat 的状态）；
+     * - 撤销后重建 = 当前 logcat 中超出快照的第一行（撤销触发的 rebuild）。
+     * 任一侧无行 → 返回 null，报告里该侧标 -1（缺失）。
+     */
+    private fun splitRebuildEvidence(
+        snapshot: List<Pair<Long, Int>>
+    ): Pair<Pair<Long, Int>?, Pair<Long, Int>?> {
+        val submitRebuild = snapshot.lastOrNull()
+        val current = rebuildLogSnapshot()
+        val undoRebuild = current.drop(snapshot.size).firstOrNull()
+        return submitRebuild to undoRebuild
     }
 
     // ---------- 主测试 ----------
@@ -569,6 +587,12 @@ class IntentSubmitUndoBenchmarkTest {
         val binAfterSubmit = binUris()
         val addedToBin = binAfterSubmit - binBefore
 
+        // rebuild（提交后自动重建 OCR 批次）证据按行号归属：
+        // 点击撤销前记录 logcat 里 IntentBatchBenchmark 行数——撤销完成后再读
+        // logcat，把「行数 <= 提交时行数」的最后一行作为提交后重建，
+        // 第一行新行作为撤销后重建。取不到任一侧 → 该侧标缺失（-1）。
+        val rebuildBeforeUndo = rebuildLogSnapshot()
+
         // ---- 撤销：提示 3s 自动消失。点击必须**立刻**发生：回收站记录一增长，
         // snackbar 已经挂上（同一个状态提交），立即用 a11y 找「撤销」可点节点并点击。
         // 不先做任何其它操作（文本确认 / logcat / 查询都挪到点击之后）。
@@ -604,13 +628,17 @@ class IntentSubmitUndoBenchmarkTest {
                 RecycleBinManager.getInstance(ctx).loadRecycleBin()
                 mono() - t0
             }
-            val rebuild = latestRebuild()
+            // 提交后重建证据 = 撤销点击前快照的最后一行；缺失标 -1
+            val rebuildAfterSubmit = rebuildBeforeUndo.lastOrNull()
             return JSONObject().put("phase", "round").put("librarySize", librarySize)
                 .put("select", selectCount).put("round", round)
                 .put("valid", false).put("reason", "undo-snackbar-timeout")
                 .put("submitElapsedMs", submitElapsedMs)
                 .put("preCheckQueryMs", preCheckQueryMs)
-                .put("rebuildAfterSubmitMs", rebuild?.first ?: -1)
+                .put("rebuildAfterSubmitMs", rebuildAfterSubmit?.first ?: -1)
+                .put("rebuildAfterSubmitAttempts", rebuildAfterSubmit?.second ?: -1)
+                .put("rebuildAfterUndoMs", -1)
+                .put("rebuildAfterUndoAttempts", -1)
                 .put("binRowsAfterSubmit", binAfterSubmit.size)
         }
         var restoreVisible = false
@@ -659,8 +687,8 @@ class IntentSubmitUndoBenchmarkTest {
             com.tabula.v3.data.repository.FileOperationManager(ctx).verifyDeletionState(uris)
             mono() - t0
         }
-        // 恢复后 OCR 批次重建（recomputeStagedCleanupSelection + rebuildIntentBatch）
-        val rebuildAfterUndo = latestRebuild()
+        // 恢复后 OCR 批次重建：按快照切分提交后 / 撤销后两段证据，任一侧缺失标 -1
+        val (rebuildAfterSubmit, rebuildAfterUndo) = splitRebuildEvidence(rebuildBeforeUndo)
         // 核对：只变动本轮选中的媒体身份
         val libraryNow = libraryRows()
         val binNowCount = binRows()
@@ -682,8 +710,8 @@ class IntentSubmitUndoBenchmarkTest {
             .put("undoElapsedMs", undoElapsedMs)
             .put("verifyDeletionStateMs", verifyMs)
             .put("restoreVisibilityQueryMs", restoreQueryMs)
-            .put("rebuildAfterSubmitMs", rebuild?.first ?: -1)
-            .put("rebuildAfterSubmitAttempts", rebuild?.second ?: -1)
+            .put("rebuildAfterSubmitMs", rebuildAfterSubmit?.first ?: -1)
+            .put("rebuildAfterSubmitAttempts", rebuildAfterSubmit?.second ?: -1)
             .put("rebuildAfterUndoMs", rebuildAfterUndo?.first ?: -1)
             .put("rebuildAfterUndoAttempts", rebuildAfterUndo?.second ?: -1)
             .put("restoredCount", selectCount)

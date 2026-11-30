@@ -92,7 +92,9 @@ jobs:
           # 必须用 android.testOptions 的 unitTests.all { systemProperty ... } 转发；
           # 这里通过环境变量 + build.gradle.kts 读取实现（见 app/build.gradle.kts）。
           export ROBO_ANDROID_ALL_DIR
-          bash ./gradlew --no-daemon --stacktrace \
+          # run-ci-gradle.sh：Maven 429 自动重试（20s/60s 两轮），只对依赖解析失败生效；
+          # 三个 Gradle 任务与 Robolectric 预下载逻辑保持不变。
+          bash tools/run-ci-gradle.sh --no-daemon --stacktrace \
             :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
       - name: OCR selection evidence
         run: |
