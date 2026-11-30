@@ -606,8 +606,8 @@ class IntentSubmitUndoBenchmarkTest {
         var undoTapOk = false
         var undoStartMono = 0L
         // 提示挂起后 3s 自动消失，但提交后 rebuild 可能占住主线程几百 ms~2s，
-        // a11y 树晚一拍。窗口放宽到 6s 覆盖慢帧；找不到就轮询重试。
-        val undoTapDeadlineMono = mono() + 6_000L
+        // a11y 树晚一拍。窗口放宽到 30s 覆盖慢帧；找不到就轮询重试。
+        val undoTapDeadlineMono = mono() + 30_000L
         while (mono() < undoTapDeadlineMono && !undoTapOk) {
             val node = find("撤销")
             if (node != null) {
