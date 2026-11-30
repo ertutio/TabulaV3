@@ -245,17 +245,34 @@ class IntentSubmitUndoBenchmarkTest {
         // 列表视口只放得下 5-6 行：选第 7+ 张前先向上滑动暴露后面的候选行。
         // 滑动方向固定（列表纵向），滑完再等 a11y 树刷新。
         fun scrollListUp() {
-            val keyStatus = screenTexts().firstOrNull { it.startsWith("候选 ") }
-            val footer = find("长期保留")?.let {
-                android.graphics.Rect().also(it::getBoundsInScreen)
+            // 优先用 a11y 滚动：找「候选 N 张」状态项所在的 LazyColumn 可滚动容器，
+            // 对它执行 ACTION_SCROLL_FORWARD——坐标 swipe 可能落在背景 deck 上无效。
+            fun findScrollable(n: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+                if (n == null) return null
+                if (n.isScrollable) return n
+                for (i in 0 until n.childCount) {
+                    findScrollable(n.getChild(i))?.let { return it }
+                }
+                return null
             }
-            if (keyStatus == null || footer == null) return
+            val anchor = find("长期保留") ?: return
+            val container = findScrollable(anchor.parent)
+            if (container != null && container.isScrollable) {
+                container.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                android.os.SystemClock.sleep(500)
+                return
+            }
+            // 兜底：坐标 swipe（状态行 → 底部按钮之间）
+            val keyStatus = screenTexts().firstOrNull { it.startsWith("候选 ") } ?: return
             val listTop = find(keyStatus)?.let {
                 android.graphics.Rect().also(it::getBoundsInScreen)
             }?.bottom ?: return
+            val footerRect = find("长期保留")?.let {
+                android.graphics.Rect().also(it::getBoundsInScreen)
+            } ?: return
             val inset = (12 * ctx.resources.displayMetrics.density).toInt()
             val x = ctx.resources.displayMetrics.widthPixels / 2
-            val startY = footer.top - inset * 2
+            val startY = footerRect.top - inset * 2
             val endY = listTop + inset
             if (startY > endY + inset) {
                 shell("input swipe $x $startY $x $endY 400")
