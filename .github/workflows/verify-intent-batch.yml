@@ -6,10 +6,15 @@ on:
       - feature/intent-batch-ocr-2026-11-25
       - feature/intent-opencode-go-2026-11-25
       - perf/ocr-large-batch-baseline
+      - perf/intent-submit-undo-baseline
   workflow_dispatch:
     inputs:
       run_large_batch:
         description: 'Run #105 large-batch OCR measurements (96 + 410 fixtures); default off'
+        required: false
+        default: 'false'
+      run_submit_undo:
+        description: 'Run #105 submit/undo baseline (100/1000 rows × 1/10 selected × 3 rounds); default off'
         required: false
         default: 'false'
 
@@ -145,6 +150,7 @@ jobs:
     timeout-minutes: 70
     env:
       RUN_LARGE_BATCH: ${{ github.event.inputs.run_large_batch || 'false' }}
+      RUN_SUBMIT_UNDO: ${{ github.event.inputs.run_submit_undo || 'false' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -233,6 +239,21 @@ jobs:
             test "${RUN_LARGE_BATCH:-}" = "true" && grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-large-ui.txt > device-results/summary-large-ui.txt || true
             test "${RUN_LARGE_BATCH:-}" = "true" && cat device-results/summary-large-ui.txt || true
             test "${RUN_LARGE_BATCH:-}" = "true" && grep -F '[ocr-large-ui-benchmark] ' device-results/stdout-large-ui.txt > device-results/ocr-large-ui-benchmark.txt || true
+            # #105 提交/撤销基线（100/1000 图库 × 选 1/10 × 3 轮）：只在显式开启时跑。
+            test "${RUN_SUBMIT_UNDO:-}" = "false" -o -z "${RUN_SUBMIT_UNDO:-}" && echo "submit-undo measurement skipped (run_submit_undo != true)" | tee device-results/submit-undo-benchmark.txt || true
+            test "${RUN_SUBMIT_UNDO:-}" = "true" && adb logcat -c || true
+            test "${RUN_SUBMIT_UNDO:-}" = "true" && timeout 3000s adb shell am instrument -w -r -e class com.tabula.v3.IntentSubmitUndoBenchmarkTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-submit-undo.txt 2>&1 || true
+            test "${RUN_SUBMIT_UNDO:-}" = "true" && cat device-results/instrumentation-submit-undo.txt || true
+            test "${RUN_SUBMIT_UNDO:-}" = "true" && adb logcat -d -s System.out > device-results/stdout-submit-undo.txt || true
+            test "${RUN_SUBMIT_UNDO:-}" = "true" && adb logcat -d -s SubmitUndoBenchmark > device-results/logcat-submit-undo.txt || true
+            test "${RUN_SUBMIT_UNDO:-}" = "true" && adb logcat -d -s IntentBatchBenchmark > device-results/logcat-intent-batch.txt || true
+            test "${RUN_SUBMIT_UNDO:-}" = "true" && grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-submit-undo.txt > device-results/summary-submit-undo.txt || true
+            test "${RUN_SUBMIT_UNDO:-}" = "true" && cat device-results/summary-submit-undo.txt || true
+            test "${RUN_SUBMIT_UNDO:-}" = "true" && grep -Fx 'OK (1 test)' device-results/instrumentation-submit-undo.txt || true
+            test "${RUN_SUBMIT_UNDO:-}" = "true" && grep -F '[submit-undo-benchmark] ' device-results/logcat-submit-undo.txt > device-results/submit-undo-benchmark.txt || true
+            # setup + 2 sizes × fixtures + 2 sizes × 2 selects × 3 rounds = 2+12+2 = 16 行
+            test "${RUN_SUBMIT_UNDO:-}" = "true" && test "$(wc -l < device-results/submit-undo-benchmark.txt)" -eq 16 || true
+            test "${RUN_SUBMIT_UNDO:-}" = "true" && test "$(grep -c '"valid":true' device-results/submit-undo-benchmark.txt)" -eq 12 || true
       - name: Verify large-batch results
         if: ${{ always() && env.RUN_LARGE_BATCH == 'true' }}
         run: |
@@ -279,6 +300,11 @@ jobs:
             echo "### OCR large batch (#105)"
             echo '```'
             cat device-results/ocr-large-benchmark.txt 2>/dev/null || echo "no large batch output"
+            echo '```'
+            echo ""
+            echo "### Submit/undo baseline (#105)"
+            echo '```'
+            cat device-results/submit-undo-benchmark.txt 2>/dev/null || echo "no submit-undo output"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
