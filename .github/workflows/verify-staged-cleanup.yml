@@ -32,6 +32,8 @@ jobs:
       - name: Install build SDK
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
       - name: Pre-fetch Robolectric android-all jars
+        timeout-minutes: 3
+        continue-on-error: true
         run: |
           # 尽力执行：复用有效缓存 → 临时文件下载 → 校验后移入；
           # 预取失败只告警，不阻断 Gradle（真正的失败判定留给测试）。
