@@ -107,7 +107,9 @@ def mini_failures(row, side):
     ):
         if row[field] != expected:
             failures.append(f"mini-{side}-{field}")
-    if set(row["goldenLines"]) - matched_lines(row):
+    # Exact tiny text is an absolute requirement. Other lines are checked for loss
+    # against the same-run baseline, which can already misread non-deadline text.
+    if row["id"].startswith("native-tiny-") and set(row["goldenLines"]) - matched_lines(row):
         failures.append(f"mini-{side}-key-text")
     if row["ocrStatus"] != "success":
         failures.append(f"mini-{side}-ocr-status")

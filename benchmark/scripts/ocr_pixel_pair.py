@@ -161,6 +161,8 @@ def media_state(adb, deadline):
             "--projection _id:_display_name:relative_path --where " + shlex.quote(where),
             timeout=min(5, max(0.001, deadline - time.monotonic())),
         )
+    except subprocess.TimeoutExpired as failure:
+        raise MediaStoreUnavailable(str(failure), transient=True) from failure
     except subprocess.SubprocessError as failure:
         details = str(getattr(failure, "output", "") or failure)
         raise MediaStoreUnavailable(
