@@ -19,8 +19,10 @@ import importlib.util
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -147,9 +149,32 @@ class ProbeTriStateTest(unittest.TestCase):
             "protocol fault (couldn't read status)",
         ):
             self.assertTrue(
-                any(token in text for token in self.probe.TRANSIENT_ADB),
+                self.probe.is_adb_transport_error(text),
                 f"应识别为瞬时故障：{text}",
             )
+        self.assertFalse(self.probe.is_adb_transport_error("remote object not found"))
+
+    def test_offline_probe_does_not_reissue_command_or_ping(self):
+        failure = subprocess.CompletedProcess([], 1, stdout="adb: device offline")
+        with (
+            patch.object(self.probe.subprocess, "run", return_value=failure) as run,
+            patch.object(self.probe, "wait_for_device", return_value=False),
+        ):
+            with self.assertRaisesRegex(self.probe.EmulatorUnavailable, "device offline"):
+                self.probe.screenshot("first")
+        run.assert_called_once()
+        self.assertIn("screencap", (self.tmp / "adb-transport.txt").read_text())
+
+    def test_probe_retries_transport_when_device_recovers(self):
+        failure = subprocess.CompletedProcess([], 1, stdout="error: closed")
+        success = subprocess.CompletedProcess([], 0, stdout="ok")
+        with (
+            patch.object(self.probe.subprocess, "run", side_effect=[failure, success]) as run,
+            patch.object(self.probe, "wait_for_device", return_value=True),
+        ):
+            self.assertEqual("ok", self.probe.adb("shell", "echo", "ok", settle=0))
+        self.assertEqual(2, run.call_count)
+        self.assertIn("error: closed", (self.tmp / "adb-transport.txt").read_text())
 
 
 if __name__ == "__main__":
