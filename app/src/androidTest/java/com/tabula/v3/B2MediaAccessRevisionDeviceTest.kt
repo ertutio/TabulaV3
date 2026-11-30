@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
+import android.util.Base64
 import android.util.Log
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -302,10 +303,13 @@ class B2MediaAccessRevisionDeviceTest {
                 append("done 2>&1")
             }
         )
-        // 模板复制落盘（单脚本：模板 base64 解码 1 次 + cp 循环 + 逐文件 touch -t）
+        if (partialOcrScenario) writePartialOcrTemplate()
+        // 模板复制落盘（cp 循环 + 逐文件 touch -t）
         val writeScript = buildString {
-            append("mkdir -p $FIXTURE_ABS_DIR\n")
-            append("echo $PNG_BASE64 | base64 -d > $FIXTURE_ABS_DIR/.tpl.png\n")
+            if (!partialOcrScenario) {
+                append("mkdir -p $FIXTURE_ABS_DIR\n")
+                append("echo $PNG_BASE64 | base64 -d > $FIXTURE_ABS_DIR/.tpl.png\n")
+            }
             append("for n in ")
             names.forEach { append("$it ") }
             append("; do cp $FIXTURE_ABS_DIR/.tpl.png $FIXTURE_ABS_DIR/\$n; done\n")
@@ -352,6 +356,24 @@ class B2MediaAccessRevisionDeviceTest {
             "夹具 scan 入库失败（scan_file 批量 + 广播兜底均未产生行）：missing=$stillMissing"
         }
         Log.i(TAG, "fixtures injected: ${names.size} rows (shell identity, bulk channel)")
+    }
+
+    /** 复用设备 OCR 金标准样图。分块走 shell 文本通道，维持照片的 shell 所有权。 */
+    private fun writePartialOcrTemplate() {
+        val fixture = InstrumentationRegistry.getInstrumentation().context.assets
+            .open("intent_samples/hard-blurry-02.png").use { it.readBytes() }
+        val template = "$FIXTURE_ABS_DIR/.tpl.png"
+        ui.shellScript("mkdir -p $FIXTURE_ABS_DIR && : > $template")
+        val chunkSize = 1536
+        for (offset in fixture.indices step chunkSize) {
+            val length = minOf(chunkSize, fixture.size - offset)
+            val encoded = Base64.encodeToString(fixture, offset, length, Base64.NO_WRAP)
+            ui.shellScript("printf %s $encoded | base64 -d >> $template")
+        }
+        assertEquals(
+            "OCR 样图必须完整写入 shell 模板",
+            fixture.size.toString(), ui.shellScript("wc -c < $template").trim()
+        )
     }
 
     /** 目录整体删除 + 逐项核对行消失（幂等；返回仍残留行名单）。 */
