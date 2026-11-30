@@ -16,6 +16,10 @@ on:
         description: 'Compare #112 and segmented scan on one emulator (96 fixtures, A→B then B→A)'
         type: boolean
         default: false
+      run_partial_ocr:
+        description: 'Verify selected-photo OCR and multi-volume selection on a fresh API 36 emulator'
+        type: boolean
+        default: false
 
 env:
   INTENT_SCAN_BASELINE: 50fc818d33612defd89855957a49f77fd31552d4
@@ -26,7 +30,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: intent-batch-${{ github.ref }}-${{ github.event.inputs.run_large_batch == 'true' && 'large' || 'regular' }}-paired-${{ github.event.inputs.run_paired_96 || 'false' }}
+  group: intent-batch-${{ github.ref }}-${{ github.event.inputs.run_large_batch == 'true' && 'large' || 'regular' }}-paired-${{ github.event.inputs.run_paired_96 || 'false' }}-partial-${{ github.event.inputs.run_partial_ocr || 'false' }}
   cancel-in-progress: true
 
 jobs:
@@ -196,6 +200,7 @@ jobs:
           path: device-apks/
 
   device:
+    if: github.event.inputs.run_partial_ocr != 'true' || github.event.inputs.run_large_batch == 'true' || github.event.inputs.run_paired_96 == 'true'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ github.event.inputs.run_paired_96 == 'true' && github.event.inputs.run_large_batch == 'true' && 100 || 70 }}
@@ -347,4 +352,62 @@ jobs:
         with:
           name: IntentBatch-device-results
           path: device-results/
+          if-no-files-found: warn
+
+  partial-ocr:
+    if: github.event.inputs.run_partial_ocr == 'true'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: IntentBatch-device-apks
+          path: device-apks/
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Verify multi-volume selection and the selected-photo OCR page
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 3072M
+          disk-size: 8G
+          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
+          disable-animations: true
+          script: |
+            mkdir -p device-results/partial-ocr
+            adb install device-apks/app-debug.apk
+            adb install device-apks/app-debug-androidTest.apk
+            adb logcat -c || true
+            timeout 240s adb shell am instrument -w -r -e class com.tabula.v3.IntentBatchVolumeSelectionComposeTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/partial-ocr/instrumentation-volume.txt 2>&1 || echo "$?" > device-results/partial-ocr/instrumentation-volume-exit.txt
+            adb logcat -d -v threadtime > device-results/partial-ocr/logcat-volume.txt 2>&1 || true
+            cat device-results/partial-ocr/instrumentation-volume.txt
+            adb shell pm clear com.tabula.v3.recyclebin.test | tr -d '\r' | grep -Fx Success
+            adb shell content query --uri content://media/external/images/media --projection _id > device-results/partial-ocr/media-before.txt 2>&1
+            grep -Fx 'No result found.' device-results/partial-ocr/media-before.txt
+            adb logcat -c || true
+            timeout 480s adb shell am instrument -w -r -e allowSyntheticMediaProbe true -e b2MediaAccessScenario partial-ocr -e class 'com.tabula.v3.B2MediaAccessRevisionDeviceTest#partialToFullUpgradeViaInSessionGrantRerunsScanAndConsumesFullPool' com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/partial-ocr/instrumentation.txt 2>&1 || echo "$?" > device-results/partial-ocr/instrumentation-exit.txt
+            adb logcat -d -v threadtime > device-results/partial-ocr/logcat.txt 2>&1 || true
+            adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/cloud-ui-failures device-results/partial-ocr/ui || true
+            cat device-results/partial-ocr/instrumentation.txt
+            grep -F 'B2MediaRevision' device-results/partial-ocr/logcat.txt > device-results/partial-ocr/evidence.txt || true
+            cat device-results/partial-ocr/evidence.txt
+            test ! -s device-results/partial-ocr/instrumentation-exit.txt
+            grep -Fx 'OK (1 test)' device-results/partial-ocr/instrumentation.txt
+            grep -F 'PARTIAL OCR verified: checked=2' device-results/partial-ocr/evidence.txt
+            test -s device-results/partial-ocr/ui/partial-selection-partial-ocr-checked-two.png
+            test ! -s device-results/partial-ocr/instrumentation-volume-exit.txt
+            grep -Fx 'OK (1 test)' device-results/partial-ocr/instrumentation-volume.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: IntentBatch-partial-ocr-device-results
+          path: device-results/partial-ocr/
           if-no-files-found: warn
