@@ -492,12 +492,11 @@ class IntentSubmitUndoBenchmarkTest {
                 var gotValid = false
                 while (attempts < 6 && !gotValid) {
                     attempts += 1
-                    val attemptNo = if (attempts == 1) round else round + attempts - 1
                     val roundResult = measureRound(
                         librarySize, selectCount,
-                        attemptNo, allUris,
+                        round, allUris,
                         firstRoundOfRun = selectCount == 1 && round == 1 && attempts == 1
-                    )
+                    ).put("attemptNo", attempts)
                     log(roundResult)
                     gotValid = roundResult.optBoolean("valid", false)
                     lastResult = roundResult

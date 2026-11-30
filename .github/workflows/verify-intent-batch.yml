@@ -281,11 +281,18 @@ jobs:
           from pathlib import Path
 
           raw = Path("device-results/logcat-submit-undo.txt").read_text(errors="replace")
+          decoder = json.JSONDecoder()
           rows = []
           for line in raw.splitlines():
               if "SubmitUndoBenchmark: {" not in line:
                   continue
-              rows.append(json.loads(line.split("SubmitUndoBenchmark: {", 1)[1]))
+              idx = line.index("SubmitUndoBenchmark: {") + len("SubmitUndoBenchmark: ")
+              try:
+                  obj, _ = decoder.raw_decode(line[idx:])
+                  rows.append(obj)
+              except json.JSONDecodeError as e:
+                  print(f"::warning::unparsable benchmark line: {e}")
+          print(f"parsed benchmark rows: {len(rows)}")
 
           rounds = [r for r in rows if r.get("phase") == "round"]
           groups = {}
@@ -311,6 +318,10 @@ jobs:
               (r.get("rebuildAfterSubmitMs", -1) < 0 or r.get("rebuildAfterUndoMs", -1) < 0)
           ]
           print(f"valid rounds with missing rebuild evidence: {len(missing_evidence)}")
+          # 身份等价：提交后新增集合与勾选集合完全相等
+          for r in rounds:
+              if r.get("valid") and not str(r.get("identityEquivalence", "")).startswith("added==selected"):
+                  problems.append(f"identity mismatch in {r.get('librarySize')}/{r.get('select')}/{r.get('round')}: {r.get('identityEquivalence')}")
           if problems:
               for p in problems:
                   print(f"::error::{p}")
