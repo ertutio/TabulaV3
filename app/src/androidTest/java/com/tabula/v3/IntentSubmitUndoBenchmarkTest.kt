@@ -802,4 +802,3 @@ class IntentSubmitUndoBenchmarkTest {
             .put("restoredCount", selectCount)
         }
     }
-}
