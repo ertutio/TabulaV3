@@ -86,6 +86,7 @@ jobs:
               'OV-A-cold', 'OV-B', 'OV-A-again',
               'EDIT-cold', 'EDIT-after-edit', 'EDIT-after-edit-repeat',
               'DEADLINE-cold', 'DEADLINE-warm', 'DEADLINE-crossed', 'DEADLINE-settled',
+              'RESTART-cold', 'RESTART-warm',
           }
           missing = required - labels
           if missing:
