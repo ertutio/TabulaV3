@@ -30,6 +30,8 @@ android {
         versionName = "3.4"
         buildConfigField("String", "RELEASE_DATE", "\"2026.11.16\"")
 
+        buildConfigField("boolean", "OCR_DECODE_1920_EXPERIMENT", "false")
+
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -45,6 +47,8 @@ android {
 
     buildTypes {
         debug {
+            val experiment = providers.gradleProperty("ocrDecode1920").orNull == "true"
+            buildConfigField("boolean", "OCR_DECODE_1920_EXPERIMENT", experiment.toString())
             applicationIdSuffix = ".recyclebin.test"
             versionNameSuffix = "-recyclebin-test"
         }

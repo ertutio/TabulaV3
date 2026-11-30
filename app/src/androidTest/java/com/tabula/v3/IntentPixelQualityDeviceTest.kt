@@ -68,10 +68,11 @@ class IntentPixelQualityDeviceTest {
 
     @Test
     fun measuresNativePixelsAndClassifiesEveryFixture() = runBlocking {
-        val large = loadLargeFixtures()
+        val miniOnly = InstrumentationRegistry.getArguments().getString("pixelQualityMiniOnly") == "true"
+        val large = if (miniOnly) emptyList() else loadLargeFixtures()
         val mini = miniFixtures()
         val fixtures = large + mini
-        check(large.size == 96 && mini.size == 7)
+        check(large.size == (if (miniOnly) 0 else 96) && mini.size == 7)
         check(fixtures.map { it.id }.toSet().size == fixtures.size)
         val directory = java.nio.file.Files.createTempDirectory(target.cacheDir.toPath(), "pixel-quality-").toFile()
         val recognizer = TesseractTextRecognizer(target)

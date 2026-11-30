@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import com.tabula.v3.BuildConfig
 import com.googlecode.tesseract.android.TessBaseAPI
 import java.io.File
 import java.io.FileOutputStream
@@ -137,26 +138,43 @@ class TesseractTextRecognizer(
         /**
          * 解码一张图给 OCR 用。
          *
-         * 缩到长边 [maxSide] 像素：Tesseract 对超大图没有额外收益，却会显著变慢。
-         * 用 inSampleSize 逐级减半，避免一次分配整张大图。
+         * 默认沿用原有二倍采样。实验构建先减小解码分配，再按比例缩到 [maxSide]。
          */
-        fun decodeForOcr(context: Context, uri: Uri, maxSide: Int = 1200): Bitmap? {
+        fun decodeForOcr(
+            context: Context,
+            uri: Uri,
+            maxSide: Int = if (BuildConfig.OCR_DECODE_1920_EXPERIMENT) 1920 else 1600
+        ): Bitmap? {
             return try {
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 context.contentResolver.openInputStream(uri)?.use {
                     BitmapFactory.decodeStream(it, null, bounds)
                 }
                 if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+                val sourceLongSide = maxOf(bounds.outWidth, bounds.outHeight)
                 var sample = 1
-                while (maxOf(bounds.outWidth, bounds.outHeight) / sample > maxSide * 2) {
-                    sample *= 2
+                if (BuildConfig.OCR_DECODE_1920_EXPERIMENT) {
+                    while (sourceLongSide / sample / 2 >= maxSide) sample *= 2
+                } else {
+                    while (sourceLongSide / sample > maxSide * 2) sample *= 2
                 }
                 val opts = BitmapFactory.Options().apply {
                     inSampleSize = sample
                     inPreferredConfig = Bitmap.Config.ARGB_8888
                 }
-                context.contentResolver.openInputStream(uri)?.use {
+                val decoded = context.contentResolver.openInputStream(uri)?.use {
                     BitmapFactory.decodeStream(it, null, opts)
+                } ?: return null
+                val decodedLongSide = maxOf(decoded.width, decoded.height)
+                if (!BuildConfig.OCR_DECODE_1920_EXPERIMENT || decodedLongSide <= maxSide) {
+                    return decoded
+                }
+                val width = (decoded.width.toLong() * maxSide / decodedLongSide).toInt().coerceAtLeast(1)
+                val height = (decoded.height.toLong() * maxSide / decodedLongSide).toInt().coerceAtLeast(1)
+                try {
+                    Bitmap.createScaledBitmap(decoded, width, height, true)
+                } finally {
+                    decoded.recycle()
                 }
             } catch (e: Throwable) {
                 null
