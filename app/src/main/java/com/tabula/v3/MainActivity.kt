@@ -458,6 +458,8 @@ class MainActivity : ComponentActivity() {
     
     override fun onStop() {
         super.onStop()
+        // Photo access can change while the activity is stopped.
+        invalidateIntentGeneration()
         // 离开应用时，如果有未完成的批次且流体云已启用，则显示流体云
         if (isFluidCloudEnabled && currentBatchRemaining > 0) {
             FluidCloudService.show(this, currentBatchRemaining)
