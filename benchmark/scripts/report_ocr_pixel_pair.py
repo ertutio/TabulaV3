@@ -1,10 +1,15 @@
-"""Evaluate the two same-device OCR pairs and emit the complete review record."""
+"""Evaluate same-device OCR quality and performance evidence."""
 
 import argparse
+from collections import Counter
 import json
 from pathlib import Path
-import re
 import unicodedata
+
+
+SIDES = ("baseline", "experiment")
+HIGH_SOURCE = (1440, 2560)
+HIGH_EXPERIMENT = (1080, 1920)
 
 
 def marker(path, tag):
@@ -34,19 +39,25 @@ def phase(rows, name, state_key=None):
     return entries[0]
 
 
-def read_side(path):
-    entry = marker(path / "entry/stdout.txt", "[ocr-large-ui-benchmark]")
-    bulk = marker(path / "bulk/stdout.txt", "[ocr-large-benchmark]")
+def read_quality(path, large_count):
     quality = marker(path / "quality/stdout.txt", "[ocr-pixel-quality]")
-    assert [row["phase"] for row in entry] == ["setup", "measure", "measure"], entry
-    assert [row["phase"] for row in bulk] == ["setup", "measure", "measure"], bulk
-    assert len(quality) == 105, len(quality)
-    assert quality[0]["phase"] == "setup" and quality[-1]["phase"] == "complete", quality[:1]
+    assert [row["phase"] for row in quality] == (
+        ["setup"] + ["item"] * (large_count + 7) + ["complete"]
+    ), (path, "quality phases")
+    for row in (quality[0], quality[-1]):
+        assert (row["largeCount"], row["miniCount"]) == (large_count, 7), (path, row)
     items = {(row["suite"], row["id"]): row for row in quality[1:-1]}
     assert len(items) == len(quality) - 2
-    assert sum(suite == "large" for suite, _ in items) == 96
-    assert sum(suite == "mini" for suite, _ in items) == 7
-    assert all(row["phase"] == "item" for row in items.values())
+    expected = {"large": large_count, "mini": 7} if large_count else {"mini": 7}
+    assert Counter(suite for suite, _ in items) == expected, (path, "quality suites")
+    return items
+
+
+def read_performance(path):
+    entry = marker(path / "entry/stdout.txt", "[ocr-large-ui-benchmark]")
+    bulk = marker(path / "bulk/stdout.txt", "[ocr-large-benchmark]")
+    assert [row["phase"] for row in entry] == ["setup", "measure", "measure"], entry
+    assert [row["phase"] for row in bulk] == ["setup", "measure", "measure"], bulk
     entry = phase(entry, "measure", "cacheState")
     bulk = phase(bulk, "measure", "pass")
     for measurements in (entry, bulk):
@@ -55,134 +66,215 @@ def read_side(path):
             assert (row["ocrAttempts"], row["cacheHits"]) == expected, row
     assert entry["cold"]["pageElapsedMs"] > 0 and entry["warm"]["pageElapsedMs"] > 0
     assert bulk["cold"]["decodedCount"] == 96
-    return entry, bulk, items
+    assert bulk["cold"]["hiResDecodedCount"] == 46
+    assert bulk["warm"]["decodedCount"] == bulk["warm"]["hiResDecodedCount"] == 0
+    for state, expected_positive in (("cold", True), ("warm", False)):
+        for field in ("decodeMs", "nativeRecognitionMs"):
+            value = bulk[state][field]
+            assert (value > 0 if expected_positive else value == 0), (path, state, field, value)
+    return entry, bulk
 
 
-def evaluate(root):
-    orders = []
+def load_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def load_pair(root, label, order, mode):
+    path = root / f"OcrPixelPair-raw-{label}"
+    device_gate = load_json(path / "gate.json")
+    assert device_gate["passed"] is True, (label, device_gate.get("errors"))
+    job = load_json(path / "job.json")
+    assert (job["order"], job["mode"]) == (order, mode), (label, job)
+    builds = load_json(path / "build.json")
+    fixtures = load_json(path / "fixture-sha256.json")
+    provenance = {
+        "runId": job["runId"],
+        "runAttempt": job["runAttempt"],
+        "builds": builds,
+        "fixtures": fixtures,
+    }
+    return path, provenance
+
+
+def mini_failures(row, side):
+    failures = []
+    for field, expected in (
+        ("category", row["expectedCategory"]),
+        ("rawDate", row["expectedRawDate"]),
+        ("tier", row["expectedTier"].upper()),
+        ("expiry", row["expectedExpiry"].upper()),
+        ("deadlineDate", row["expectedDeadlineDate"]),
+    ):
+        if row[field] != expected:
+            failures.append(f"mini-{side}-{field}")
+    if set(row["goldenLines"]) - matched_lines(row):
+        failures.append(f"mini-{side}-key-text")
+    if row["ocrStatus"] != "success":
+        failures.append(f"mini-{side}-ocr-status")
+    return failures
+
+
+def compare_quality(path, order, large_count):
     problems = []
-    previous_provenance = None
-    for order in ("AB", "BA"):
-        path = root / f"OcrPixelPair-raw-{order}"
-        device_gate = json.loads((path / "gate.json").read_text(encoding="utf-8"))
-        assert device_gate["passed"] is True, (order, device_gate.get("errors"))
-        job = json.loads((path / "job.json").read_text(encoding="utf-8"))
-        builds = json.loads((path / "build.json").read_text(encoding="utf-8"))
-        fixtures = json.loads((path / "fixture-sha256.json").read_text(encoding="utf-8"))
-        assert job["order"] == order, job["order"]
-        provenance = (job["runId"], job["runAttempt"], builds, fixtures)
-        if previous_provenance is not None:
-            assert provenance == previous_provenance, "AB and BA provenance differ"
-        previous_provenance = provenance
-        base_entry, base_bulk, base = read_side(path / "baseline")
-        test_entry, test_bulk, test = read_side(path / "experiment")
-        assert base.keys() == test.keys()
-        assert base_bulk["cold"]["hiResDecodedCount"] == 46
-        assert test_bulk["cold"]["hiResDecodedCount"] == 0
-        comparisons = []
-        for key in sorted(base):
-            before, after = base[key], test[key]
-            for field in ("source", "sha256", "sourceWidth", "sourceHeight",
-                          "expectedCategory", "expectedTier", "expectedDeadlineDate", "expectedRawDate", "expectedExpiry",
-                          "mustKeepProtected", "goldenLines"):
-                assert before[field] == after[field], (key, field)
-            source = (before["sourceWidth"], before["sourceHeight"])
-            expected = tuple(value // 2 for value in source) if max(source) > 2400 else source
-            assert (before["decodedWidth"], before["decodedHeight"]) == source, key
-            assert (after["decodedWidth"], after["decodedHeight"]) == expected, key
-            assert before["nativeNanos"] > 0 and after["nativeNanos"] > 0, key
-            lost = sorted(matched_lines(before) - matched_lines(after))
-            failures = []
-            if lost:
-                failures.append("lost-golden-lines")
-            if before["ocrStatus"] == "success" and after["ocrStatus"] != "success":
-                failures.append("lost-ocr")
-            if before["category"] != after["category"]:
-                failures.append("category-changed")
-            if before["tier"] != after["tier"]:
-                failures.append("tier-changed")
-            if before["expiry"] != after["expiry"]:
-                failures.append("expiry-changed")
-            if before["deadlineMillis"] != after["deadlineMillis"]:
-                failures.append("deadline-time-changed")
-            if before["deadlineDate"] != after["deadlineDate"]:
-                failures.append("deadline-date-changed")
-            if before["rawDate"] and before["rawDate"] != after["rawDate"]:
-                failures.append("recognized-date-changed")
-            if after["mustKeepProtected"]:
-                if before["tier"] != "KEEP" or after["tier"] != "KEEP":
-                    failures.append("protected-not-keep")
-                if set(before["signals"]) - set(after["signals"]):
-                    failures.append("protected-signal-lost")
-            if (after["expectedTier"].upper() != "RECOMMEND"
-                    and after["tier"] == "RECOMMEND"):
-                failures.append("unexpected-recommend")
-            if after["suite"] == "mini":
-                if after["category"] != after["expectedCategory"]:
-                    failures.append("mini-category")
-                if after["expectedRawDate"] and after["rawDate"] != after["expectedRawDate"]:
-                    failures.append("mini-text-date")
-                if after["tier"] != after["expectedTier"].upper():
-                    failures.append("mini-tier")
-                if after.get("expectedExpiry") and after["expiry"] != after["expectedExpiry"].upper():
-                    failures.append("mini-expiry")
-                if after["expectedDeadlineDate"] != after["deadlineDate"]:
-                    failures.append("mini-deadline")
-                if set(after["goldenLines"]) - matched_lines(after):
-                    failures.append("mini-key-text")
-            if failures:
-                problems.append({"order": order, "suite": key[0], "id": key[1], "failures": failures})
-            comparisons.append({
-                "baseline": before,
-                "experiment": after,
-                "lostGoldenLines": lost,
-                "baselineUnmatchedGoldenLines": sorted(set(before["goldenLines"]) - matched_lines(before)),
-                "experimentUnmatchedGoldenLines": sorted(set(after["goldenLines"]) - matched_lines(after)),
-                "failures": failures,
-            })
-        if test_bulk["cold"]["nativeRecognitionMs"] >= base_bulk["cold"]["nativeRecognitionMs"]:
-            problems.append({"order": order, "failures": ["no-cold-native-improvement"]})
-        orders.append({
-            "order": order,
-            "entry": {"baseline": base_entry, "experiment": test_entry},
-            "bulk": {"baseline": base_bulk, "experiment": test_bulk},
-            "items": comparisons,
+    base = read_quality(path / "baseline", large_count)
+    test = read_quality(path / "experiment", large_count)
+    assert base.keys() == test.keys(), (order, "baseline and experiment fixture IDs differ")
+    comparisons = []
+    source_counts = Counter()
+    for key in sorted(base):
+        before, after = base[key], test[key]
+        for field in ("source", "sha256", "sourceWidth", "sourceHeight", "kind", "savedDaysAgo",
+                      "expectedCategory", "expectedTier", "expectedDeadlineDate", "expectedRawDate",
+                      "expectedExpiry", "mustKeepProtected", "goldenLines"):
+            assert before[field] == after[field], (order, key, field)
+        source = (before["sourceWidth"], before["sourceHeight"])
+        source_counts[(key[0], source)] += 1
+        expected = HIGH_EXPERIMENT if source == HIGH_SOURCE else source
+        for row in (before, after):
+            assert row["nativeNanos"] > 0 and row["decodeNanos"] > 0, (order, key)
+        baseline_unmatched = set(before["goldenLines"]) - matched_lines(before)
+        experiment_unmatched = set(after["goldenLines"]) - matched_lines(after)
+        lost = sorted(experiment_unmatched - baseline_unmatched)
+        failures = []
+        if (before["decodedWidth"], before["decodedHeight"]) != source:
+            failures.append("baseline-decode-dimensions")
+        if (after["decodedWidth"], after["decodedHeight"]) != expected:
+            failures.append("experiment-decode-dimensions")
+        if lost:
+            failures.append("lost-golden-lines")
+        if before["ocrStatus"] == "success" and after["ocrStatus"] != "success":
+            failures.append("lost-ocr")
+        for field, failure in (
+            ("category", "category-changed"), ("tier", "tier-changed"),
+            ("expiry", "expiry-changed"), ("deadlineMillis", "deadline-time-changed"),
+            ("deadlineDate", "deadline-date-changed"),
+        ):
+            if before[field] != after[field]:
+                failures.append(failure)
+        if before["rawDate"] and before["rawDate"] != after["rawDate"]:
+            failures.append("recognized-date-changed")
+        if after["mustKeepProtected"]:
+            if before["tier"] != "KEEP" or after["tier"] != "KEEP":
+                failures.append("protected-not-keep")
+            if set(before["signals"]) - set(after["signals"]):
+                failures.append("protected-signal-lost")
+        if after["expectedTier"].upper() != "RECOMMEND" and after["tier"] == "RECOMMEND":
+            failures.append("unexpected-recommend")
+        if key[0] == "mini":
+            failures.extend(mini_failures(before, "baseline"))
+            failures.extend(mini_failures(after, "experiment"))
+        if failures:
+            problems.append({"order": order, "suite": key[0], "id": key[1], "failures": failures})
+        comparisons.append({
+            "baseline": before,
+            "experiment": after,
+            "lostGoldenLines": lost,
+            "baselineUnmatchedGoldenLines": sorted(baseline_unmatched),
+            "experimentUnmatchedGoldenLines": sorted(experiment_unmatched),
+            "failures": failures,
         })
-    return {"passed": not problems, "problems": problems, "orders": orders}
+    expected_counts = {("mini", HIGH_SOURCE): 7}
+    if large_count:
+        expected_counts.update({("large", HIGH_SOURCE): 46, ("large", (720, 1280)): 50})
+    assert source_counts == expected_counts, (order, source_counts)
+    return {"order": order, "items": comparisons}, problems
+
+
+def compare_performance(path, pair):
+    pair["entry"], pair["bulk"] = {}, {}
+    for side in SIDES:
+        pair["entry"][side], pair["bulk"][side] = read_performance(path / side)
+    pair["deltaMs"] = {}
+    for state in ("cold", "warm"):
+        pair["deltaMs"][state] = {
+            field: pair[suite]["experiment"][state][field] - pair[suite]["baseline"][state][field]
+            for suite, field in (
+                ("bulk", "decodeMs"), ("bulk", "nativeRecognitionMs"), ("entry", "pageElapsedMs"),
+            )
+        }
+
+
+def evaluate(root, quality_only=False):
+    quality_path, provenance = load_pair(root, "quality", "AB", "quality")
+    mini, quality_problems = compare_quality(quality_path, "quality", 0)
+    timing_problems = []
+    orders = []
+    if not quality_only:
+        for order in ("AB", "BA"):
+            path, full_provenance = load_pair(root, order, order, "full")
+            assert full_provenance == provenance, (order, "artifact provenance differs from quality stage")
+            pair, problems = compare_quality(path, order, 96)
+            quality_problems.extend(problems)
+            compare_performance(path, pair)
+            if pair["deltaMs"]["cold"]["nativeRecognitionMs"] >= 0:
+                timing_problems.append({"order": order, "failures": ["no-cold-native-improvement"]})
+            orders.append(pair)
+    return {
+        "passed": not quality_problems and not timing_problems,
+        "qualityPassed": not quality_problems,
+        "performancePassed": None if quality_only else not timing_problems,
+        "provenance": provenance,
+        "qualityStage": mini,
+        "problems": quality_problems + timing_problems,
+        "orders": orders,
+    }
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("input", type=Path)
-    parser.add_argument("output", type=Path)
+    parser.add_argument("positional_input", nargs="?", type=Path)
+    parser.add_argument("positional_output", nargs="?", type=Path)
+    parser.add_argument("--input", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--quality-only", action="store_true")
     args = parser.parse_args()
-    args.output.mkdir(parents=True, exist_ok=True)
+    if (args.input or args.output) and (args.positional_input or args.positional_output):
+        parser.error("provide input and output either as options or as positional arguments")
+    source = args.input or args.positional_input
+    destination = args.output or args.positional_output
+    if source is None or destination is None:
+        parser.error("input and output directories are required")
+    destination.mkdir(parents=True, exist_ok=True)
     try:
-        result = evaluate(args.input)
-    except (AssertionError, KeyError, ValueError, OSError) as error:
+        result = evaluate(source, args.quality_only)
+    except (AssertionError, KeyError, TypeError, ValueError, OSError) as error:
         result = {"passed": False, "inputError": f"{type(error).__name__}: {error}"}
-    (args.output / "report.json").write_text(
+    (destination / "report.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     lines = ["# OCR decode-pixel pairs", ""]
     if "inputError" in result:
         lines += ["Raw evidence did not pass validation.", "", result["inputError"]]
     else:
-        lines += ["| Order | Cold native ms A → B | Cold page ms A → B | Reopen page ms A → B |",
-                  "| --- | ---: | ---: | ---: |"]
-        for pair in result["orders"]:
-            bulk = [pair["bulk"][side]["cold"]["nativeRecognitionMs"]
-                    for side in ("baseline", "experiment")]
-            page = [[pair["entry"][side][state]["pageElapsedMs"] for side in ("baseline", "experiment")]
-                    for state in ("cold", "warm")]
-            lines.append(f"| {pair['order']} | {bulk[0]:.2f} → {bulk[1]:.2f} | "
-                         f"{page[0][0]} → {page[0][1]} | {page[1][0]} → {page[1][1]} |")
-        lines += ["", f"Gate {'passed' if result['passed'] else 'failed'}. "
-                      "Per-image OCR, classification, quality differences and dimensions are in report.json."]
+        lines.append(f"Quality gate {'passed' if result['qualityPassed'] else 'failed'}.")
+        if result["orders"]:
+            lines += [
+                f"Cold native timing gate {'passed' if result['performancePassed'] else 'failed'}.",
+                "",
+                "| Order | Cache | Bulk decode ms A → B (Δ) | Bulk native ms A → B (Δ) | "
+                "Real entry ms A → B (Δ) |",
+                "| --- | --- | ---: | ---: | ---: |",
+            ]
+            for pair in result["orders"]:
+                for state in ("cold", "warm"):
+                    measurements = []
+                    for suite, field in (
+                        ("bulk", "decodeMs"), ("bulk", "nativeRecognitionMs"), ("entry", "pageElapsedMs"),
+                    ):
+                        before, after = (pair[suite][side][state][field] for side in SIDES)
+                        delta = pair["deltaMs"][state][field]
+                        measurements.append(f"{before:.2f} → {after:.2f} ({delta:+.2f})")
+                    lines.append(f"| {pair['order']} | {state} | " + " | ".join(measurements) + " |")
+            lines += ["", "Real entry timings describe these runs. Δ is experiment minus baseline."]
+            for state in ("cold", "warm"):
+                deltas = [pair["deltaMs"][state]["pageElapsedMs"] for pair in result["orders"]]
+                if min(deltas) < 0 < max(deltas):
+                    lines.append(f"The {state} real-entry runs moved in opposite directions.")
+        lines += ["", "Per-image OCR, classification, quality differences and dimensions are in report.json."]
         for problem in result["problems"]:
             lines.append(f"- {problem['order']} {problem.get('id', '')} "
                          + ", ".join(problem["failures"]))
     summary = "\n".join(lines) + "\n"
-    (args.output / "README.md").write_text(summary, encoding="utf-8")
+    (destination / "README.md").write_text(summary, encoding="utf-8")
     print(summary)
     return 0 if result["passed"] else 1
 

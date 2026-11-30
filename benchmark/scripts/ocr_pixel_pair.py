@@ -18,7 +18,7 @@ from zipfile import ZipFile
 TARGET = "com.tabula.v3.recyclebin.test"
 TEST_PACKAGE = TARGET + ".test"
 RUNNER = TEST_PACKAGE + "/androidx.test.runner.AndroidJUnitRunner"
-BASELINE = "856fc4eadcdbea7aa61698ea9824b547a62a5c89"
+BASELINE = "da503f52fd68bdc0dd74202acd4f9d46316a9aee"
 APKS = Path("pair-apks")
 RAW = Path("pair-raw")
 ORDERS = {"AB": ("baseline", "experiment"), "BA": ("experiment", "baseline")}
@@ -37,6 +37,29 @@ SUITES = {
     ),
 }
 MEDIA_PATHS = ("DCIM/LargeEntry-Bench/", "DCIM/Screenshots/")
+MEDIA_TIMEOUT_SECONDS = 30
+MEDIA_POLL_SECONDS = 2
+TRANSIENT_PROVIDER_ERRORS = (
+    "Could not find provider: media",
+    "android.os.DeadObjectException",
+    "Volume external_primary not found",
+)
+
+
+class MediaStoreUnavailable(RuntimeError):
+    def __init__(self, details, transient=False):
+        super().__init__(details)
+        self.transient = transient
+
+
+def pair_mode():
+    mode = os.environ.get("OCR_PAIR_MODE", "full")
+    require(mode in ("quality", "full"), f"Unknown OCR pair mode: {mode}")
+    return mode
+
+
+def pair_suites(mode):
+    return ("quality",) if mode == "quality" else tuple(SUITES)
 
 
 def require(condition, message):
@@ -57,9 +80,9 @@ def file_sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def output(*args, cwd=None):
+def output(*args, cwd=None, timeout=60):
     return subprocess.check_output(
-        args, cwd=cwd, stderr=subprocess.STDOUT, text=True, encoding="utf-8", timeout=60,
+        args, cwd=cwd, stderr=subprocess.STDOUT, text=True, encoding="utf-8", timeout=timeout,
     ).strip()
 
 
@@ -129,20 +152,66 @@ def adb_command():
     return ["adb", "-s", active[0].split()[0]]
 
 
-def media_state(adb):
+def media_state(adb, deadline):
     where = "relative_path IN (" + ",".join(f"'{path}'" for path in MEDIA_PATHS) + ")"
-    records = output(
-        *adb, "shell",
-        "content query --uri content://media/external/images/media "
-        "--projection _id:_display_name:relative_path --where " + shlex.quote(where),
-    )
+    try:
+        records = output(
+            *adb, "shell",
+            "content query --uri content://media/external_primary/images/media "
+            "--projection _id:_display_name:relative_path --where " + shlex.quote(where),
+            timeout=min(5, max(0.001, deadline - time.monotonic())),
+        )
+    except subprocess.SubprocessError as failure:
+        details = str(getattr(failure, "output", "") or failure)
+        raise MediaStoreUnavailable(
+            details, transient=any(signal in details for signal in TRANSIENT_PROVIDER_ERRORS),
+        ) from failure
+    if records != "No result found." and not (
+        records and all(re.fullmatch(r"Row: \d+ _id=\d+, _display_name=.+, relative_path=.+",
+                                     line) for line in records.splitlines())
+    ):
+        raise MediaStoreUnavailable(
+            f"Unexpected content query response: {records!r}",
+            transient=any(signal in records for signal in TRANSIENT_PROVIDER_ERRORS),
+        )
     paths = " ".join(shlex.quote("/sdcard/" + path) for path in MEDIA_PATHS)
-    files = output(*adb, "shell", f'for dir in {paths}; do if [ -d "$dir" ]; then find "$dir" -type f; fi; done')
+    try:
+        files = output(
+            *adb, "shell", f'for dir in {paths}; do if [ -d "$dir" ]; then find "$dir" -type f || exit; fi; done',
+            timeout=min(5, max(0.001, deadline - time.monotonic())),
+        )
+    except subprocess.SubprocessError as failure:
+        details = str(getattr(failure, "output", "") or failure)
+        raise MediaStoreUnavailable(f"Could not verify shared fixture files: {details}") from failure
     return {"records": records, "files": files}
 
 
 def clean_media(state):
     return state["records"] == "No result found." and state["files"] == ""
+
+
+def wait_for_clean_media(adb, destination, phase):
+    deadline = time.monotonic() + MEDIA_TIMEOUT_SECONDS
+    samples = []
+    while True:
+        try:
+            state = media_state(adb, deadline)
+        except MediaStoreUnavailable as failure:
+            state = {"status": "unavailable", "details": str(failure), "transient": failure.transient}
+        else:
+            state["status"] = "clean" if clean_media(state) else "residual"
+        samples.append(state)
+        write_json(destination / f"media-{phase}.json", {**state, "samples": samples})
+        if state["status"] == "clean":
+            return
+        if state["status"] == "residual":
+            raise RuntimeError(f"Residual fixture state ({phase}): {state['records']!r}; files={state['files']!r}")
+        remaining = deadline - time.monotonic()
+        if not state["transient"] or remaining <= 0:
+            raise MediaStoreUnavailable(f"MediaStore unavailable ({phase}): {state['details']}")
+        time.sleep(min(MEDIA_POLL_SECONDS, remaining))
+        if time.monotonic() >= deadline:
+            raise MediaStoreUnavailable(f"MediaStore unavailable ({phase}): {state['details']}")
 
 
 def prepare_side(adb, label, destination, provenance):
@@ -154,9 +223,7 @@ def prepare_side(adb, label, destination, provenance):
         installed = output(*adb, "shell", "pm", "list", "packages").splitlines()
         require(not {f"package:{TARGET}", f"package:{TEST_PACKAGE}"} & set(installed),
                 "Target and instrumentation packages must be absent before install")
-        state = media_state(adb)
-        write_json(destination / "media-before.json", state)
-        require(clean_media(state), f"Unexpected prior shared fixture state: {state}")
+        wait_for_clean_media(adb, destination, "before")
         installed_hashes = {}
         for apk_label in (label, "instrumentation"):
             package = provenance[apk_label]["package"]
@@ -181,7 +248,7 @@ def capture(adb, path, args, timeout):
     return command.returncode
 
 
-def instrument(adb, destination, suite):
+def instrument(adb, destination, suite, mode):
     method, _, _, timeout = SUITES[suite]
     destination.mkdir()
     output(*adb, "logcat", "-c")
@@ -189,6 +256,8 @@ def instrument(adb, destination, suite):
     args = ["shell", "am", "instrument", "-w", "-r", "-e", "class", f"com.tabula.v3.{method}"]
     if suite == "bulk":
         args.extend(["-e", "pixelPair", "true"])
+    if suite == "quality" and mode == "quality":
+        args.extend(["-e", "pixelQualityMiniOnly", "true"])
     args.append(RUNNER)
     started = time.monotonic()
     result = {"selectedTest": method, "deviceStartEpochSeconds": before}
@@ -212,6 +281,7 @@ def instrument(adb, destination, suite):
 def device():
     RAW.mkdir(exist_ok=True)
     order = os.environ["OCR_PAIR_ORDER"]
+    mode = pair_mode()
     for file in ("build.json", "fixture-sha256.json"):
         shutil.copyfile(APKS / file, RAW / file)
     provenance = read_json(APKS / "build.json")
@@ -226,7 +296,7 @@ def device():
 
     adb = adb_command()
     job = {
-        "order": order, "sides": ORDERS[order], "serial": adb[-1],
+        "order": order, "mode": mode, "sides": ORDERS[order], "serial": adb[-1],
         "runId": os.environ["GITHUB_RUN_ID"], "runAttempt": os.environ["GITHUB_RUN_ATTEMPT"],
         "job": os.environ["GITHUB_JOB"], "runnerImageVersion": os.environ.get("ImageVersion"),
         "sdk": output(*adb, "shell", "getprop", "ro.build.version.sdk"),
@@ -252,24 +322,32 @@ def device():
         destination = RAW / label
         destination.mkdir()
         try:
-            write_json(destination / "boot.json", {
-                "bootId": output(*adb, "shell", "cat", "/proc/sys/kernel/random/boot_id")
-            })
+            boot = output(*adb, "shell", "cat", "/proc/sys/kernel/random/boot_id")
+            write_json(destination / "boot.json", {"bootId": boot})
+            require(boot == job["bootId"], "Side boot ID mismatch")
             prepare_side(adb, label, destination, provenance)
-            for suite in SUITES:
-                instrument(adb, destination / suite, suite)
+            for suite in pair_suites(mode):
+                instrument(adb, destination / suite, suite, mode)
+                result = gate_suite(destination / suite, suite, mode)
+                require(result["passed"], f"Instrumentation failed ({suite}): {result['status']}")
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as failure:
             details = f"{failure}\n{getattr(failure, 'output', '') or ''}"
             (destination / "error.txt").write_text(details, encoding="utf-8")
             print(f"{label}: {details}", file=sys.stderr)
         finally:
-            write_json(destination / "media-after.json", media_state(adb))
+            try:
+                wait_for_clean_media(adb, destination, "after")
+            except (OSError, RuntimeError, subprocess.SubprocessError) as failure:
+                (destination / "media-after-error.txt").write_text(str(failure) + "\n", encoding="utf-8")
+                print(f"{label}: {failure}", file=sys.stderr)
     job["bootIdAfter"] = output(*adb, "shell", "cat", "/proc/sys/kernel/random/boot_id")
     write_json(RAW / "job.json", job)
 
 
-def gate_suite(destination, suite):
+def gate_suite(destination, suite, mode):
     _, marker, expected, _ = SUITES[suite]
+    if suite == "quality" and mode == "quality":
+        expected = {**expected, "item": 7}
     result = read_json(destination / "result.json")
     instrumentation = (destination / "instrumentation.txt").read_text(encoding="utf-8", errors="replace")
     stdout = (destination / "stdout.txt").read_text(encoding="utf-8")
@@ -280,12 +358,18 @@ def gate_suite(destination, suite):
         if marker in line:
             phase = json.loads(line.split(marker, 1)[1])["phase"]
             phases[phase] = phases.get(phase, 0) + 1
-    valid = (
-        result.get("exitCode") == result.get("stdoutExitCode") == result.get("logcatExitCode") == 0
-        and cases == ["1"] and statuses == ["-1"] and phases == expected
-    )
+    if result.get("timedOut"):
+        status = "runner-timeout"
+    elif re.search(r"^FAILURES!!!|^INSTRUMENTATION_STATUS_CODE: -2$", instrumentation, re.MULTILINE):
+        status = "test-failure"
+    elif result.get("exitCode") != 0 or cases != ["1"] or statuses != ["-1"]:
+        status = "runner-failure"
+    elif result.get("stdoutExitCode") != 0 or result.get("logcatExitCode") != 0 or phases != expected:
+        status = "invalid-evidence"
+    else:
+        status = "passed"
     return {
-        "passed": valid, "testCounts": cases, "instrumentationCodes": statuses,
+        "passed": status == "passed", "status": status, "testCounts": cases, "instrumentationCodes": statuses,
         "phases": phases, "expectedPhases": expected, **result,
     }
 
@@ -293,10 +377,12 @@ def gate_suite(destination, suite):
 def gate():
     RAW.mkdir(exist_ok=True)
     order = os.environ["OCR_PAIR_ORDER"]
-    report = {"order": order, "sides": {}, "errors": []}
+    mode = pair_mode()
+    report = {"order": order, "mode": mode, "sides": {}, "errors": []}
     days = set()
     try:
         job = read_json(RAW / "job.json")
+        require(job.get("mode") == mode and job.get("order") == order, "Pair mode or order mismatch")
         require(job.get("bootId") == job.get("bootIdAfter") and job.get("bootId"),
                 "Paired emulator rebooted or did not finish")
         require((RAW / "display.txt").stat().st_size > 0, "Display metadata missing")
@@ -308,22 +394,26 @@ def gate():
         checks = report["sides"][label] = {}
         try:
             require(read_json(root / "boot.json")["bootId"] == job.get("bootId"), "Side boot ID mismatch")
-            require(not (root / "error.txt").exists(), "Side setup or collection failed")
+            for name in ("error.txt", "media-after-error.txt"):
+                error = root / name
+                if error.exists():
+                    raise RuntimeError(error.read_text(encoding="utf-8").strip())
             for phase in ("before", "after"):
-                require(clean_media(read_json(root / f"media-{phase}.json")), f"Shared media dirty ({phase})")
+                state = read_json(root / f"media-{phase}.json")
+                require(state.get("status") == "clean" and clean_media(state), f"Shared media dirty ({phase})")
         except (OSError, ValueError, RuntimeError, KeyError) as failure:
             report["errors"].append(f"{label}: {failure}")
-        for suite in SUITES:
+        for suite in pair_suites(mode):
             try:
-                result = checks[suite] = gate_suite(root / suite, suite)
-                require(result["passed"], "Unexpected test result or measurement counts")
+                result = checks[suite] = gate_suite(root / suite, suite, mode)
+                require(result["passed"], f"Unexpected test result or measurement counts: {result['status']}")
                 if suite == "entry":
                     for key in ("deviceStartEpochSeconds", "deviceEndEpochSeconds"):
                         days.add(datetime.fromtimestamp(result[key], ZoneInfo("Asia/Shanghai")).date().isoformat())
             except (OSError, ValueError, KeyError, RuntimeError) as failure:
                 report["errors"].append(f"{label}/{suite}: {failure}")
     report["entryCalendarDates"] = sorted(days)
-    if len(days) != 1:
+    if mode == "full" and len(days) != 1:
         report["errors"].append("Both live page measurements need the same Asia/Shanghai calendar date")
     report["passed"] = not report["errors"]
     write_json(RAW / "gate.json", report)
