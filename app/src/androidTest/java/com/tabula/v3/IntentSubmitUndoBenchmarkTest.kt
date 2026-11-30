@@ -242,6 +242,26 @@ class IntentSubmitUndoBenchmarkTest {
 
     private fun tapIntentThumb(fileName: String, expectedSelected: Int, timeoutMs: Long = 20000): Boolean {
         val end = now() + timeoutMs
+        // 列表视口只放得下 5-6 行：选第 7+ 张前先向上滑动暴露后面的候选行。
+        // 滑动方向固定（列表纵向），滑完再等 a11y 树刷新。
+        fun scrollListUp() {
+            val keyStatus = screenTexts().firstOrNull { it.startsWith("候选 ") }
+            val footer = find("长期保留")?.let {
+                android.graphics.Rect().also(it::getBoundsInScreen)
+            }
+            if (keyStatus == null || footer == null) return
+            val listTop = find(keyStatus)?.let {
+                android.graphics.Rect().also(it::getBoundsInScreen)
+            }?.bottom ?: return
+            val inset = (12 * ctx.resources.displayMetrics.density).toInt()
+            val x = ctx.resources.displayMetrics.widthPixels / 2
+            val startY = footer.top - inset * 2
+            val endY = listTop + inset
+            if (startY > endY + inset) {
+                shell("input swipe $x $startY $x $endY 400")
+                android.os.SystemClock.sleep(400)
+            }
+        }
         while (now() < end) {
             val nodes = intentListThumbNodes(fileName)
             if (nodes.isNotEmpty()) {
@@ -253,6 +273,8 @@ class IntentSubmitUndoBenchmarkTest {
                     if (waitForSelectedCount(expectedSelected, timeoutMs = 2500)) return true
                 }
             }
+            // 没找到或点了没反应 → 滚动暴露后续行再试
+            scrollListUp()
             android.os.SystemClock.sleep(250)
         }
         return false
