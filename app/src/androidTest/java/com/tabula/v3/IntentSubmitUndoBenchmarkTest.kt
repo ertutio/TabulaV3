@@ -297,6 +297,10 @@ class IntentSubmitUndoBenchmarkTest {
     }
 
     private fun startApp() {
+        // 每轮冷启动：上一轮的撤销/重建可能仍在主线程收尾，startActivitySync 要求
+        // 事件队列空闲（45s 超时），强制停掉旧进程保证干净启动。
+        shell("am force-stop com.tabula.v3")
+        android.os.SystemClock.sleep(1500)
         val intent = android.content.Intent(ctx, MainActivity::class.java)
             .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
         ins.startActivitySync(intent)
@@ -412,19 +416,56 @@ class IntentSubmitUndoBenchmarkTest {
 
             for (selectCount in listOf(1, 10)) {
                 for (round in 1..3) {
-                    val roundResult = measureRound(librarySize, selectCount, round, allUris)
+                    val roundResult = measureRound(librarySize, selectCount, round, allUris, firstRoundOfRun = selectCount == 1 && round == 1)
                     log(roundResult)
                 }
             }
         }
     }
 
-    private fun measureRound(librarySize: Int, selectCount: Int, round: Int, allUris: List<Uri>): JSONObject {
+    private fun measureRound(
+        librarySize: Int,
+        selectCount: Int,
+        round: Int,
+        allUris: List<Uri>,
+        firstRoundOfRun: Boolean
+    ): JSONObject {
         val bin = RecycleBinManager.getInstance(ctx)
         runBlocking { runCatching { bin.clearRecycleBin() } }
         val binBefore = binUris()
 
-        startApp()
+        // 首轮（进程刚起）才走 startActivitySync；后续轮在同一进程内导航回
+        // 候选页再进凑一批——startActivitySync 要求事件队列完全空闲，而上一轮
+        // 的撤销/重建常让 45s 超时（两次运行实测）。
+        if (firstRoundOfRun) {
+            startApp()
+        } else {
+            // 从凑一批页返回候选页（返回按钮），等待入口行重新出现
+            var backOk = false
+            var backNode: AccessibilityNodeInfo? = null
+            val deadline = now() + 15000
+            while (now() < deadline && !backOk) {
+                fun collectBack(n: AccessibilityNodeInfo?) {
+                    if (n == null) return
+                    if (n.contentDescription?.toString() == "返回") { backNode = n }
+                    for (i in 0 until n.childCount) collectBack(n.getChild(i))
+                }
+                collectBack(ins.uiAutomation.rootInActiveWindow)
+                var node = backNode
+                while (node != null && !node.isClickable) node = node.parent
+                if (node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) {
+                    android.os.SystemClock.sleep(900)
+                    backOk = screenTexts().any { it.contains("换来源") }
+                } else {
+                    android.os.SystemClock.sleep(400)
+                }
+            }
+            if (!backOk) {
+                return JSONObject().put("phase", "round").put("librarySize", librarySize)
+                    .put("select", selectCount).put("round", round)
+                    .put("valid", false).put("reason", "ui-click").put("step", "back-to-candidates")
+            }
+        }
         // 卷未就绪检查
         val volumeState = android.os.Environment.getExternalStorageState()
         if (volumeState != android.os.Environment.MEDIA_MOUNTED) {
