@@ -560,17 +560,6 @@ class IntentSubmitUndoBenchmarkTest {
         }
         val binAfterSubmitNow = binUris()
         val submitDataOk = binAfterSubmitNow.size > binBefore.size
-        // 提示出现窗口：撤销按钮在 snackbar 上（3s 内可见）。用短窗口探测。
-        var undoVisible = false
-        val undoDeadlineMono = mono() + 3_000L
-        while (mono() < undoDeadlineMono) {
-            if (screenTexts().any { it.contains("已移入回收站 $selectCount 张") } &&
-                screenTexts().any { it.contains("撤销") }
-            ) {
-                undoVisible = true; break
-            }
-            android.os.SystemClock.sleep(50)
-        }
         val submitElapsedMs = mono() - submitStartMono
         if (!submitDataOk) {
             return JSONObject().put("phase", "round").put("librarySize", librarySize)
@@ -579,8 +568,35 @@ class IntentSubmitUndoBenchmarkTest {
         }
         val binAfterSubmit = binUris()
         val addedToBin = binAfterSubmit - binBefore
-        if (!undoVisible) {
-            // 提示窗口已错过（数据面提交成功仍有效）；本轮只测提交，撤销轮标记无效。
+
+        // ---- 撤销：提示 3s 自动消失。点击必须**立刻**发生：回收站记录一增长，
+        // snackbar 已经挂上（同一个状态提交），立即用 a11y 找「撤销」可点节点并点击。
+        // 不先做任何其它操作（文本确认 / logcat / 查询都挪到点击之后）。
+        var undoTapOk = false
+        var undoStartMono = 0L
+        val undoTapDeadlineMono = mono() + 4_000L
+        while (mono() < undoTapDeadlineMono && !undoTapOk) {
+            val node = find("撤销")
+            if (node != null) {
+                val r = android.graphics.Rect().also(node.getBoundsInScreen)
+                if (!r.isEmpty) {
+                    // 用节点自身点击（a11y ACTION_CLICK 落在可点祖先，比坐标 tap 可靠）
+                    var clickable: AccessibilityNodeInfo? = node
+                    var hops = 0
+                    while (clickable != null && !clickable.isClickable && hops < 5) {
+                        clickable = clickable.parent; hops++
+                    }
+                    val acted = (clickable ?: node)
+                        .performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    undoTapOk = acted
+                    undoStartMono = mono()
+                    break
+                }
+            }
+            android.os.SystemClock.sleep(50)
+        }
+        if (!undoTapOk) {
+            // 提示窗口已错过（数据面提交成功仍有效）；本轮只测提交，撤销标记无效。
             // 同口径的提交前复核查询补测在撤销链之外完成。
             val preCheckQueryMs = runBlocking {
                 val t0 = mono()
@@ -595,20 +611,6 @@ class IntentSubmitUndoBenchmarkTest {
                 .put("submitElapsedMs", submitElapsedMs)
                 .put("preCheckQueryMs", preCheckQueryMs)
                 .put("rebuildAfterSubmitMs", rebuild?.first ?: -1)
-                .put("binRowsAfterSubmit", binAfterSubmit.size)
-        }
-
-        // ---- 撤销：提示 3s 自动消失，出现窗口内必须立即点到「撤销」----
-        // 慢查询（preCheck / verify / restore 可见性）全部挪到撤销完成之后做同口径
-        // 补测；窗口内只有 snackbar 探测 + 点击 + 一次轻量 logcat 读取（rebuild）。
-        val rebuild = latestRebuild()
-        val undoTapOk = tapByBounds("撤销", timeout = 2000)
-        val undoStartMono = mono()
-        if (!undoTapOk) {
-            return JSONObject().put("phase", "round").put("librarySize", librarySize)
-                .put("select", selectCount).put("round", round)
-                .put("valid", false).put("reason", "undo-snackbar-timeout")
-                .put("submitElapsedMs", submitElapsedMs)
                 .put("binRowsAfterSubmit", binAfterSubmit.size)
         }
         var restoreVisible = false
