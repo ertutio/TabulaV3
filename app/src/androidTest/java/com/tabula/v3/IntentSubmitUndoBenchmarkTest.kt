@@ -418,18 +418,17 @@ class IntentSubmitUndoBenchmarkTest {
     private fun latestRebuild(): Pair<Long, Int>? = rebuildLogSnapshot().lastOrNull()
 
     /**
-     * 按快照行号切分提交后 / 撤销后的重建证据：
-     * - 提交后重建 = 快照内最后一行（撤销点击前 logcat 的状态）；
-     * - 撤销后重建 = 当前 logcat 中超出快照的第一行（撤销触发的 rebuild）。
-     * 任一侧无行 → 返回 null，报告里该侧标 -1（缺失）。
+     * 等待新的 IntentBatchBenchmark finished= 行出现（提交/撤销协程收尾信号）。
+     * 出现 → 返回 (analyzerMs, attempts)；超时 → null（报告里该侧标缺失）。
      */
-    private fun splitRebuildEvidence(
-        snapshot: List<Pair<Long, Int>>
-    ): Pair<Pair<Long, Int>?, Pair<Long, Int>?> {
-        val submitRebuild = snapshot.lastOrNull()
-        val current = rebuildLogSnapshot()
-        val undoRebuild = current.drop(snapshot.size).firstOrNull()
-        return submitRebuild to undoRebuild
+    private fun waitRebuildLine(baselineCount: Int, timeoutMs: Long): Pair<Long, Int>? {
+        val deadline = mono() + timeoutMs
+        while (mono() < deadline) {
+            val snapshot = rebuildLogSnapshot()
+            if (snapshot.size > baselineCount) return snapshot.lastOrNull()
+            android.os.SystemClock.sleep(100)
+        }
+        return null
     }
 
     // ---------- 主测试 ----------
@@ -628,6 +627,8 @@ class IntentSubmitUndoBenchmarkTest {
         }
         // 勾选集合的身份键必须在快照里齐备，否则身份核对无法进行
         assertEquals("勾选集合的身份键必须可查", selectCount, selectedIdentityKeys.size)
+        // rebuild 行基线：提交前取（用于区分提交后 / 撤销后两段重建证据）
+        val rebuildBaselineSize = rebuildLogSnapshot().size
         val submit = waitForEnabledSubmit()
         if (submit == null) {
             return JSONObject().put("phase", "round").put("librarySize", librarySize)
@@ -663,6 +664,13 @@ class IntentSubmitUndoBenchmarkTest {
         }
         val binAfterSubmit = binUris()
         val addedToBin = binAfterSubmit - binBefore
+
+        // 关键等待：提交协程走完（finally 才清 intentBatchSaving）之前点撤销会被
+        // onUndo 的 guard 静默吞掉（点击无效、提示挂满 3s 后超时）。可观测信号 =
+        // 提交后 rebuildIntentBatch 的 benchmark 行出现（协程尾部打印）。等它，
+        // 再点撤销——这才是「提示可操作」的真实时刻。
+        // rebuild 基线在勾选后、提交前已取（rebuildBaselineSize）。
+        val rebuildAfterSubmit = waitRebuildLine(baselineCount = rebuildBaselineSize, timeoutMs = 30_000L)
         // 所选媒体身份键（提交后新增集合必须与勾选集合完全相等；撤销后核对同批移除）
         val addedToBinIdentityKeys = runBlocking {
             RecycleBinManager.getInstance(ctx).loadRecycleBin()
@@ -671,14 +679,8 @@ class IntentSubmitUndoBenchmarkTest {
                 .toSet()
         }
 
-        // rebuild 证据快照在 undo 点击前取（挪走点击前的同步 logcat 读取——
-        // 行号快照只记 logcat 缓冲区规模，不做内容读取，开销可忽略；
-        // 逐行解析推迟到撤销完成后的 splitRebuildEvidence）。
-        val rebuildBeforeUndo = rebuildLogSnapshot()
-
-        // ---- 撤销：提示 3s 自动消失。点击必须**立刻**发生：回收站记录一增长，
-        // snackbar 已经挂上（同一个状态提交），立即用 a11y 找「撤销」可点节点并点击。
-        // 不先做任何其它操作（文本确认 / 查询都挪到点击之后）。
+        // ---- 撤销：提交协程完成后（rebuild 行已出现），提示在剩余窗口内仍挂着
+        // （3s 从挂起算起；rebuild 一般 <2.5s，剩余窗口足够）。逐次取当前节点点击。
         var undoTapOk = false
         // 时钟口径：撤销起点 = 真实点击**之前**（找到节点后、performAction 前）
         var undoStartMono = 0L
@@ -719,8 +721,7 @@ class IntentSubmitUndoBenchmarkTest {
                 RecycleBinManager.getInstance(ctx).loadRecycleBin()
                 mono() - t0
             }
-            // 提交后重建证据 = 撤销点击前快照的最后一行；缺失标 -1
-            val rebuildAfterSubmit = rebuildBeforeUndo.lastOrNull()
+            // 提交后重建证据 = waitRebuildLine 返回值（协程收尾行）；缺失标 -1
             return JSONObject().put("phase", "round").put("librarySize", librarySize)
                 .put("select", selectCount).put("round", round)
                 .put("valid", false).put("reason", "undo-snackbar-timeout")
@@ -807,8 +808,12 @@ class IntentSubmitUndoBenchmarkTest {
             com.tabula.v3.data.repository.FileOperationManager(ctx).verifyDeletionState(uris)
             mono() - t0
         }
-        // 恢复后 OCR 批次重建：按快照切分提交后 / 撤销后两段证据，任一侧缺失标 -1
-        val (rebuildAfterSubmit, rebuildAfterUndo) = splitRebuildEvidence(rebuildBeforeUndo)
+        // 恢复后 OCR 批次重建：提交后 = waitRebuildLine 返回；撤销后 = logcat 中
+        // 超出「提交重建行」之后的第一行。任一侧缺失标 -1（缺失）。
+        val rebuildAfterSubmitEvidence = rebuildAfterSubmit
+        val allRebuildLines = rebuildLogSnapshot()
+        val submitLineIndex = allRebuildLines.indexOfFirst { it == rebuildAfterSubmitEvidence }
+        val rebuildAfterUndo = if (submitLineIndex >= 0) allRebuildLines.getOrNull(submitLineIndex + 1) else null
         // 核对：只变动本轮选中的媒体身份
         val libraryNow = libraryRows()
         val binNowCount = binRows()
