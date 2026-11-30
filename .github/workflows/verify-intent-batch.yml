@@ -386,10 +386,6 @@ jobs:
             adb install device-apks/app-debug.apk
             adb install device-apks/app-debug-androidTest.apk
             adb logcat -c || true
-            timeout 240s adb shell am instrument -w -r -e class com.tabula.v3.IntentBatchVolumeSelectionComposeTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/partial-ocr/instrumentation-volume.txt 2>&1 || echo "$?" > device-results/partial-ocr/instrumentation-volume-exit.txt
-            adb logcat -d -v threadtime > device-results/partial-ocr/logcat-volume.txt 2>&1 || true
-            cat device-results/partial-ocr/instrumentation-volume.txt
-            adb shell pm clear com.tabula.v3.recyclebin.test | tr -d '\r' | grep -Fx Success
             adb shell content query --uri content://media/external/images/media --projection _id > device-results/partial-ocr/media-before.txt 2>&1
             grep -Fx 'No result found.' device-results/partial-ocr/media-before.txt
             adb logcat -c || true
@@ -399,6 +395,10 @@ jobs:
             cat device-results/partial-ocr/instrumentation.txt
             grep -F 'B2MediaRevision' device-results/partial-ocr/logcat.txt > device-results/partial-ocr/evidence.txt || true
             cat device-results/partial-ocr/evidence.txt
+            adb logcat -c || true
+            timeout 240s adb shell am instrument -w -r -e class com.tabula.v3.IntentBatchVolumeSelectionComposeTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/partial-ocr/instrumentation-volume.txt 2>&1 || echo "$?" > device-results/partial-ocr/instrumentation-volume-exit.txt
+            adb logcat -d -v threadtime > device-results/partial-ocr/logcat-volume.txt 2>&1 || true
+            cat device-results/partial-ocr/instrumentation-volume.txt
             test ! -s device-results/partial-ocr/instrumentation-exit.txt
             grep -Fx 'OK (1 test)' device-results/partial-ocr/instrumentation.txt
             grep -F 'PARTIAL OCR verified: checked=2' device-results/partial-ocr/evidence.txt
