@@ -563,7 +563,12 @@ class B2MediaAccessRevisionDeviceTest {
         ui.waitFor("候选 1 张")
         ui.waitFor("已选 1 张")
         ui.waitFor(B1_NAME)
-        ui.awaitGone(B2_NAME, timeoutMs = 1500)
+        ui.waitFor("1 张已选照片已失效，已取消勾选：$B2_NAME")
+        assertTrue("失效照片不得作为可提交行出现", awaitDeadline("partial-ocr-lost-row") {
+            val nodes = mutableListOf<AccessibilityNodeInfo>()
+            ui.findAll(ui.ins.uiAutomation.rootInActiveWindow, B2_NAME, nodes)
+            nodes.none { it.contentDescription?.toString() == B2_NAME || it.text?.toString() == B2_NAME }
+        })
         assertTrue("权限刷新不能自动提交", runBlocking { recycleBin.loadRecycleBin().isEmpty() })
         ui.dumpTree("partial-ocr-narrowed-one")
         ui.saveScreenshot("partial-ocr-narrowed-one")

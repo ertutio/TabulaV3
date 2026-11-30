@@ -3,6 +3,7 @@ package com.tabula.v3.data.repository
 import android.content.Context
 import android.net.Uri
 import android.util.AtomicFile
+import com.tabula.v3.BuildConfig
 import com.tabula.v3.data.preferences.AppPreferences
 import com.tabula.v3.data.model.ImageFile
 import kotlinx.coroutines.CancellationException
@@ -62,8 +63,15 @@ class RecycleBinManager internal constructor(
 
     companion object {
         @Volatile private var instance: RecycleBinManager? = null
+        @Volatile private var debugTestInstance: RecycleBinManager? = null
+
+        internal fun overrideForDebugTest(manager: RecycleBinManager?) {
+            check(BuildConfig.DEBUG)
+            debugTestInstance = manager
+        }
+
         fun getInstance(context: Context): RecycleBinManager =
-            instance ?: synchronized(this) {
+            debugTestInstance ?: instance ?: synchronized(this) {
                 instance ?: RecycleBinManager(context.applicationContext).also { instance = it }
             }
     }

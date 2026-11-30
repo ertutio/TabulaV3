@@ -263,6 +263,8 @@ fun StagedCleanupCandidateContent(
      * 用户不需要再选一次来源，也不会误以为它能扫全库。
      */
     onOpenIntentBatch: (() -> Unit)? = null,
+    intentBatchOpeningEnabled: Boolean = true,
+    batchUndo: @Composable (Modifier) -> Unit = {},
     relayCount: Int = 0,
     onOpenRelayReview: () -> Unit = {}
 ) {
@@ -295,6 +297,8 @@ fun StagedCleanupCandidateContent(
             RelayPendingEntry(relayCount, cardColor, accentColor, onOpenRelayReview)
         }
 
+        batchUndo(Modifier.fillMaxWidth())
+
         if (onOpenIntentBatch != null) {
             // 收短成一个列表项：整行是点击目标，副文案只说「先排序，再由你选择处理」。
             //
@@ -304,7 +308,7 @@ fun StagedCleanupCandidateContent(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable {
+                    .clickable(enabled = intentBatchOpeningEnabled) {
                         HapticFeedback.lightTap(context)
                         onOpenIntentBatch()
                     }

@@ -271,7 +271,7 @@ jobs:
             # 现在定位改为「只取有可点祖先的列表行缩略图」，并轮询等到
             # 「已选 N 张」真的更新（a11y 快照比状态慢一拍），本机复跑
             # `OK (1 test)` 全链路通过。断言恢复为精确匹配。
-            grep -Fx 'OK (14 tests)' device-results/instrumentation-page.txt
+            grep -Fx 'OK (15 tests)' device-results/instrumentation-page.txt
             grep -F '[ocr-ui-benchmark] ' device-results/stdout-page.txt > device-results/ocr-ui-benchmark.txt
             test "$(wc -l < device-results/ocr-ui-benchmark.txt)" -eq 2
             # #105 大批量 OCR 基线（96 张夹具 + 410 张容量边界）：只在显式开启时跑。

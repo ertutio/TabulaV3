@@ -21,11 +21,15 @@ import com.tabula.v3.data.intent.OcrResult
 import com.tabula.v3.data.intent.TextRecognizer
 import com.tabula.v3.data.preferences.AppPreferences
 import com.tabula.v3.data.preferences.RecommendMode
+import com.tabula.v3.data.repository.AtomicRecycleBinStorage
 import com.tabula.v3.data.repository.RecycleBinManager
+import com.tabula.v3.data.repository.RecycleBinStorage
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -857,18 +861,7 @@ class IntentBatchPageFlowTest {
             tap("继续扫描")
             assertTrue("切到后台时第三段确实在途", entered.await(30, TimeUnit.SECONDS))
             waitForTextContaining("停止")
-            shell("input keyevent KEYCODE_HOME")
-            val stoppedDeadline = now() + 10000
-            while (now() < stoppedDeadline &&
-                ins.uiAutomation.rootInActiveWindow?.packageName?.toString() == ctx.packageName
-            ) {
-                android.os.SystemClock.sleep(100)
-            }
-            assertTrue(
-                "Home 必须确实离开应用",
-                ins.uiAutomation.rootInActiveWindow?.packageName?.toString()?.let { it != ctx.packageName } == true
-            )
-            shell("am start -n ${ctx.packageName}/com.tabula.v3.MainActivity")
+            backgroundAndResumeApp()
             waitForTextContaining("继续扫描")
             waitForTextContaining("已检查 48 / 50 张")
             assertTrue("回前台必须保留原勾选", waitForSelectedCount(1))
@@ -900,6 +893,141 @@ class IntentBatchPageFlowTest {
             release.countDown()
             IntentTesseractFactory.override(null)
         }
+    }
+
+    @Test
+    fun recycleSubmissionSurvivesLeavingOnlyAfterClaimAndShowsWriteFailure() {
+        val fixture = UUID.randomUUID().toString().take(8)
+        val (name, uri) = stageSegmentImages(fixture, count = 1).entries.single()
+        val id = android.content.ContentUris.parseId(uri)
+        val readEntered = CountDownLatch(1)
+        val releaseRead = CountDownLatch(1)
+        val writeEntered = CountDownLatch(1)
+        val releaseWrite = CountDownLatch(1)
+        val blockRead = AtomicBoolean()
+        val blockWrite = AtomicBoolean()
+        val failWrite = AtomicBoolean()
+        val writes = AtomicInteger()
+        val physicalStore = AtomicRecycleBinStorage(File(ctx.filesDir, "recycle_bin.json"))
+        val store = object : RecycleBinStorage {
+            override fun read(): String? {
+                if (blockRead.getAndSet(false)) {
+                    readEntered.countDown()
+                    check(releaseRead.await(90, TimeUnit.SECONDS))
+                }
+                return physicalStore.read()
+            }
+
+            override fun write(content: String) {
+                if (blockWrite.getAndSet(false)) {
+                    writeEntered.countDown()
+                    check(releaseWrite.await(90, TimeUnit.SECONDS))
+                }
+                if (failWrite.getAndSet(false)) throw IOException("Injected recycle bin write failure")
+                physicalStore.write(content)
+                writes.incrementAndGet()
+            }
+        }
+        val bin = RecycleBinManager(store, AtomicRecycleBinStorage(File(ctx.filesDir, "recycle_bin_pending.json")))
+        fun binIds() = runBlocking { bin.loadRecycleBin().map { it.id } }
+        fun counts() = prefs.totalReviewedCount to prefs.totalDeletedCount
+        fun openAndPick() {
+            val deadline = now() + 15000
+            while (now() < deadline && find("按整理目的凑一批")?.isEnabled != true) {
+                android.os.SystemClock.sleep(150)
+            }
+            assertTrue("暂存清理的批次入口必须恢复可用", find("按整理目的凑一批")?.isEnabled == true)
+            openIntentBatch()
+            waitForTextContaining("候选 1 张")
+            assertTrue("夹具候选必须可以勾选", tapIntentThumb(name, expectedSelected = 1))
+            assertTrue("勾选后必须可以提交", waitForEnabledSubmit()?.enabled == true)
+        }
+        fun backToStaged() {
+            val nodes = mutableListOf<AccessibilityNodeInfo>()
+            PartialSelectionUi.findAll(ins.uiAutomation.rootInActiveWindow, "返回", nodes)
+            val back = nodes.last { it.contentDescription?.toString() == "返回" }
+            PartialSelectionUi.clickNode(back, "intent-recycle-back-to-staged")
+            waitForTextContaining("换来源")
+            waitForTextContaining("按整理目的凑一批")
+            assertFalse(screenTexts().any { it.contains("只排序，处理由你确认") })
+        }
+        fun assertNoSuccessOrUndo() {
+            assertFalse(screenTexts().any { it.contains("已移入回收站") })
+            assertTrue(find("撤销") == null)
+        }
+
+        RecycleBinManager.overrideForDebugTest(bin)
+        IntentTesseractFactory.override(segmentRecognizer(fixture) { expiredCoupon })
+        try {
+            startApp()
+            openStagedCleanupCandidates(hasSelectedSource = true)
+            openAndPick()
+            val initialCounts = counts()
+            val initialWrites = writes.get()
+
+            blockRead.set(true)
+            tap("移入回收站")
+            assertTrue("提交前复核确实卡在回收站只读阶段", readEntered.await(30, TimeUnit.SECONDS))
+            backToStaged()
+            releaseRead.countDown()
+            openAndPick()
+            assertEquals("离页早于取得写入资格时，回收站必须为空", emptyList<Long>(), binIds())
+            assertEquals(initialCounts, counts())
+            assertEquals(initialWrites, writes.get())
+            assertNoSuccessOrUndo()
+
+            blockWrite.set(true)
+            tap("移入回收站")
+            assertTrue("提交已取得写入资格并进入存储", writeEntered.await(30, TimeUnit.SECONDS))
+            backToStaged()
+            backgroundAndResumeApp()
+            waitForTextContaining("换来源")
+            waitForTextContaining("按整理目的凑一批")
+            assertEquals(initialCounts, counts())
+            assertEquals(initialWrites, writes.get())
+            releaseWrite.countDown()
+            waitForTextContaining("已移入回收站 1 张")
+            assertEquals(listOf(id), binIds())
+            assertEquals(initialWrites + 1, writes.get())
+            assertEquals(initialCounts.first + 1 to initialCounts.second + 1, counts())
+            tap("撤销", timeout = 2500)
+            val undoDeadline = now() + 15000
+            while (now() < undoDeadline && binIds().isNotEmpty()) android.os.SystemClock.sleep(150)
+            assertEquals("暂存清理页的撤销必须恢复照片", emptyList<Long>(), binIds())
+            assertEquals(initialWrites + 2, writes.get())
+            waitForTextContaining("天（建议清理）")
+            waitForTextContaining(name)
+
+            openAndPick()
+            val beforeFailureCounts = counts()
+            val beforeFailureWrites = writes.get()
+            failWrite.set(true)
+            tap("移入回收站")
+            waitForTextContaining("未能保存回收站记录，照片未移入；请重试")
+            assertTrue("写入失败后应保留勾选供重试", waitForSelectedCount(1))
+            assertTrue("重试按钮必须恢复可用", waitForEnabledSubmit()?.enabled == true)
+            assertEquals(emptyList<Long>(), binIds())
+            assertEquals(beforeFailureCounts, counts())
+            assertEquals(beforeFailureWrites, writes.get())
+            assertNoSuccessOrUndo()
+            println("[intent-recycle-lifecycle] beforeClaim=0 afterClaim=1 undo=0 failed=0")
+        } finally {
+            releaseRead.countDown()
+            releaseWrite.countDown()
+            activity?.let { ins.runOnMainSync { it.finish() } }
+            IntentTesseractFactory.override(null)
+            RecycleBinManager.overrideForDebugTest(null)
+        }
+    }
+
+    private fun backgroundAndResumeApp() {
+        shell("input keyevent KEYCODE_HOME")
+        val deadline = now() + 10000
+        fun outsideApp(): Boolean =
+            ins.uiAutomation.rootInActiveWindow?.packageName?.toString()?.let { it != ctx.packageName } == true
+        while (now() < deadline && !outsideApp()) android.os.SystemClock.sleep(100)
+        assertTrue("Home 必须确实离开应用", outsideApp())
+        shell("am start -n ${ctx.packageName}/com.tabula.v3.MainActivity")
     }
 
     private fun stageSegmentImages(fixture: String, count: Int): Map<String, Uri> {
