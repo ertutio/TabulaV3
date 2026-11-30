@@ -484,38 +484,70 @@ class IntentSubmitUndoBenchmarkTest {
         }
 
         // ---- 提交：点「移入回收站」→ 撤销提示可操作 ----
+        // 撤销提示 3s 自动消失（UNDO_SNACKBAR_DURATION_MS）：数据面判据
+        // （回收站记录新增）不受其影响；提示文案仅在出现窗口内可见，
+        // 用于确认「提示可操作」，之后的查询/撤销动作要在 3s 内完成。
         val submitStartMono = mono()
         submit.clickable!!.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        // 数据面：等回收站记录新增（与提示出现同一时刻、可长期观测）
+        val submitDeadlineMono = mono() + 60_000L
+        while (mono() < submitDeadlineMono) {
+            if (binUris().size > binBefore.size) break
+            android.os.SystemClock.sleep(50)
+        }
+        val binAfterSubmitNow = binUris()
+        val submitDataOk = binAfterSubmitNow.size > binBefore.size
+        // 提示出现窗口：撤销按钮在 snackbar 上（3s 内可见）。用短窗口探测。
         var undoVisible = false
-        val undoDeadlineMono = mono() + 60_000L
+        val undoDeadlineMono = mono() + 3_000L
         while (mono() < undoDeadlineMono) {
-            if (screenTexts().any { it.contains("已移入回收站 $selectCount 张") }) {
+            if (screenTexts().any { it.contains("已移入回收站 $selectCount 张") } &&
+                screenTexts().any { it.contains("撤销") }
+            ) {
                 undoVisible = true; break
             }
             android.os.SystemClock.sleep(50)
         }
         val submitElapsedMs = mono() - submitStartMono
-        if (!undoVisible) {
+        if (!submitDataOk) {
             return JSONObject().put("phase", "round").put("librarySize", librarySize)
                 .put("select", selectCount).put("round", round)
-                .put("valid", false).put("reason", "ui-click").put("step", "undo-snackbar")
-        }
-        // 单独测提交前复核查询（loadAllData + loadRecycleBin）：
-        // 此时主线程空闲（提示已挂），后台跑一次同口径查询计时。
-        val preCheckQueryMs = runBlocking {
-            val t0 = mono()
-            LocalImageRepository(ctx).loadAllData()
-            RecycleBinManager.getInstance(ctx).loadRecycleBin()
-            mono() - t0
+                .put("valid", false).put("reason", "ui-click").put("step", "submit-bin")
         }
         val binAfterSubmit = binUris()
         val addedToBin = binAfterSubmit - binBefore
-        // 提交后自动重建 OCR 批次（rebuildIntentBatch）：取最近一条 benchmark 行
-        val rebuild = latestRebuild()
+        if (!undoVisible) {
+            // 提示窗口已错过（数据面提交成功仍有效）；本轮只测提交，撤销轮标记无效。
+            // 同口径的提交前复核查询补测在撤销链之外完成。
+            val preCheckQueryMs = runBlocking {
+                val t0 = mono()
+                LocalImageRepository(ctx).loadAllData()
+                RecycleBinManager.getInstance(ctx).loadRecycleBin()
+                mono() - t0
+            }
+            val rebuild = latestRebuild()
+            return JSONObject().put("phase", "round").put("librarySize", librarySize)
+                .put("select", selectCount).put("round", round)
+                .put("valid", false).put("reason", "undo-snackbar-timeout")
+                .put("submitElapsedMs", submitElapsedMs)
+                .put("preCheckQueryMs", preCheckQueryMs)
+                .put("rebuildAfterSubmitMs", rebuild?.first ?: -1)
+                .put("binRowsAfterSubmit", binAfterSubmit.size)
+        }
 
-        // ---- 撤销：点「撤销」→ 恢复可见 + 回收站记录移除 ----
-        assertTrue("撤销按钮必须存在", tapByBounds("撤销", timeout = 5000))
+        // ---- 撤销：提示 3s 自动消失，出现窗口内必须立即点到「撤销」----
+        // 慢查询（preCheck / verify / restore 可见性）全部挪到撤销完成之后做同口径
+        // 补测；窗口内只有 snackbar 探测 + 点击 + 一次轻量 logcat 读取（rebuild）。
+        val rebuild = latestRebuild()
+        val undoTapOk = tapByBounds("撤销", timeout = 2000)
         val undoStartMono = mono()
+        if (!undoTapOk) {
+            return JSONObject().put("phase", "round").put("librarySize", librarySize)
+                .put("select", selectCount).put("round", round)
+                .put("valid", false).put("reason", "undo-snackbar-timeout")
+                .put("submitElapsedMs", submitElapsedMs)
+                .put("binRowsAfterSubmit", binAfterSubmit.size)
+        }
         var restoreVisible = false
         var restoreQueryMs = -1L
         val undoWaitDeadlineMono = mono() + 60_000L
@@ -535,7 +567,16 @@ class IntentSubmitUndoBenchmarkTest {
                 .put("select", selectCount).put("round", round)
                 .put("valid", false).put("reason", "ui-click").put("step", "undo-restore")
         }
-        // 恢复可见性查询（undo 路径里的 loadAllData associateBy）：单独计时一次同口径
+        // 同口径补测（在撤销链完成后进行，不占 snackbar 窗口）：
+        // - 提交前复核查询（loadAllData + loadRecycleBin）
+        // - 恢复可见性查询（undo 路径里的 loadAllData associateBy）
+        // - 删除状态核验（undo 路径里 verifyDeletionState 逐 URI 探针，口径=选中张）
+        val preCheckQueryMs = runBlocking {
+            val t0 = mono()
+            LocalImageRepository(ctx).loadAllData()
+            RecycleBinManager.getInstance(ctx).loadRecycleBin()
+            mono() - t0
+        }
         restoreQueryMs = runBlocking {
             val t0 = mono()
             LocalImageRepository(ctx).loadAllData().allImages.associateBy { "${it.volumeName ?: ""}|${it.id}" }
