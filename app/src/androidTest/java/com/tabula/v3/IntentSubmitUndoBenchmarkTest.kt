@@ -520,11 +520,10 @@ class IntentSubmitUndoBenchmarkTest {
         var restoreQueryMs = -1L
         val undoWaitDeadlineMono = mono() + 60_000L
         while (mono() < undoWaitDeadlineMono) {
-            // 判据：回收站记录移除 + 恢复 toast
+            // 判据（数据面，非 toast）：本轮新增的回收站记录全部移除。
+            // toast「已恢复 N 张」只显示 3.5s，50ms 轮询可能错过——不作为判据。
             val binNow = binUris()
-            if (addedToBin.all { it !in binNow } &&
-                screenTexts().any { it.contains("已恢复 $selectCount 张") }
-            ) {
+            if (addedToBin.isNotEmpty() && addedToBin.all { it !in binNow }) {
                 restoreVisible = true
                 break
             }
