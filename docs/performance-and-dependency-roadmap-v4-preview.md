@@ -53,7 +53,7 @@
 先登记当前版本、官方兼容范围、候选版本和升级原因。核查时使用的 [版本目录](../gradle/libs.versions.toml) 包含 AGP 8.9.1、Kotlin 2.3.0、Compose BOM 2024.12.01、Coil 2.7.0、Media3 1.5.1、协程 1.10.2、Tesseract4Android 4.8.0；[Gradle Wrapper](../gradle/wrapper/gradle-wrapper.properties) 为 8.11.1，应用 minSdk 31、compile/target SDK 36。构建工具链优先核对 Gradle、AGP、JDK、Kotlin、Compose 插件和 D8/R8 的组合，尤其是 Release 构建。候选版本按实施时的官方兼容表和回归结果选定。 [Kotlin 与 AGP 兼容表](https://developer.android.com/build/kotlin-support) · [AGP 发布说明](https://developer.android.com/build/releases/gradle-plugin)
 
 - **按关联拆小 PR。** 构建工具链先独立验证 Debug、Release、R8、设备测试 APK 和现有性能任务。Jetpack / Compose 一组，复测卡片、弹层、回收站与玻璃门控。协程若升级，补取消与旧扫描晚返回。Coil 和 Media3 分开升级，分别复测缩略图缓存、大图、EXIF/HDR、实况播放。涉及跨主版本的迁移单列。
-- **OCR 与 APK 体积单独决策。** 用 4.0 预览版实测通用包和各 ABI 的成本，再比较继续发布通用 APK 与提供按 ABI 构建的下载方案。把 GitHub 下载体验、设备覆盖、离线模型、R8 和签名/升级兼容都列入决策。需要调整包分发或 OCR 引擎时另开 PR。
+- **OCR 与 APK 体积单独决策。** V4.0.1-preview 发布包为 59,614,169 字节，其中离线模型及四种 ABI 的两项 OCR 原生库合计 48.07%。下一步可试产 arm64 包，实测大小和覆盖升级。把 GitHub 下载体验、设备覆盖、离线模型、R8 和签名/升级兼容都列入决策。需要调整包分发或 OCR 引擎时另开 PR。 [发布版 APK 体积复算](../benchmark/results/v4.0.1-preview-apk/REPORT.md)
 - **每组保留可回退的边界。** 附依赖差异、验证过的构建与设备配置、受影响路径的 A/B 结果。性能变化落在 A/A 波动内时，记录为差异未确定。云模拟器先用于代码归因和回归筛查；ARM OCR、GPU 帧耗时、HDR 和实际滑动手感在日后真机补测。
 
 ## 接下来
