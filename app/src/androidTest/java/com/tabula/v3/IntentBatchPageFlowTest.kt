@@ -15,12 +15,18 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.tabula.v3.data.cleanup.cleanupIdentityKey
 import com.tabula.v3.data.intent.IntentAssistKeyStore
 import com.tabula.v3.data.intent.IntentCommitGuard
+import com.tabula.v3.data.intent.IntentTesseractFactory
 import com.tabula.v3.data.intent.IntentVerdictCache
+import com.tabula.v3.data.intent.OcrResult
+import com.tabula.v3.data.intent.TextRecognizer
 import com.tabula.v3.data.preferences.AppPreferences
 import com.tabula.v3.data.preferences.RecommendMode
 import com.tabula.v3.data.repository.RecycleBinManager
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -687,6 +693,154 @@ class IntentBatchPageFlowTest {
     }
 
     // ==================== 用例 ====================
+
+    @Test
+    fun continuedScanPreservesPicksAndCommitsOnlyPublishedSelection() {
+        val fixture = UUID.randomUUID().toString().take(8)
+        val images = stageSegmentImages(fixture, count = 49)
+        val stopEntered = CountDownLatch(1)
+        val stopRelease = CountDownLatch(1)
+        val stopReturned = CountDownLatch(1)
+        val commitEntered = CountDownLatch(1)
+        val commitRelease = CountDownLatch(1)
+        val calls = AtomicInteger()
+        val cache = IntentVerdictCache(
+            ctx.getSharedPreferences("tabula_intent_verdicts", android.content.Context.MODE_PRIVATE)
+        )
+        IntentTesseractFactory.override(segmentRecognizer(fixture) {
+            when (calls.incrementAndGet()) {
+                24, 25, 27 -> expiredCoupon
+                26 -> {
+                    stopEntered.countDown()
+                    check(stopRelease.await(90, TimeUnit.SECONDS))
+                    stopReturned.countDown()
+                    expiredCoupon
+                }
+                51 -> {
+                    commitEntered.countDown()
+                    check(commitRelease.await(90, TimeUnit.SECONDS))
+                    expiredCoupon
+                }
+                else -> protectedOrder
+            }
+        })
+        try {
+            startApp()
+            openStagedCleanupCandidates(hasSelectedSource = true)
+            openIntentBatch()
+            waitForTextContaining("继续扫描")
+            waitForTextContaining("已检查 24 / 49 张")
+            assertEquals("首段只尝试 24 次 OCR", 24, calls.get())
+            assertEquals(24, cache.size())
+            assertFalse("结果出现时应由用户勾选", hasSelectedItems())
+            val firstPick = images.keys.single { intentListThumbNodes(it).isNotEmpty() }
+            assertTrue("首段候选应可勾选", tapIntentThumb(firstPick, expectedSelected = 1))
+            assertTrue("首段候选应可提交", waitForEnabledSubmit()?.enabled == true)
+
+            tap("继续扫描")
+            assertTrue("第二段正在识别", stopEntered.await(30, TimeUnit.SECONDS))
+            waitForTextContaining("停止")
+            assertFalse("扫描中不得再次继续", screenTexts().any { it.contains("继续扫描") })
+            assertTrue("扫描中首段仍已选", waitForSelectedCount(1))
+            assertEquals("整段完成前不得发布新行", listOf(firstPick),
+                images.keys.filter { intentListThumbNodes(it).isNotEmpty() })
+            tap("停止")
+            waitForTextContaining("已停止检查")
+            waitForTextContaining("已检查 24 / 49 张")
+            stopRelease.countDown()
+            assertTrue("已取消识别必须实际返回", stopReturned.await(10, TimeUnit.SECONDS))
+            android.os.SystemClock.sleep(600)
+            waitForTextContaining("已停止检查")
+            assertEquals("迟到结果不得写缓存", 24, cache.size())
+            assertEquals("停止后不得开始下一张", 26, calls.get())
+            assertEquals(listOf(firstPick), images.keys.filter { intentListThumbNodes(it).isNotEmpty() })
+            assertTrue("停止后首段仍已选", waitForSelectedCount(1))
+
+            tap("继续扫描")
+            waitForTextContaining("已检查 48 / 49 张")
+            waitForTextContaining("继续扫描")
+            assertEquals("重试应从上个已发布检查点继续", 50, calls.get())
+            assertTrue("继续后只保留用户的原勾选", waitForSelectedCount(1))
+            val visiblePicks = images.keys.filter { intentListThumbNodes(it).isNotEmpty() }
+            assertEquals("第二段的新候选应出现", 2, visiblePicks.size)
+            assertTrue(firstPick in visiblePicks)
+
+            tap("继续扫描")
+            assertTrue("提交前最后一段确实在途", commitEntered.await(30, TimeUnit.SECONDS))
+            assertTrue("在途扫描期间应能提交已选照片", clickSubmit())
+            commitRelease.countDown()
+            waitForTextContaining("全部检查完成")
+            waitForTextContaining("未选择照片")
+            val recycled = runBlocking { RecycleBinManager.getInstance(ctx).loadRecycleBin() }
+            assertEquals(
+                "只提交已发布且用户勾选的首段照片",
+                listOf(android.content.ContentUris.parseId(images.getValue(firstPick))),
+                recycled.map { it.id }
+            )
+            assertFalse("重建后的候选不得继承已提交的选择", hasSelectedItems())
+        } finally {
+            stopRelease.countDown()
+            commitRelease.countDown()
+            IntentTesseractFactory.override(null)
+        }
+    }
+
+    @Test
+    fun scanCanContinueWhenFirstSegmentContainsOnlyProtectedPhotos() {
+        val fixture = UUID.randomUUID().toString().take(8)
+        val images = stageSegmentImages(fixture, count = 25)
+        val calls = AtomicInteger()
+        IntentTesseractFactory.override(segmentRecognizer(fixture) {
+            if (calls.incrementAndGet() == 25) expiredCoupon else protectedOrder
+        })
+        try {
+            startApp()
+            openStagedCleanupCandidates(hasSelectedSource = true)
+            openIntentBatch()
+            waitForTextContaining("暂无清理候选")
+            waitForTextContaining("已检查 24 / 25 张")
+            waitForTextContaining("继续扫描")
+            assertEquals(24, calls.get())
+            assertTrue(images.keys.none { intentListThumbNodes(it).isNotEmpty() })
+            assertTrue("全是保护项时不可提交", submitButtonState()?.enabled == false)
+
+            tap("继续扫描")
+            waitForTextContaining("全部检查完成")
+            waitForTextContaining("候选 1 张")
+            assertEquals(25, calls.get())
+            assertEquals(1, images.keys.count { intentListThumbNodes(it).isNotEmpty() })
+            assertFalse("新候选不得自动勾选", hasSelectedItems())
+            assertFalse("没有剩余图片时不得继续", screenTexts().any { it.contains("继续扫描") })
+        } finally {
+            IntentTesseractFactory.override(null)
+        }
+    }
+
+    private fun stageSegmentImages(fixture: String, count: Int): Map<String, Uri> {
+        val path = "DCIM/Segments-$fixture/"
+        val images = (1..count).associate { index ->
+            val name = "segment-$fixture-$index.png"
+            name to insertCouponScreenshot(name, path)
+        }
+        images.values.forEach { waitIndexed(it) }
+        prefs.hasStagedCleanupSourceChoice = true
+        prefs.stagedCleanupSourceKeys = setOf("external_primary|${path.trimEnd('/').lowercase()}")
+        return images
+    }
+
+    private fun segmentRecognizer(fixture: String, recognizeNext: () -> OcrResult): TextRecognizer =
+        object : TextRecognizer {
+            override val isAvailable = true
+            override val engineId = "segments-device-$fixture"
+            override suspend fun recognize(bitmap: Bitmap): OcrResult = recognizeNext()
+            override fun close() = Unit
+        }
+
+    private val expiredCoupon =
+        OcrResult.Success(listOf("满199减30", "活动已于 2026-11-10 23:59 结束"), 0.95f)
+
+    private val protectedOrder =
+        OcrResult.Success(listOf("订单详情", "订单号 2024TB0001", "待收货", "实付款 ¥199.00"), 0.95f)
 
     @Test
     fun entryAppearsInStagedCleanupAndAnalysisFinishes() {

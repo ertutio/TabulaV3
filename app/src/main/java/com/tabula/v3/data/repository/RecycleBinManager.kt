@@ -71,7 +71,11 @@ class RecycleBinManager internal constructor(
     private val mutex = Mutex()
     private var lastInsertionTime = 0L
 
-    internal data class BatchAddition(val added: List<ImageFile>, val records: List<ImageFile>)
+    internal data class BatchAddition(
+        val added: List<ImageFile>,
+        val records: List<ImageFile>,
+        val stale: Boolean = false
+    )
     internal data class BatchRemoval(
         val restored: List<ImageFile>,
         val missing: List<ImageFile>,
@@ -98,8 +102,12 @@ class RecycleBinManager internal constructor(
         addBatchToRecycleBin(images)
     }
 
-    internal suspend fun addBatchToRecycleBin(images: List<ImageFile>) = transaction {
-        val items = loadUnlocked().toMutableList()
+    internal suspend fun addBatchToRecycleBin(
+        images: List<ImageFile>,
+        persistIfCurrent: ((persist: () -> Unit) -> Boolean)? = null
+    ) = transaction {
+        val original = loadUnlocked()
+        val items = original.toMutableList()
         val added = mutableListOf<ImageFile>()
         // Even two writes in the same millisecond must have distinct undo receipts.
         val now = maxOf(System.currentTimeMillis(), lastInsertionTime + 1)
@@ -110,10 +118,16 @@ class RecycleBinManager internal constructor(
                 added.add(row)
             }
         }
-        if (added.isNotEmpty()) {
-            saveUnlocked(items)
-            lastInsertionTime = now
+        val persist = {
+            if (added.isNotEmpty()) {
+                saveUnlocked(items)
+                lastInsertionTime = now
+            }
         }
+        if (persistIfCurrent != null && !persistIfCurrent(persist)) {
+            return@transaction BatchAddition(emptyList(), original, stale = true)
+        }
+        if (persistIfCurrent == null) persist()
         BatchAddition(added, items)
     }
 

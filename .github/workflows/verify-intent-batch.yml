@@ -12,13 +12,21 @@ on:
         description: 'Run #105 large-batch OCR measurements (96 + 410 fixtures); default off'
         required: false
         default: 'false'
+      run_paired_96:
+        description: 'Compare #112 and segmented scan on one emulator (96 fixtures, A→B then B→A)'
+        type: boolean
+        default: false
+
+env:
+  INTENT_SCAN_BASELINE: 50fc818d33612defd89855957a49f77fd31552d4
+  RUN_PAIRED_96: ${{ github.event.inputs.run_paired_96 || 'false' }}
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: intent-batch-${{ github.ref }}-${{ github.event.inputs.run_large_batch == 'true' && 'large' || 'regular' }}
+  group: intent-batch-${{ github.ref }}-${{ github.event.inputs.run_large_batch == 'true' && 'large' || 'regular' }}-paired-${{ github.event.inputs.run_paired_96 || 'false' }}
   cancel-in-progress: true
 
 jobs:
@@ -87,7 +95,7 @@ jobs:
           # 必须用 android.testOptions 的 unitTests.all { systemProperty ... } 转发；
           # 这里通过环境变量 + build.gradle.kts 读取实现（见 app/build.gradle.kts）。
           export ROBO_ANDROID_ALL_DIR
-          bash ./gradlew --no-daemon --stacktrace \
+          bash tools/run-ci-gradle.sh --no-daemon --stacktrace \
             :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
       - name: OCR selection evidence
         run: |
@@ -114,11 +122,59 @@ jobs:
               for so in r.iter('system-out'):
                   print(so.text or '')
           PY
+      - name: Check out the pinned #112 baseline
+        if: env.RUN_PAIRED_96 == 'true'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.INTENT_SCAN_BASELINE }}
+          persist-credentials: false
+          path: intent-baseline
+      - name: Build the baseline with the shared page benchmark
+        if: env.RUN_PAIRED_96 == 'true'
+        run: |
+          fixture_dir=app/src/test/resources/intent_samples
+          diff -qr "$fixture_dir" "intent-baseline/$fixture_dir"
+          harness=app/src/androidTest/java/com/tabula/v3/IntentLargeBatchEntryUiTest.kt
+          cp "$harness" "intent-baseline/$harness"
+          mkdir -p artifacts
+          sha256sum "$harness" "$fixture_dir/perf_large_manifest.json" > artifacts/paired-harness-sha256.txt
+          cd intent-baseline
+          # Attach the existing timing callback and extend the existing DEBUG log.
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("app/src/main/java/com/tabula/v3/MainActivity.kt")
+          source = path.read_text()
+          replacements = [
+              ("                val analysis = analyzer.analyze(",
+               "                var timings: com.tabula.v3.data.intent.IntentBatchTimings? = null\n"
+               "                val analysis = analyzer.analyze("),
+              ("                    startedGeneration = generationAtStart\n                ) { progress ->",
+               "                    startedGeneration = generationAtStart,\n"
+               "                    onTimings = { timings = it }\n"
+               "                ) { progress ->"),
+              ('                            "hits=${analysis.usedCacheCount}"',
+               '                            "hits=${analysis.usedCacheCount} " +\n'
+               '                            "decoded=${timings?.decodedSizes?.size ?: 0} " +\n'
+               '                            "decodeNanos=${timings?.decodeNanos ?: 0} " +\n'
+               '                            "recognitionNanos=${timings?.nativeRecognitionNanos ?: 0}"'),
+          ]
+          for before, after in replacements:
+              assert source.count(before) == 1, before
+              source = source.replace(before, after)
+          path.write_text(source)
+          PY
+          git diff -- app/src/main/java/com/tabula/v3/MainActivity.kt > ../artifacts/paired-baseline-timing.patch
+          bash ../tools/run-ci-gradle.sh --no-daemon --stacktrace :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Collect artifacts
         run: |
           mkdir -p device-apks
           cp app/build/outputs/apk/debug/app-debug.apk device-apks/
           cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk device-apks/
+          if [[ "$RUN_PAIRED_96" == true ]]; then
+            cp intent-baseline/app/build/outputs/apk/debug/app-debug.apk device-apks/app-baseline.apk
+            cp intent-baseline/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk device-apks/app-baseline-androidTest.apk
+          fi
           python3 - <<'PY' >> artifacts/apk-size.txt
           import os
           for name in ('app-debug.apk', 'app-debug-androidTest.apk'):
@@ -142,7 +198,7 @@ jobs:
   device:
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 70
+    timeout-minutes: ${{ github.event.inputs.run_paired_96 == 'true' && github.event.inputs.run_large_batch == 'true' && 100 || 70 }}
     env:
       RUN_LARGE_BATCH: ${{ github.event.inputs.run_large_batch || 'false' }}
     steps:
@@ -198,7 +254,7 @@ jobs:
             adb logcat -d -s System.out > device-results/stdout-page.txt || true
             grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-page.txt > device-results/summary-page.txt || true
             cat device-results/summary-page.txt
-            # 11 条：实际入口的冷暖用时、进度、停止与迟到返回，以及入口、辅助默认关闭、订单截图不进推荐、
+            # 13 条：分段检查、上一段结果在继续检查时的可见性，以及实际入口的冷暖用时、进度、停止与迟到返回，以及入口、辅助默认关闭、订单截图不进推荐、
             # 真实交互提交→回收站→大图浮层恢复、三种「世界变了」不得提交、
             # 授权不随批次重建存活、Key 落盘
             #
@@ -211,7 +267,7 @@ jobs:
             # 现在定位改为「只取有可点祖先的列表行缩略图」，并轮询等到
             # 「已选 N 张」真的更新（a11y 快照比状态慢一拍），本机复跑
             # `OK (1 test)` 全链路通过。断言恢复为精确匹配。
-            grep -Fx 'OK (11 tests)' device-results/instrumentation-page.txt
+            grep -Fx 'OK (13 tests)' device-results/instrumentation-page.txt
             grep -F '[ocr-ui-benchmark] ' device-results/stdout-page.txt > device-results/ocr-ui-benchmark.txt
             test "$(wc -l < device-results/ocr-ui-benchmark.txt)" -eq 2
             # #105 大批量 OCR 基线（96 张夹具 + 410 张容量边界）：只在显式开启时跑。
@@ -233,6 +289,7 @@ jobs:
             test "${RUN_LARGE_BATCH:-}" = "true" && grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-large-ui.txt > device-results/summary-large-ui.txt || true
             test "${RUN_LARGE_BATCH:-}" = "true" && cat device-results/summary-large-ui.txt || true
             test "${RUN_LARGE_BATCH:-}" = "true" && grep -F '[ocr-large-ui-benchmark] ' device-results/stdout-large-ui.txt > device-results/ocr-large-ui-benchmark.txt || true
+            test "$RUN_PAIRED_96" != "true" || bash tools/run-intent-ocr-paired.sh
       - name: Verify large-batch results
         if: ${{ always() && env.RUN_LARGE_BATCH == 'true' }}
         run: |
@@ -276,6 +333,10 @@ jobs:
             cat device-results/summary-page.txt 2>/dev/null || echo "no page flow output"
             echo '```'
             echo ""
+            if [ "$RUN_PAIRED_96" = true ]; then
+              cat device-results/paired/summary.md 2>/dev/null || echo "Paired measurement unavailable (requires passing page regression)."
+              echo ""
+            fi
             echo "### OCR large batch (#105)"
             echo '```'
             cat device-results/ocr-large-benchmark.txt 2>/dev/null || echo "no large batch output"

@@ -132,7 +132,12 @@ fun IntentBatchContent(
     onAnalyze: () -> Unit,
     onStopAnalysis: () -> Unit,
     onNavigateBack: () -> Unit,
-    batchUndo: @Composable (Modifier) -> Unit = {}
+    batchUndo: @Composable (Modifier) -> Unit = {},
+    checkedCount: Int = 0,
+    totalCount: Int? = null,
+    selectionNotice: String? = null,
+    selectedOutsideResult: List<IntentCandidate> = emptyList(),
+    onContinue: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val isDark = LocalIsDarkTheme.current
@@ -277,7 +282,48 @@ fun IntentBatchContent(
         // 切换时会看到文字上下跳。现在统一走同一个占位块：同样的居中方式、
         // 同样的 32dp 边距、同样的文字层级（标题 14sp / 说明 12sp / 可选操作按钮）。
         // 照片列表是页面主体，只在真正有候选时才换成列表。
+        val remaining = totalCount?.minus(checkedCount)
+        val hasPublishedResult = totalCount != null && batch != null
+        val checking = analysisProgress != null && analysisProgress != IntentBatchProgress.Stopped
+        if (selectionNotice != null) {
+            Text(
+                selectionNotice, color = secondary, fontSize = 12.sp,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
+            )
+        }
+        if (hasPublishedResult) {
+            val progress = analysisProgress as? IntentBatchProgress.Checking
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        if (remaining == 0) "全部检查完成" else
+                            "已检查 ${progress?.checked ?: checkedCount} / $totalCount 张",
+                        color = textColor, fontSize = 13.sp
+                    )
+                    if (remaining != null && remaining > 0) {
+                        val unscanned = totalCount - (progress?.checked ?: checkedCount)
+                        val scanNote = when {
+                            analysisProgress == IntentBatchProgress.Stopped -> "已停止检查 · 剩余 $remaining 张"
+                            analysisProgress == IntentBatchProgress.Organizing -> "正在整理结果"
+                            else -> "剩余 $unscanned 张"
+                        }
+                        Text(scanNote, color = secondary, fontSize = 12.sp)
+                    }
+                    if (engineNote != null) Text(engineNote, color = secondary, fontSize = 12.sp)
+                }
+                if (checking) {
+                    TextButton(onClick = onStopAnalysis, enabled = !isSaving) { Text("停止") }
+                } else if (remaining != null && remaining > 0) {
+                    TextButton(onClick = onContinue, enabled = !isSaving) { Text("继续扫描") }
+                }
+            }
+        }
         val settleState: IntentBatchSettleState? = when {
+            hasPublishedResult -> null
             engineNote != null -> IntentBatchSettleState.Failure(engineNote)
             analysisProgress == IntentBatchProgress.Stopped -> IntentBatchSettleState.Stopped
             analysisProgress != null -> IntentBatchSettleState.Loading(analysisProgress)
@@ -304,7 +350,7 @@ fun IntentBatchContent(
             )
             batchUndo(Modifier.navigationBarsPadding())
         } else {
-            // 走到这里说明 batch 非空（settleState 的判定里已经排除了 null / isEmpty）
+            // Published results may have no cleanup candidates.
             val visibleBatch = requireNotNull(batch) { "settleState == null 时 batch 必须非空" }
             LazyColumn(
                 state = listState,
@@ -323,6 +369,28 @@ fun IntentBatchContent(
                         if (statusLine.isNotBlank()) {
                             Text(statusLine.substringBefore("，用时"), color = secondary, fontSize = 12.sp)
                         }
+                    }
+                }
+                if (selectedOutsideResult.isNotEmpty()) {
+                    item(key = "selected_header") {
+                        Text("仍可提交的已选照片", color = secondary, fontSize = 12.sp)
+                    }
+                    items(selectedOutsideResult, key = { intentIdentity(it) }) { candidate ->
+                        IntentCandidateRow(
+                            candidate = candidate,
+                            checked = true,
+                            cardColor = cardColor,
+                            textColor = textColor,
+                            secondary = secondary,
+                            accent = accent,
+                            imageLoader = imageLoader,
+                            onToggle = { onToggleImage(candidate) }
+                        )
+                    }
+                }
+                if (visibleBatch.isEmpty && selectedOutsideResult.isEmpty()) {
+                    item(key = "empty_results") {
+                        Text("已检查的照片里暂无清理候选", color = textColor, fontSize = 14.sp)
                     }
                 }
                 items(visibleBatch.ordered, key = { intentIdentity(it) }) { candidate ->
@@ -375,7 +443,9 @@ fun IntentBatchContent(
                                 fontSize = 12.sp
                             )
                         }
-                        if (visibleBatch.shortOfLimit) {
+                        if (visibleBatch.shortOfLimit && (remaining == null || remaining == 0) &&
+                            !visibleBatch.isEmpty
+                        ) {
                             Text(
                                 "只找到 ${visibleBatch.ordered.size} 张符合条件的照片。",
                                 color = secondary,
