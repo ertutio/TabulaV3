@@ -578,7 +578,7 @@ class IntentSubmitUndoBenchmarkTest {
         while (mono() < undoTapDeadlineMono && !undoTapOk) {
             val node = find("撤销")
             if (node != null) {
-                val r = android.graphics.Rect().also(node.getBoundsInScreen)
+                val r = android.graphics.Rect().also { node.getBoundsInScreen(it) }
                 if (!r.isEmpty) {
                     // 用节点自身点击（a11y ACTION_CLICK 落在可点祖先，比坐标 tap 可靠）
                     var clickable: AccessibilityNodeInfo? = node
