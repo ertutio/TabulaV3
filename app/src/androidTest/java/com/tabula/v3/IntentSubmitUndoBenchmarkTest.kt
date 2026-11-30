@@ -440,12 +440,19 @@ class IntentSubmitUndoBenchmarkTest {
                 .put("select", selectCount).put("round", round)
                 .put("valid", false).put("reason", "ui-click").put("step", "open-intent-batch")
         }
-        waitForTextContaining("本地识别", timeout = 180_000)
-        // 等 OCR 批次完成（候选 12 张固定，规模无关）
+        waitForTextContaining("已检查", timeout = 180_000)
+        // 等 OCR 批次完成（候选 12 张固定，规模无关）；settled 判据与
+        // IntentBatchPageFlowTest.waitForAnalysisSettled 一致：
+        // 「候选 N 张」状态行出现（或明确空批），且不再处于「正在准备/已检查」加载态
         var settled = false
         val settleDeadline = now() + 180_000L
         while (now() < settleDeadline) {
-            if (screenTexts().any { it.contains("本轮：推荐") || it.contains("没有找到足够明确的候选") }) {
+            val texts = screenTexts()
+            val analyzing = texts.any { it.contains("正在准备") || it.contains("已检查") } ||
+                texts.any { it.contains("正在整理结果") }
+            val done = texts.any { it.startsWith("候选 ") } ||
+                texts.any { it.contains("没有找到足够明确的候选") }
+            if (!analyzing && done) {
                 settled = true; break
             }
             android.os.SystemClock.sleep(250)
