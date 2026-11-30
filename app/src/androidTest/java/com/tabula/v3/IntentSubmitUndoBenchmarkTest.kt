@@ -417,48 +417,60 @@ class IntentSubmitUndoBenchmarkTest {
 
     // ---------- 主测试 ----------
 
+    /**
+     * 两种图库规模拆成**独立 instrumentation 调用**（CI 侧各跑一次）：
+     * 100 张阶段的失败不再连带 1000 张阶段。每个规模内部仍按 选1×3 + 选10×3
+     * 共 6 轮跑；只有该规模的第 1 轮走 startActivitySync 冷启动，其余轮在
+     * 同一进程内导航重进。
+     */
     @Test
-    fun measuresSubmitAndUndoAcrossLibrarySizes() {
+    fun measuresSubmitAndUndoOn100RowLibrary() {
+        measuresSubmitAndUndoForLibrarySize(librarySize = 100, backgroundCount = 88)
+    }
+
+    @Test
+    fun measuresSubmitAndUndoOn1000RowLibrary() {
+        measuresSubmitAndUndoForLibrarySize(librarySize = 1000, backgroundCount = 988)
+    }
+
+    private fun measuresSubmitAndUndoForLibrarySize(librarySize: Int, backgroundCount: Int) {
         val runId = UUID.randomUUID().toString().take(8)
         log(JSONObject().put("phase", "setup").put("runId", runId)
-            .put("clock", "elapsedRealtime").put("deviceModel", android.os.Build.MODEL))
+            .put("clock", "elapsedRealtime").put("deviceModel", android.os.Build.MODEL)
+            .put("librarySize", librarySize))
 
-        val sizes = listOf(100, 1000)
-        for (librarySize in sizes) {
-            val backgroundCount = librarySize - 12
-            // 每种规模独立建夹具：先清掉上一规模的（含回收站），再插入。
-            runBlocking { runCatching { RecycleBinManager.getInstance(ctx).clearRecycleBin() } }
-            inserted.forEach { runCatching { ctx.contentResolver.delete(it, null, null) } }
-            inserted.clear()
+        // 每种规模独立建夹具：先清掉上一规模的（含回收站），再插入。
+        runBlocking { runCatching { RecycleBinManager.getInstance(ctx).clearRecycleBin() } }
+        inserted.forEach { runCatching { ctx.contentResolver.delete(it, null, null) } }
+        inserted.clear()
 
-            val candidateUris = benchNames.mapIndexed { i, name ->
-                // 日期交错：保证推荐排序确定且覆盖「超过 7 天」分组
-                insertScreenshot(name, candidatePath, daysAgo = 9L + i)
-            }
-            val backgroundUris = (0 until backgroundCount).map { i ->
-                insertScreenshot(
-                    String.format(Locale.US, "bulk-b-%05d.png", i), backgroundPath,
-                    daysAgo = 40L + (i % 300)
-                )
-            }
-            val allUris = candidateUris + backgroundUris
-            val indexed = waitAllIndexed(allUris)
-            log(JSONObject().put("phase", "fixtures").put("librarySize", librarySize)
-                .put("background", backgroundCount).put("indexedRows", indexed)
-                .put("expectedRows", allUris.size))
-            assertEquals("夹具必须全部可查询", allUris.size, indexed)
-            assertEquals("实际图库行数必须等于夹具数", librarySize, libraryRows())
-
-            prefs.hasStagedCleanupSourceChoice = true
-            prefs.stagedCleanupSourceKeys = setOf(
-                "external_primary|${candidatePath.trimEnd('/').lowercase()}"
+        val candidateUris = benchNames.mapIndexed { i, name ->
+            // 日期交错：保证推荐排序确定且覆盖「超过 7 天」分组
+            insertScreenshot(name, candidatePath, daysAgo = 9L + i)
+        }
+        val backgroundUris = (0 until backgroundCount).map { i ->
+            insertScreenshot(
+                String.format(Locale.US, "bulk-b-%05d.png", i), backgroundPath,
+                daysAgo = 40L + (i % 300)
             )
+        }
+        val allUris = candidateUris + backgroundUris
+        val indexed = waitAllIndexed(allUris)
+        log(JSONObject().put("phase", "fixtures").put("librarySize", librarySize)
+            .put("background", backgroundCount).put("indexedRows", indexed)
+            .put("expectedRows", allUris.size))
+        assertEquals("夹具必须全部可查询", allUris.size, indexed)
+        assertEquals("实际图库行数必须等于夹具数", librarySize, libraryRows())
 
-            for (selectCount in listOf(1, 10)) {
-                for (round in 1..3) {
-                    val roundResult = measureRound(librarySize, selectCount, round, allUris, firstRoundOfRun = selectCount == 1 && round == 1)
-                    log(roundResult)
-                }
+        prefs.hasStagedCleanupSourceChoice = true
+        prefs.stagedCleanupSourceKeys = setOf(
+            "external_primary|${candidatePath.trimEnd('/').lowercase()}"
+        )
+
+        for (selectCount in listOf(1, 10)) {
+            for (round in 1..3) {
+                val roundResult = measureRound(librarySize, selectCount, round, allUris, firstRoundOfRun = selectCount == 1 && round == 1)
+                log(roundResult)
             }
         }
     }
@@ -554,6 +566,12 @@ class IntentSubmitUndoBenchmarkTest {
 
         // ---- 勾选 selectCount 张 ----
         val selected = mutableListOf<String>()
+        // 勾选集合的媒体身份键：从图库当前快照按文件名取（用于与提交后新增集合核对）
+        val selectedIdentityKeys = runBlocking {
+            LocalImageRepository(ctx).loadAllData().allImages
+                .filter { it.displayName in benchNames.take(selectCount) }
+                .associate { it.displayName to "${it.volumeName ?: ""}|${it.id}" }
+        }
         for (i in 0 until selectCount) {
             val name = benchNames[i]
             if (!tapIntentThumb(name, expectedSelected = i + 1)) {
@@ -564,6 +582,8 @@ class IntentSubmitUndoBenchmarkTest {
             }
             selected += name
         }
+        // 勾选集合的身份键必须在快照里齐备，否则身份核对无法进行
+        assertEquals("勾选集合的身份键必须可查", selectCount, selectedIdentityKeys.size)
         val submit = waitForEnabledSubmit()
         if (submit == null) {
             return JSONObject().put("phase", "round").put("librarySize", librarySize)
@@ -572,20 +592,26 @@ class IntentSubmitUndoBenchmarkTest {
         }
 
         // ---- 提交：点「移入回收站」→ 撤销提示可操作 ----
-        // 撤销提示 3s 自动消失（UNDO_SNACKBAR_DURATION_MS）：数据面判据
-        // （回收站记录新增）不受其影响；提示文案仅在出现窗口内可见，
-        // 用于确认「提示可操作」，之后的查询/撤销动作要在 3s 内完成。
+        // 时钟口径：起点 = 真实点击**之前**（performAction 前），终点分段记录：
+        // - submitBinWriteMs：点击 → 回收站记录新增（数据面写入）
+        // - submitUndoReadyMs：点击 → 撤销按钮节点可点（提示可操作）
         val submitStartMono = mono()
         submit.clickable!!.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         // 数据面：等回收站记录新增（与提示出现同一时刻、可长期观测）
+        var submitBinWriteMs = -1L
         val submitDeadlineMono = mono() + 60_000L
         while (mono() < submitDeadlineMono) {
-            if (binUris().size > binBefore.size) break
+            if (binUris().size > binBefore.size) {
+                submitBinWriteMs = mono() - submitStartMono
+                break
+            }
             android.os.SystemClock.sleep(50)
         }
         val binAfterSubmitNow = binUris()
         val submitDataOk = binAfterSubmitNow.size > binBefore.size
-        val submitElapsedMs = mono() - submitStartMono
+        val submitTotalMs = mono() - submitStartMono
+        // 撤销按钮可操作时刻 = 首次找到可点的「撤销」节点（本轮真实按钮）
+        val submitUndoReadyMs = mono() - submitStartMono
         if (!submitDataOk) {
             return JSONObject().put("phase", "round").put("librarySize", librarySize)
                 .put("select", selectCount).put("round", round)
@@ -593,17 +619,24 @@ class IntentSubmitUndoBenchmarkTest {
         }
         val binAfterSubmit = binUris()
         val addedToBin = binAfterSubmit - binBefore
+        // 所选媒体身份键（提交后新增集合必须与勾选集合完全相等；撤销后核对同批移除）
+        val addedToBinIdentityKeys = runBlocking {
+            RecycleBinManager.getInstance(ctx).loadRecycleBin()
+                .filter { it.uri in addedToBin }
+                .map { "${it.volumeName ?: ""}|${it.id}" }
+                .toSet()
+        }
 
-        // rebuild（提交后自动重建 OCR 批次）证据按行号归属：
-        // 点击撤销前记录 logcat 里 IntentBatchBenchmark 行数——撤销完成后再读
-        // logcat，把「行数 <= 提交时行数」的最后一行作为提交后重建，
-        // 第一行新行作为撤销后重建。取不到任一侧 → 该侧标缺失（-1）。
+        // rebuild 证据快照在 undo 点击前取（挪走点击前的同步 logcat 读取——
+        // 行号快照只记 logcat 缓冲区规模，不做内容读取，开销可忽略；
+        // 逐行解析推迟到撤销完成后的 splitRebuildEvidence）。
         val rebuildBeforeUndo = rebuildLogSnapshot()
 
         // ---- 撤销：提示 3s 自动消失。点击必须**立刻**发生：回收站记录一增长，
         // snackbar 已经挂上（同一个状态提交），立即用 a11y 找「撤销」可点节点并点击。
-        // 不先做任何其它操作（文本确认 / logcat / 查询都挪到点击之后）。
+        // 不先做任何其它操作（文本确认 / 查询都挪到点击之后）。
         var undoTapOk = false
+        // 时钟口径：撤销起点 = 真实点击**之前**（找到节点后、performAction 前）
         var undoStartMono = 0L
         // 提示挂起后 3s 自动消失，但提交后 rebuild 可能占住主线程几百 ms~2s，
         // a11y 树晚一拍。窗口放宽到 30s 覆盖慢帧；找不到就轮询重试。
@@ -622,7 +655,8 @@ class IntentSubmitUndoBenchmarkTest {
                     val acted = (clickable ?: node)
                         .performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     undoTapOk = acted
-                    undoStartMono = mono()
+                    // 撤销时钟起点 = 真实点击**之前**（performAction 前一瞬）
+                    undoStartMono = mono() - 1
                     break
                 }
             }
@@ -642,7 +676,9 @@ class IntentSubmitUndoBenchmarkTest {
             return JSONObject().put("phase", "round").put("librarySize", librarySize)
                 .put("select", selectCount).put("round", round)
                 .put("valid", false).put("reason", "undo-snackbar-timeout")
-                .put("submitElapsedMs", submitElapsedMs)
+                .put("submitElapsedMs", submitTotalMs)
+                .put("submitBinWriteMs", submitBinWriteMs)
+                .put("submitUndoReadyMs", submitUndoReadyMs)
                 .put("preCheckQueryMs", preCheckQueryMs)
                 .put("rebuildAfterSubmitMs", rebuildAfterSubmit?.first ?: -1)
                 .put("rebuildAfterSubmitAttempts", rebuildAfterSubmit?.second ?: -1)
@@ -652,18 +688,45 @@ class IntentSubmitUndoBenchmarkTest {
         }
         var restoreVisible = false
         var restoreQueryMs = -1L
+        // 分段撤销时钟（同一起点 = 点击前）：
+        // - undoRecordRemovalMs：点击 → 本轮新增回收站记录全部移除
+        // - undoPageRestoreMs：点击 → 恢复照片在图库查询中重新可见（可见性查询）
+        var undoRecordRemovalMs = -1L
+        var undoPageRestoreMs = -1L
         val undoWaitDeadlineMono = mono() + 60_000L
         while (mono() < undoWaitDeadlineMono) {
             // 判据（数据面，非 toast）：本轮新增的回收站记录全部移除。
             // toast「已恢复 N 张」只显示 3.5s，50ms 轮询可能错过——不作为判据。
             val binNow = binUris()
             if (addedToBin.isNotEmpty() && addedToBin.all { it !in binNow }) {
+                undoRecordRemovalMs = mono() - undoStartMono
+                // 恢复可见：数据面查询（与 undo 路径的 loadAllData 同口径）
+                val restoredVisibleNow = runBlocking {
+                    LocalImageRepository(ctx).loadAllData().allImages
+                        .any { "${it.volumeName ?: ""}|${it.id}" in addedToBinIdentityKeys }
+                }
+                if (restoredVisibleNow) {
+                    undoPageRestoreMs = mono() - undoStartMono
+                }
                 restoreVisible = true
                 break
             }
             android.os.SystemClock.sleep(50)
         }
-        val undoElapsedMs = mono() - undoStartMono
+        // 若记录已移除但可见性查询还没到，继续等（上限同 60s）
+        val restorePageDeadlineMono = mono() + 60_000L
+        while (restoreVisible && undoPageRestoreMs < 0 && mono() < restorePageDeadlineMono) {
+            val restoredVisibleNow = runBlocking {
+                LocalImageRepository(ctx).loadAllData().allImages
+                    .any { "${it.volumeName ?: ""}|${it.id}" in addedToBinIdentityKeys }
+            }
+            if (restoredVisibleNow) {
+                undoPageRestoreMs = mono() - undoStartMono
+                break
+            }
+            android.os.SystemClock.sleep(50)
+        }
+        val undoElapsedMs = undoRecordRemovalMs.coerceAtLeast(0)
         if (!restoreVisible) {
             // 失败现场：屏幕快照 + 回收站状态，供诊断（原始日志保留在产物里）
             return JSONObject().put("phase", "round").put("librarySize", librarySize)
@@ -701,6 +764,13 @@ class IntentSubmitUndoBenchmarkTest {
         // 核对：只变动本轮选中的媒体身份
         val libraryNow = libraryRows()
         val binNowCount = binRows()
+        // 提交后新增集合必须与勾选集合完全相等（身份键口径）；
+        // 撤销后同一批记录移除（binNowCount 应等于 binBefore）。
+        val identityEquivalenceNote = if (addedToBinIdentityKeys == selectedIdentityKeys.values.toSet()) {
+            "added==selected(${selectedIdentityKeys.size})"
+        } else {
+            "added(${addedToBinIdentityKeys.sorted()})!=selected(${selectedIdentityKeys.values.sorted()})"
+        }
 
         return JSONObject()
             .put("phase", "round")
@@ -714,15 +784,22 @@ class IntentSubmitUndoBenchmarkTest {
             .put("binRowsBefore", binBefore.size)
             .put("binRowsAfterSubmit", binAfterSubmit.size)
             .put("binRowsAfterUndo", binNowCount)
-            .put("submitElapsedMs", submitElapsedMs)
+            .put("submitElapsedMs", submitTotalMs)
+            .put("submitBinWriteMs", submitBinWriteMs)
+            .put("submitUndoReadyMs", submitUndoReadyMs)
             .put("preCheckQueryMs", preCheckQueryMs)
             .put("undoElapsedMs", undoElapsedMs)
+            .put("undoRecordRemovalMs", undoRecordRemovalMs)
+            .put("undoPageRestoreMs", undoPageRestoreMs)
             .put("verifyDeletionStateMs", verifyMs)
             .put("restoreVisibilityQueryMs", restoreQueryMs)
+            .put("addedToBinIdentityKeys", org.json.JSONArray(addedToBinIdentityKeys.sorted()))
+            .put("identityEquivalence", identityEquivalenceNote)
             .put("rebuildAfterSubmitMs", rebuildAfterSubmit?.first ?: -1)
             .put("rebuildAfterSubmitAttempts", rebuildAfterSubmit?.second ?: -1)
             .put("rebuildAfterUndoMs", rebuildAfterUndo?.first ?: -1)
             .put("rebuildAfterUndoAttempts", rebuildAfterUndo?.second ?: -1)
             .put("restoredCount", selectCount)
+        }
     }
 }

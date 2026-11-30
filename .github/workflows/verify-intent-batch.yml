@@ -250,19 +250,72 @@ jobs:
             test "${RUN_LARGE_BATCH:-}" = "true" && grep -F '[ocr-large-ui-benchmark] ' device-results/stdout-large-ui.txt > device-results/ocr-large-ui-benchmark.txt || true
             # #105 提交/撤销基线（100/1000 图库 × 选 1/10 × 3 轮）：只在显式开启时跑。
             test "${RUN_SUBMIT_UNDO:-}" = "false" -o -z "${RUN_SUBMIT_UNDO:-}" && echo "submit-undo measurement skipped (run_submit_undo != true)" | tee device-results/submit-undo-benchmark.txt || true
+            # 两种图库规模拆成独立 instrumentation 调用：100 张阶段的失败不连带 1000 张
             test "${RUN_SUBMIT_UNDO:-}" = "true" && adb logcat -c || true
-            test "${RUN_SUBMIT_UNDO:-}" = "true" && timeout 3000s adb shell am instrument -w -r -e class com.tabula.v3.IntentSubmitUndoBenchmarkTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-submit-undo.txt 2>&1 || true
-            test "${RUN_SUBMIT_UNDO:-}" = "true" && cat device-results/instrumentation-submit-undo.txt || true
+            test "${RUN_SUBMIT_UNDO:-}" = "true" && timeout 1800s adb shell am instrument -w -r -e class com.tabula.v3.IntentSubmitUndoBenchmarkTest#measuresSubmitAndUndoOn100RowLibrary com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-submit-undo-100.txt 2>&1 || true
+            test "${RUN_SUBMIT_UNDO:-}" = "true" && cat device-results/instrumentation-submit-undo-100.txt || true
+            test "${RUN_SUBMIT_UNDO:-}" = "true" && timeout 2400s adb shell am instrument -w -r -e class com.tabula.v3.IntentSubmitUndoBenchmarkTest#measuresSubmitAndUndoOn1000RowLibrary com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-submit-undo-1000.txt 2>&1 || true
+            test "${RUN_SUBMIT_UNDO:-}" = "true" && cat device-results/instrumentation-submit-undo-1000.txt || true
             test "${RUN_SUBMIT_UNDO:-}" = "true" && adb logcat -d -s System.out > device-results/stdout-submit-undo.txt || true
             test "${RUN_SUBMIT_UNDO:-}" = "true" && adb logcat -d -s SubmitUndoBenchmark > device-results/logcat-submit-undo.txt || true
             test "${RUN_SUBMIT_UNDO:-}" = "true" && adb logcat -d -s IntentBatchBenchmark > device-results/logcat-intent-batch.txt || true
-            test "${RUN_SUBMIT_UNDO:-}" = "true" && grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-submit-undo.txt > device-results/summary-submit-undo.txt || true
-            test "${RUN_SUBMIT_UNDO:-}" = "true" && cat device-results/summary-submit-undo.txt || true
-            test "${RUN_SUBMIT_UNDO:-}" = "true" && grep -Fx 'OK (1 test)' device-results/instrumentation-submit-undo.txt || true
+            test "${RUN_SUBMIT_UNDO:-}" = "true" && grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-submit-undo-100.txt > device-results/summary-submit-undo-100.txt || true
+            test "${RUN_SUBMIT_UNDO:-}" = "true" && grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-submit-undo-1000.txt > device-results/summary-submit-undo-1000.txt || true
+            test "${RUN_SUBMIT_UNDO:-}" = "true" && cat device-results/summary-submit-undo-100.txt device-results/summary-submit-undo-1000.txt || true
+            test "${RUN_SUBMIT_UNDO:-}" = "true" && grep -Fx 'OK (1 test)' device-results/instrumentation-submit-undo-100.txt || true
+            test "${RUN_SUBMIT_UNDO:-}" = "true" && grep -Fx 'OK (1 test)' device-results/instrumentation-submit-undo-1000.txt || true
             test "${RUN_SUBMIT_UNDO:-}" = "true" && grep -F '[submit-undo-benchmark] ' device-results/logcat-submit-undo.txt > device-results/submit-undo-benchmark.txt || true
-            # setup + 2 sizes × fixtures + 2 sizes × 2 selects × 3 rounds = 2+12+2 = 16 行
-            test "${RUN_SUBMIT_UNDO:-}" = "true" && test "$(wc -l < device-results/submit-undo-benchmark.txt)" -eq 16 || true
-            test "${RUN_SUBMIT_UNDO:-}" = "true" && test "$(grep -c '"valid":true' device-results/submit-undo-benchmark.txt)" -eq 12 || true
+            # setup(2) + fixtures(2) + 12 轮 + 无效轮重试 = 至少 16 行；无效轮保留记录
+            test "${RUN_SUBMIT_UNDO:-}" = "true" && test "$(wc -l < device-results/submit-undo-benchmark.txt)" -ge 16 || true
+      - name: Verify submit-undo results
+        if: ${{ always() && env.RUN_SUBMIT_UNDO == 'true' }}
+        run: |
+          # 1) 两次独立 instrumentation 都必须全绿（OK (1 test)）；失败即红
+          grep -Fx 'OK (1 test)' device-results/instrumentation-submit-undo-100.txt
+          grep -Fx 'OK (1 test)' device-results/instrumentation-submit-undo-1000.txt
+          # 2) 完整矩阵 12 轮（100/1000 × 选1/10 × 3）逐组核验：
+          #    每组 (librarySize, select, round) 至少一条 valid:true；
+          #    invalid 行保留但按组报出失败原因计数。
+          python3 - <<'PY'
+          import json, sys
+          from pathlib import Path
+
+          raw = Path("device-results/logcat-submit-undo.txt").read_text(errors="replace")
+          rows = []
+          for line in raw.splitlines():
+              if "SubmitUndoBenchmark: {" not in line:
+                  continue
+              rows.append(json.loads(line.split("SubmitUndoBenchmark: {", 1)[1]))
+
+          rounds = [r for r in rows if r.get("phase") == "round"]
+          groups = {}
+          for r in rounds:
+              key = (r.get("librarySize"), r.get("select"), r.get("round"))
+              groups.setdefault(key, []).append(r)
+
+          expected = {(s, c, k) for s in (100, 1000) for c in (1, 10) for k in (1, 2, 3)}
+          problems = []
+          for group in sorted(expected):
+              attempt_rows = groups.get(group, [])
+              valid = [r for r in attempt_rows if r.get("valid") is True]
+              invalid = [r for r in attempt_rows if r.get("valid") is False]
+              print(f"group {group}: valid={len(valid)} invalid={len(invalid)} "
+                    + " ".join(f"[{r.get('step')}:{r.get('reason')}]" for r in invalid))
+              if not valid:
+                  problems.append(f"group {group}: no valid round")
+          if len(rounds) < 12:
+              problems.append(f"matrix incomplete: {len(rounds)} round rows logged, need >= 12 groups")
+          # 每条 valid 轮必须有提交/撤销双段重建证据（-1 = 缺失，允许但计数）
+          missing_evidence = [
+              r for r in rounds if r.get("valid") is True and
+              (r.get("rebuildAfterSubmitMs", -1) < 0 or r.get("rebuildAfterUndoMs", -1) < 0)
+          ]
+          print(f"valid rounds with missing rebuild evidence: {len(missing_evidence)}")
+          if problems:
+              for p in problems:
+                  print(f"::error::{p}")
+              sys.exit(1)
+          PY
       - name: Verify large-batch results
         if: ${{ always() && env.RUN_LARGE_BATCH == 'true' }}
         run: |
