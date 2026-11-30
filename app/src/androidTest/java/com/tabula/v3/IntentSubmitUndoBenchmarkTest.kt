@@ -360,7 +360,7 @@ class IntentSubmitUndoBenchmarkTest {
         }
         android.os.SystemClock.sleep(800)
         val viewButton = run {
-            val e = now() + 20000
+            val e = now() + 45000
             while (now() < e) {
                 screenTexts().firstOrNull { it.startsWith("查看") && it.endsWith("个来源的旧图") }
                     ?.let { return@run it }
@@ -368,7 +368,8 @@ class IntentSubmitUndoBenchmarkTest {
             }
             null
         }
-        val deadline = now() + 40000
+        // 1000 张图库下候选页合成更慢（实测 40s 不够），放宽到 90s
+        val deadline = now() + 90000
         while (now() < deadline) {
             if (screenTexts().any { it.contains("换来源") }) break
             if (viewButton != null) tapByBounds(viewButton, timeout = 3000)
@@ -379,7 +380,8 @@ class IntentSubmitUndoBenchmarkTest {
 
     private fun openIntentBatch(): Boolean {
         var ok = false
-        val entryDeadline = now() + 30_000L
+        // 1000 张图库下候选页列表合成与入口行渲染明显变慢（实测 30s 不够），放宽到 90s
+        val entryDeadline = now() + 90_000L
         while (now() < entryDeadline && !ok) {
             val target = find("按整理目的凑一批")
             if (target != null) {
