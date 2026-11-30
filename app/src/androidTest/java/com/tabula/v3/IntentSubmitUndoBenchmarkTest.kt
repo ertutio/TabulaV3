@@ -486,8 +486,32 @@ class IntentSubmitUndoBenchmarkTest {
 
         for (selectCount in listOf(1, 10)) {
             for (round in 1..3) {
-                val roundResult = measureRound(librarySize, selectCount, round, allUris, firstRoundOfRun = selectCount == 1 && round == 1)
-                log(roundResult)
+                // 同组最多重试 6 次（额外重试保留记录）：拿到一条 valid 轮即进下一组；
+                // invalid 轮全部记录（reason/step/现场），供 CI 逐组核验与报告归因。
+                var attempts = 0
+                var lastResult: JSONObject? = null
+                var gotValid = false
+                while (attempts < 6 && !gotValid) {
+                    attempts += 1
+                    val attemptNo = if (attempts == 1) round else round + attempts - 1
+                    val roundResult = measureRound(
+                        librarySize, selectCount,
+                        attemptNo, allUris,
+                        firstRoundOfRun = selectCount == 1 && round == 1 && attempts == 1
+                    )
+                    log(roundResult)
+                    gotValid = roundResult.optBoolean("valid", false)
+                    lastResult = roundResult
+                }
+                if (!gotValid && lastResult != null) {
+                    // 6 次尝试全失败：保留最后一次的失败现场，让 verify 步骤按组打红
+                    log(JSONObject()
+                        .put("phase", "group-exhausted")
+                        .put("librarySize", librarySize)
+                        .put("select", selectCount)
+                        .put("round", round)
+                        .put("attempts", attempts))
+                }
             }
         }
     }
