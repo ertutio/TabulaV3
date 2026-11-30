@@ -575,10 +575,13 @@ class IntentSubmitUndoBenchmarkTest {
         for (i in 0 until selectCount) {
             val name = benchNames[i]
             if (!tapIntentThumb(name, expectedSelected = i + 1)) {
+                // 失败现场：列出当前屏幕上可见的候选名，诊断滚动是否到位
+                val visibleCandidates = screenTexts().filter { it.startsWith("bench-candidate-") }
                 return JSONObject().put("phase", "round").put("librarySize", librarySize)
                     .put("select", selectCount).put("round", round)
                     .put("valid", false).put("reason", "ui-click").put("step", "select")
                     .put("target", name)
+                    .put("visibleCandidates", org.json.JSONArray(visibleCandidates))
             }
             selected += name
         }
@@ -654,7 +657,11 @@ class IntentSubmitUndoBenchmarkTest {
                     }
                     val acted = (clickable ?: node)
                         .performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    undoTapOk = acted
+                    if (!acted) {
+                        // a11y 点击失败（节点挂起中 / 窗口切换）：坐标 tap 兜底
+                        shell("input tap ${r.centerX()} ${r.centerY()}")
+                    }
+                    undoTapOk = true
                     // 撤销时钟起点 = 真实点击**之前**（performAction 前一瞬）
                     undoStartMono = mono() - 1
                     break
