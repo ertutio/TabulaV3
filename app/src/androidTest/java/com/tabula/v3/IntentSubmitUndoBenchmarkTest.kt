@@ -176,7 +176,7 @@ class IntentSubmitUndoBenchmarkTest {
             if (screenTexts().any { it.contains(fragment) }) return
             android.os.SystemClock.sleep(250)
         }
-        error("waitForTextContaining timeout: $fragment （屏幕：$screenTexts）")
+        error("waitForTextContaining timeout: $fragment （屏幕：${screenTexts()}）")
     }
 
     private fun find(target: String): AccessibilityNodeInfo? {
@@ -510,8 +510,8 @@ class IntentSubmitUndoBenchmarkTest {
         val undoStartMono = mono()
         var restoreVisible = false
         var restoreQueryMs = -1L
-        val undoDeadlineMono = mono() + 60_000L
-        while (mono() < undoDeadlineMono) {
+        val undoWaitDeadlineMono = mono() + 60_000L
+        while (mono() < undoWaitDeadlineMono) {
             // 判据：回收站记录移除 + 恢复 toast
             val binNow = binUris()
             if (addedToBin.all { it !in binNow } &&
