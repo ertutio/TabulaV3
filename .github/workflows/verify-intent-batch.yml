@@ -5,14 +5,20 @@ on:
     branches:
       - feature/intent-batch-ocr-2026-11-25
       - feature/intent-opencode-go-2026-11-25
+      - perf/ocr-large-batch-baseline
   workflow_dispatch:
+    inputs:
+      run_large_batch:
+        description: 'Run #105 large-batch OCR measurements (96 + 410 fixtures); default off'
+        required: false
+        default: 'false'
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: intent-batch-${{ github.ref }}
+  group: intent-batch-${{ github.ref }}-${{ github.event.inputs.run_large_batch == 'true' && 'large' || 'regular' }}
   cancel-in-progress: true
 
 jobs:
@@ -136,7 +142,9 @@ jobs:
   device:
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 70
+    env:
+      RUN_LARGE_BATCH: ${{ github.event.inputs.run_large_batch || 'false' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -206,6 +214,44 @@ jobs:
             grep -Fx 'OK (11 tests)' device-results/instrumentation-page.txt
             grep -F '[ocr-ui-benchmark] ' device-results/stdout-page.txt > device-results/ocr-ui-benchmark.txt
             test "$(wc -l < device-results/ocr-ui-benchmark.txt)" -eq 2
+            # #105 大批量 OCR 基线（96 张夹具 + 410 张容量边界）：只在显式开启时跑。
+            # runner 对每行 script 单独起 /usr/bin/sh -c → 行间变量不共享，
+            # 因此每行都直接读 job env 的 RUN_LARGE_BATCH（push 触发时为 false）。
+            test "${RUN_LARGE_BATCH:-}" = "false" -o -z "${RUN_LARGE_BATCH:-}" && echo "large-batch measurement skipped (run_large_batch != true)" | tee device-results/ocr-large-benchmark.txt device-results/ocr-large-ui-benchmark.txt || true
+            test "${RUN_LARGE_BATCH:-}" = "true" && adb logcat -c || true
+            test "${RUN_LARGE_BATCH:-}" = "true" && timeout 2400s adb shell am instrument -w -r -e class com.tabula.v3.IntentLargeBatchOcrBenchmarkTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-large.txt 2>&1 || true
+            test "${RUN_LARGE_BATCH:-}" = "true" && cat device-results/instrumentation-large.txt || true
+            test "${RUN_LARGE_BATCH:-}" = "true" && adb logcat -d -s System.out > device-results/stdout-large.txt || true
+            test "${RUN_LARGE_BATCH:-}" = "true" && grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-large.txt > device-results/summary-large.txt || true
+            test "${RUN_LARGE_BATCH:-}" = "true" && cat device-results/summary-large.txt || true
+            test "${RUN_LARGE_BATCH:-}" = "true" && grep -F '[ocr-large-benchmark] ' device-results/stdout-large.txt > device-results/ocr-large-benchmark.txt || true
+            # 实际入口的首张可操作时间（同 96 张夹具）：页面时钟 vs 分析器时钟
+            test "${RUN_LARGE_BATCH:-}" = "true" && adb logcat -c || true
+            test "${RUN_LARGE_BATCH:-}" = "true" && timeout 1800s adb shell am instrument -w -r -e class com.tabula.v3.IntentLargeBatchEntryUiTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-large-ui.txt 2>&1 || true
+            test "${RUN_LARGE_BATCH:-}" = "true" && cat device-results/instrumentation-large-ui.txt || true
+            test "${RUN_LARGE_BATCH:-}" = "true" && adb logcat -d -s System.out > device-results/stdout-large-ui.txt || true
+            test "${RUN_LARGE_BATCH:-}" = "true" && grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-large-ui.txt > device-results/summary-large-ui.txt || true
+            test "${RUN_LARGE_BATCH:-}" = "true" && cat device-results/summary-large-ui.txt || true
+            test "${RUN_LARGE_BATCH:-}" = "true" && grep -F '[ocr-large-ui-benchmark] ' device-results/stdout-large-ui.txt > device-results/ocr-large-ui-benchmark.txt || true
+      - name: Verify large-batch results
+        if: ${{ always() && env.RUN_LARGE_BATCH == 'true' }}
+        run: |
+          grep -Fx 'OK (2 tests)' device-results/instrumentation-large.txt
+          grep -Fx 'OK (1 test)' device-results/instrumentation-large-ui.txt
+          test "$(wc -l < device-results/ocr-large-benchmark.txt)" -eq 9
+          test "$(grep -c 'capacity-inventory' device-results/ocr-large-benchmark.txt)" -eq 1
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          prefix = "[ocr-large-ui-benchmark] "
+          rows = [json.loads(line.split(prefix, 1)[1]) for line in
+                  Path("device-results/ocr-large-ui-benchmark.txt").read_text().splitlines()]
+          assert [row["phase"] for row in rows] == ["setup", "measure", "measure"], rows
+          assert [row["cacheState"] for row in rows[1:]] == ["cold", "warm"], rows
+          for row in rows[1:]:
+              assert row["pageElapsedMs"] > 0 and row["analyzerMs"] >= 0, row
+          PY
       - name: Summarise
         if: always()
         run: |
@@ -228,6 +274,11 @@ jobs:
             echo "### Page flow"
             echo '```'
             cat device-results/summary-page.txt 2>/dev/null || echo "no page flow output"
+            echo '```'
+            echo ""
+            echo "### OCR large batch (#105)"
+            echo '```'
+            cat device-results/ocr-large-benchmark.txt 2>/dev/null || echo "no large batch output"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

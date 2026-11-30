@@ -1248,6 +1248,14 @@ fun TabulaApp(
                 if (analysis.stale || intentBatchGeneration.get() != generationAtStart) {
                     return@launch
                 }
+                if (BuildConfig.DEBUG) {
+                    Log.i(
+                        "IntentBatchBenchmark",
+                        "finished=${android.os.SystemClock.elapsedRealtime()} " +
+                            "analyzerMs=${analysis.elapsedMillis} attempts=${analysis.ocrAttemptCount} " +
+                            "hits=${analysis.usedCacheCount}"
+                    )
+                }
                 intentBatch = analysis.batch
                 intentBatchEngineNote = analysis.engineNote
                 intentBatchSelectedKeys = intentBatchSelectedKeys.intersect(
