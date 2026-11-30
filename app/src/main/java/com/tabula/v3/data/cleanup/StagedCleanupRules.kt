@@ -157,24 +157,8 @@ object StagedCleanupRules {
      *
      * 排序：推荐项在前，其次照片多的在前，同数量按路径升序，跨设备稳定。
      */
-    fun availableSources(allImages: List<ImageFile>): List<StagedCleanupSource> {
-        val buckets = linkedMapOf<StagedSourceKey, MutableList<ImageFile>>()
-        allImages.forEach { image ->
-            val key = stagedSourceKeyOf(image) ?: return@forEach
-            buckets.getOrPut(normalize(key)) { mutableListOf() }.add(image)
-        }
-        return summarizeSources(buckets.values.flatten(), buckets.keys.toList())
-            .map { source ->
-                source.copy(
-                    isRecommended = isStagedSourcePath(source.key.relativePath)
-                )
-            }
-            .sortedWith(
-                compareByDescending<StagedCleanupSource> { it.isRecommended }
-                    .thenByDescending { it.imageCount }
-                    .thenBy { it.key.relativePath }
-            )
-    }
+    fun availableSources(allImages: List<ImageFile>): List<StagedCleanupSource> =
+        summarizeSources(allImages, recommendStagedPaths = true)
 
     /** 首次进入时默认勾选的来源：只勾推荐项。 */
     fun defaultSelectedSourceKeys(sources: List<StagedCleanupSource>, limit: Int = 3): Set<String> =
@@ -246,40 +230,46 @@ object StagedCleanupRules {
             .toSortedMap(reverseOrder())
             .map { (day, rows) -> StagedCleanupDayGroup(day, rows.sortedWith(IMAGE_ORDER)) }
 
-    private fun summarizeSources(
-        matched: List<ImageFile>,
-        declared: List<StagedSourceKey>
-    ): List<StagedCleanupSource> {
-        // 归一键只用于匹配与去重；显示名一律取用户设备上的**原始**大小写
-        // （"Screenshots" 而不是 "screenshots"），否则界面文案会被归一过程改写。
-        // 先收 matched 行的原始键，再补 declare 里没出现的（计数为 0 的来源），
-        // 这样已归一的小写键不会反过来覆盖真实路径。
-        val originalByNormalized = linkedMapOf<StagedSourceKey, StagedSourceKey>()
-        matched.mapNotNull { stagedSourceKeyOf(it) }.forEach { raw ->
-            originalByNormalized.putIfAbsent(normalize(raw), raw)
-        }
-        declared.forEach { raw -> originalByNormalized.putIfAbsent(normalize(raw), raw) }
+    private class SourceSummary(val original: StagedSourceKey) {
+        var count = 0
+        var oldestAddedAt = 0L
 
-        val countsByNormalized = matched
-            .mapNotNull { row -> stagedSourceKeyOf(row)?.let { normalize(it) } }
-            .groupingBy { it }
-            .eachCount()
-        val oldestByNormalized = matched
-            .mapNotNull { row ->
-                val key = stagedSourceKeyOf(row)?.let { normalize(it) } ?: return@mapNotNull null
-                if (row.dateAdded > 0L) key to row.dateAdded else null
+        fun add(dateAdded: Long) {
+            count++
+            if (dateAdded > 0 && (oldestAddedAt == 0L || dateAdded < oldestAddedAt)) {
+                oldestAddedAt = dateAdded
             }
-            .groupBy({ it.first }, { it.second })
-            .mapValues { (_, stamps) -> stamps.min() }
+        }
+    }
 
-        return originalByNormalized.map { (normalized, original) ->
+    private fun summarizeSources(
+        images: List<ImageFile>,
+        declared: List<StagedSourceKey> = emptyList(),
+        recommendStagedPaths: Boolean = false
+    ): List<StagedCleanupSource> {
+        // Match on normalized keys while retaining the first original path for display.
+        val summaries = linkedMapOf<StagedSourceKey, SourceSummary>()
+        images.forEach { image ->
+            val original = stagedSourceKeyOf(image) ?: return@forEach
+            summaries.getOrPut(normalize(original)) { SourceSummary(original) }.add(image.dateAdded)
+        }
+        declared.forEach { original ->
+            summaries.getOrPut(normalize(original)) { SourceSummary(original) }
+        }
+
+        return summaries.map { (key, summary) ->
             StagedCleanupSource(
-                key = normalized,
-                displayName = displayNameOf(original),
-                imageCount = countsByNormalized[normalized] ?: 0,
-                oldestAddedAt = oldestByNormalized[normalized] ?: 0L
+                key = key,
+                displayName = displayNameOf(summary.original),
+                imageCount = summary.count,
+                oldestAddedAt = summary.oldestAddedAt,
+                isRecommended = recommendStagedPaths && isStagedSourcePath(key.relativePath)
             )
-        }.sortedWith(compareByDescending<StagedCleanupSource> { it.imageCount }.thenBy { it.key.relativePath })
+        }.sortedWith(
+            compareByDescending<StagedCleanupSource> { it.isRecommended }
+                .thenByDescending { it.imageCount }
+                .thenBy { it.key.relativePath }
+        )
     }
 
     /** 来源显示名：路径末段；末段为空时回退整条路径，再空回退卷名。 */
