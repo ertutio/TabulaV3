@@ -1,0 +1,575 @@
+package com.tabula.v3
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.net.Uri
+import android.provider.MediaStore
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.tabula.v3.data.preferences.AppPreferences
+import com.tabula.v3.data.repository.LocalImageRepository
+import com.tabula.v3.data.repository.RecycleBinManager
+import java.util.Locale
+import java.util.UUID
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * #105 批量移入回收站与撤销性能基线（真实页面路径，云端 API 36 模拟器）。
+ *
+ * 测两条路径，各按 {100, 1000} 图库规模 × {选 1 张, 选 10 张} × 3 轮：
+ * - **提交**：凑一批勾选 → 点「移入回收站」→ 撤销提示可操作。单列提交前
+ *   `loadAllData()` 复核查询耗时（勾选时页面上是同一个查询，提交走
+ *   [com.tabula.v3.MainActivity] IntentCommitGuard 前置的 loadAllData + loadRecycleBin）。
+ * - **撤销**：点「撤销」→ 所选照片恢复可见 + 对应回收站记录移除。单列
+ *   删除状态核验（`verifyDeletionState` 逐 URI 探针）与恢复可见性查询
+ *   （undo 路径的 loadAllData），以及提交后自动重建 OCR 批次的一段
+ *   （`IntentBatchBenchmark` logcat 行，勾选时已有：finished/analyzerMs/attempts/hits）。
+ *
+ * 计时全部用单调时钟 `SystemClock.elapsedRealtime()`；页面时刻与内部时刻
+ * 都落 `[submit-undo-benchmark]` JSON 行（DEBUG-only Log.i，release 无输出）。
+ * 判定复用 IntentBatchPageFlowTest 同款 UI 定位纪律（叠加页：只点有可点祖先
+ * 的列表行缩略图；页头副标题作进页判据）。
+ *
+ * 夹具：合成优惠截图（可被 OCR 读出文字）。规模 N = 选区背景图（N-1 张，
+ * 放进**未选来源** `DCIM/BulkB/`，使 OCR 候选范围恒为 Bench 来源的固定
+ * 12 张）+ 选中来源 12 张复用凑一批固定样图构成。这样 100/1000 两规模的
+ * 候选集、勾选路径与提交/撤销链完全一致，唯一变量是 MediaStore 行数。
+ *
+ * 无效轮（不计入中位数，原始日志保留）：
+ * - UI 点击失效（点了缩略图/按钮但屏幕状态未变化）→ `valid=false, reason=ui-click`;
+ * - 卷未就绪（`Environment.getExternalStorageState` 非 MOUNTED）→ `reason=volume`;
+ * - 设备断连 → instrumentation 直接失败，Actions 保留原始日志。
+ */
+@RunWith(AndroidJUnit4::class)
+class IntentSubmitUndoBenchmarkTest {
+
+    private val ins = InstrumentationRegistry.getInstrumentation()
+    private val ctx = ins.targetContext
+    private val inserted = mutableListOf<Uri>()
+    private val prefs = AppPreferences(ctx)
+
+    /** 候选来源：固定 12 张合成优惠截图（与 IntentLargeBatchEntryUiTest 同源）。 */
+    private val candidatePath = "DCIM/SubmitBench/"
+    /** 未选背景来源：N-1 张背景图，撑大图库但不进候选。 */
+    private val backgroundPath = "DCIM/BulkB/"
+
+    private val benchNames = (1..12).map { "bench-candidate-%02d.png".format(Locale.US, it) }
+
+    @Before
+    fun setUp() {
+        prefs.hasCompletedOnboarding = true
+        prefs.hasAcknowledgedDisclaimer = true
+        prefs.hasStagedCleanupSourceChoice = false
+        prefs.stagedCleanupSourceKeys = emptySet()
+        runBlocking { runCatching { RecycleBinManager.getInstance(ctx).clearRecycleBin() } }
+    }
+
+    @After
+    fun cleanUp() {
+        runBlocking { runCatching { RecycleBinManager.getInstance(ctx).clearRecycleBin() } }
+        inserted.forEach { runCatching { ctx.contentResolver.delete(it, null, null) } }
+        inserted.clear()
+    }
+
+    // ---------- 夹具 ----------
+
+    private fun drawCoupon(name: String): Bitmap {
+        val bitmap = Bitmap.createBitmap(720, 1280, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(Color.WHITE)
+        val paint = Paint().apply { color = Color.BLACK; textSize = 46f; typeface = Typeface.DEFAULT_BOLD }
+        canvas.drawText("满199减30", 60f, 200f, paint)
+        canvas.drawText("仅剩2天", 60f, 280f, paint)
+        val deadlinePaint = Paint().apply { color = Color.BLACK; textSize = 30f; typeface = Typeface.DEFAULT_BOLD }
+        canvas.drawText("活动已于 2026-11-10 23:59 结束", 60f, 380f, deadlinePaint)
+        return bitmap
+    }
+
+    /** 插入一张合成截图；daysAgo 决定是否进「超过 7 天」分组。 */
+    private fun insertScreenshot(name: String, path: String, daysAgo: Long): Uri {
+        val bitmap = drawCoupon(name)
+        val uri = requireNotNull(
+            ctx.contentResolver.insert(
+                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+                ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, path)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+            )
+        )
+        inserted += uri
+        ctx.contentResolver.openOutputStream(uri)!!.use { out ->
+            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+        }
+        val old = System.currentTimeMillis() / 1000 - daysAgo * 86_400L
+        check(
+            ctx.contentResolver.update(
+                uri,
+                ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    put(MediaStore.MediaColumns.DATE_ADDED, old)
+                    put(MediaStore.MediaColumns.DATE_MODIFIED, old)
+                },
+                null, null
+            ) == 1
+        )
+        bitmap.recycle()
+        return uri
+    }
+
+    private fun waitAllIndexed(uris: Collection<Uri>, timeoutMs: Long = 240_000): Int {
+        val uriSet = uris.toSet()
+        val deadline = android.os.SystemClock.elapsedRealtime() + timeoutMs
+        while (android.os.SystemClock.elapsedRealtime() < deadline) {
+            val found = runBlocking {
+                LocalImageRepository(ctx).loadAllData().allImages.count { it.uri in uriSet }
+            }
+            if (found == uriSet.size) return found
+            android.os.SystemClock.sleep(1000)
+        }
+        return runBlocking {
+            LocalImageRepository(ctx).loadAllData().allImages.count { it.uri in uriSet }
+        }
+    }
+
+    // ---------- UI 辅助（与 IntentBatchPageFlowTest 同款定位纪律） ----------
+
+    private fun now() = android.os.SystemClock.uptimeMillis()
+    private fun mono() = android.os.SystemClock.elapsedRealtime()
+
+    private fun shell(cmd: String): String =
+        ins.uiAutomation.executeShellCommand(cmd).use { p ->
+            java.io.FileInputStream(p.fileDescriptor).use { it.readBytes().toString(Charsets.UTF_8) }
+        }
+
+    private fun screenTexts(): Set<String> {
+        val root = ins.uiAutomation.rootInActiveWindow ?: return emptySet()
+        val out = mutableSetOf<String>()
+        fun walk(n: AccessibilityNodeInfo?, depth: Int) {
+            if (n == null || depth > 30) return
+            n.text?.toString()?.takeIf { it.isNotBlank() }?.let { out += it }
+            n.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { out += it }
+            for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+        }
+        walk(root, 0)
+        return out
+    }
+
+    private fun waitForTextContaining(fragment: String, timeout: Long = 30000) {
+        val end = now() + timeout
+        while (now() < end) {
+            if (screenTexts().any { it.contains(fragment) }) return
+            android.os.SystemClock.sleep(250)
+        }
+        error("waitForTextContaining timeout: $fragment （屏幕：$screenTexts）")
+    }
+
+    private fun find(target: String): AccessibilityNodeInfo? {
+        val root = ins.uiAutomation.rootInActiveWindow ?: return null
+        var hit: AccessibilityNodeInfo? = null
+        fun walk(n: AccessibilityNodeInfo?, depth: Int) {
+            if (n == null || hit != null || depth > 30) return
+            if (n.text?.toString() == target || n.contentDescription?.toString() == target) {
+                hit = n; return
+            }
+            for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+        }
+        walk(root, 0)
+        var node = hit
+        var hops = 0
+        while (node != null && hops < 5) {
+            if (node.isClickable) return node
+            node = node.parent; hops++
+        }
+        return hit
+    }
+
+    private fun tapByBounds(target: String, timeout: Long = 20000): Boolean {
+        val end = now() + timeout
+        while (now() < end) {
+            val hit = find(target)
+            hit?.let { node ->
+                val r = android.graphics.Rect(); node.getBoundsInScreen(r)
+                if (r.width() > 0 && r.height() > 0) {
+                    shell("input tap ${r.centerX()} ${r.centerY()}")
+                    android.os.SystemClock.sleep(900)
+                    return true
+                }
+            }
+            android.os.SystemClock.sleep(250)
+        }
+        return false
+    }
+
+    /** 只认「凑一批列表行」里的缩略图（有可点祖先、行高小于半屏）。 */
+    private fun intentListThumbNodes(fileName: String): List<Pair<AccessibilityNodeInfo, AccessibilityNodeInfo>> {
+        val root = ins.uiAutomation.rootInActiveWindow ?: return emptyList()
+        val out = mutableListOf<Pair<AccessibilityNodeInfo, AccessibilityNodeInfo>>()
+        fun walk(n: AccessibilityNodeInfo?, depth: Int) {
+            if (n == null || depth > 40) return
+            if (n.contentDescription?.toString() == fileName) {
+                var cur = n.parent
+                var hops = 0
+                while (cur != null && hops < 6) {
+                    if (cur.isClickable) {
+                        val r = android.graphics.Rect(); cur.getBoundsInScreen(r)
+                        if (r.height() in 1..(ctx.resources.displayMetrics.heightPixels / 2)) out += n to cur
+                        break
+                    }
+                    cur = cur.parent; hops++
+                }
+            }
+            for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+        }
+        walk(root, 0)
+        return out
+    }
+
+    private fun tapIntentThumb(fileName: String, expectedSelected: Int, timeoutMs: Long = 20000): Boolean {
+        val end = now() + timeoutMs
+        while (now() < end) {
+            val nodes = intentListThumbNodes(fileName)
+            if (nodes.isNotEmpty()) {
+                val (thumbnail, _) = nodes.first()
+                val r = android.graphics.Rect().also(thumbnail::getBoundsInScreen)
+                if (!r.isEmpty) {
+                    shell("input tap ${r.centerX()} ${r.centerY()}")
+                    android.os.SystemClock.sleep(400)
+                    if (waitForSelectedCount(expectedSelected, timeoutMs = 2500)) return true
+                }
+            }
+            android.os.SystemClock.sleep(250)
+        }
+        return false
+    }
+
+    private fun waitForSelectedCount(expected: Int, timeoutMs: Long): Boolean {
+        val deadline = now() + timeoutMs
+        while (now() < deadline) {
+            val label = screenTexts().firstOrNull { Regex("^已选 \\d+ 张$").matches(it) }
+            if (label == "已选 $expected 张") return true
+            android.os.SystemClock.sleep(200)
+        }
+        return false
+    }
+
+    private data class SubmitButton(val node: AccessibilityNodeInfo, val clickable: AccessibilityNodeInfo?, val enabled: Boolean)
+
+    private fun submitButtonState(): SubmitButton? {
+        // 底部按钮在未选中/选中时文案不同：同时认两种，读 isEnabled 而非文案。
+        for (label in listOf("移入回收站", "先勾选再处理", "选 0 张")) {
+            val node = find(label) ?: continue
+            var clickable: AccessibilityNodeInfo? = null
+            var cur: AccessibilityNodeInfo? = node
+            var hops = 0
+            while (cur != null && hops < 6) {
+                if (cur.isClickable) { clickable = cur; break }
+                cur = cur.parent; hops++
+            }
+            return SubmitButton(node, clickable, node.isEnabled)
+        }
+        return null
+    }
+
+    private fun waitForEnabledSubmit(timeoutMs: Long = 20000): SubmitButton? {
+        val end = now() + timeoutMs
+        while (now() < end) {
+            val state = submitButtonState()
+            if (state != null && state.enabled && state.clickable != null) return state
+            android.os.SystemClock.sleep(250)
+        }
+        return null
+    }
+
+    private fun startApp() {
+        val intent = android.content.Intent(ctx, MainActivity::class.java)
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        ins.startActivitySync(intent)
+        waitForTextContaining("回收站", timeout = 45000)
+        android.os.SystemClock.sleep(2000)
+    }
+
+    private fun openStagedCleanupCandidates() {
+        waitForTextContaining("设置")
+        tapByBounds("设置")
+        android.os.SystemClock.sleep(800)
+        waitForTextContaining("暂存清理")
+        tapByBounds("暂存清理")
+        val end = now() + 20000
+        while (now() < end) {
+            if (find("外观") == null && find("暂存清理") == null) break
+            android.os.SystemClock.sleep(250)
+        }
+        android.os.SystemClock.sleep(800)
+        val viewButton = run {
+            val e = now() + 20000
+            while (now() < e) {
+                screenTexts().firstOrNull { it.startsWith("查看") && it.endsWith("个来源的旧图") }
+                    ?.let { return@run it }
+                android.os.SystemClock.sleep(250)
+            }
+            null
+        }
+        val deadline = now() + 40000
+        while (now() < deadline) {
+            if (screenTexts().any { it.contains("换来源") }) break
+            if (viewButton != null) tapByBounds(viewButton, timeout = 3000)
+            android.os.SystemClock.sleep(1200)
+        }
+        assertTrue("必须进入暂存清理候选页", screenTexts().any { it.contains("换来源") })
+    }
+
+    private fun openIntentBatch(): Boolean {
+        var ok = false
+        val entryDeadline = now() + 30_000L
+        while (now() < entryDeadline && !ok) {
+            val target = find("按整理目的凑一批")
+            if (target != null) {
+                val b = android.graphics.Rect().also { target.getBoundsInScreen(it) }
+                if (!b.isEmpty) {
+                    shell("input tap ${b.centerX()} ${b.centerY()}")
+                    android.os.SystemClock.sleep(1200)
+                }
+            } else {
+                android.os.SystemClock.sleep(400)
+            }
+            ok = screenTexts().any { it.contains("只排序，处理由你确认") }
+        }
+        return ok
+    }
+
+    // ---------- 记录 ----------
+
+    private fun log(line: JSONObject) = android.util.Log.i("SubmitUndoBenchmark", line.toString())
+
+    private fun libraryRows(): Int = runBlocking { LocalImageRepository(ctx).loadAllData().allImages.size }
+    private fun binRows(): Int = runBlocking { RecycleBinManager.getInstance(ctx).loadRecycleBin().size }
+    private fun binUris(): Set<Uri> = runBlocking { RecycleBinManager.getInstance(ctx).loadRecycleBin().map { it.uri }.toSet() }
+
+    /** 从 logcat 里拉最近一条 IntentBatchBenchmark finished= 行（重建 OCR 批次耗时）。 */
+    private fun latestRebuild(): Pair<Long, Int>? {
+        val raw = shell("logcat -d -s IntentBatchBenchmark:I *:S")
+        val lines = raw.split('\n').filter { "finished=" in it }
+        val last = lines.lastOrNull() ?: return null
+        val ms = Regex("analyzerMs=(\\d+)").find(last)?.groupValues?.get(1)?.toLong()
+        val attempts = Regex("attempts=(\\d+)").find(last)?.groupValues?.get(1)?.toInt()
+        return if (ms != null) ms to (attempts ?: -1) else null
+    }
+
+    // ---------- 主测试 ----------
+
+    @Test
+    fun measuresSubmitAndUndoAcrossLibrarySizes() {
+        val runId = UUID.randomUUID().toString().take(8)
+        log(JSONObject().put("phase", "setup").put("runId", runId)
+            .put("clock", "elapsedRealtime").put("deviceModel", android.os.Build.MODEL))
+
+        val sizes = listOf(100, 1000)
+        for (librarySize in sizes) {
+            val backgroundCount = librarySize - 12
+            // 每种规模独立建夹具：先清掉上一规模的（含回收站），再插入。
+            runBlocking { runCatching { RecycleBinManager.getInstance(ctx).clearRecycleBin() } }
+            inserted.forEach { runCatching { ctx.contentResolver.delete(it, null, null) } }
+            inserted.clear()
+
+            val candidateUris = benchNames.mapIndexed { i, name ->
+                // 日期交错：保证推荐排序确定且覆盖「超过 7 天」分组
+                insertScreenshot(name, candidatePath, daysAgo = 9L + i)
+            }
+            val backgroundUris = (0 until backgroundCount).map { i ->
+                insertScreenshot(
+                    String.format(Locale.US, "bulk-b-%05d.png", i), backgroundPath,
+                    daysAgo = 40L + (i % 300)
+                )
+            }
+            val allUris = candidateUris + backgroundUris
+            val indexed = waitAllIndexed(allUris)
+            log(JSONObject().put("phase", "fixtures").put("librarySize", librarySize)
+                .put("background", backgroundCount).put("indexedRows", indexed)
+                .put("expectedRows", allUris.size))
+            assertEquals("夹具必须全部可查询", allUris.size, indexed)
+            assertEquals("实际图库行数必须等于夹具数", librarySize, libraryRows())
+
+            prefs.hasStagedCleanupSourceChoice = true
+            prefs.stagedCleanupSourceKeys = setOf(
+                "external_primary|${candidatePath.trimEnd('/').lowercase()}"
+            )
+
+            for (selectCount in listOf(1, 10)) {
+                for (round in 1..3) {
+                    val roundResult = measureRound(librarySize, selectCount, round, allUris)
+                    log(roundResult)
+                }
+            }
+        }
+    }
+
+    private fun measureRound(librarySize: Int, selectCount: Int, round: Int, allUris: List<Uri>): JSONObject {
+        val bin = RecycleBinManager.getInstance(ctx)
+        runBlocking { runCatching { bin.clearRecycleBin() } }
+        val binBefore = binUris()
+
+        startApp()
+        // 卷未就绪检查
+        val volumeState = android.os.Environment.getExternalStorageState()
+        if (volumeState != android.os.Environment.MEDIA_MOUNTED) {
+            return JSONObject().put("phase", "round").put("librarySize", librarySize)
+                .put("select", selectCount).put("round", round)
+                .put("valid", false).put("reason", "volume").put("volumeState", volumeState)
+        }
+
+        openStagedCleanupCandidates()
+        val entered = openIntentBatch()
+        if (!entered) {
+            return JSONObject().put("phase", "round").put("librarySize", librarySize)
+                .put("select", selectCount).put("round", round)
+                .put("valid", false).put("reason", "ui-click").put("step", "open-intent-batch")
+        }
+        waitForTextContaining("本地识别", timeout = 180_000)
+        // 等 OCR 批次完成（候选 12 张固定，规模无关）
+        var settled = false
+        val settleDeadline = now() + 180_000L
+        while (now() < settleDeadline) {
+            if (screenTexts().any { it.contains("本轮：推荐") || it.contains("没有找到足够明确的候选") }) {
+                settled = true; break
+            }
+            android.os.SystemClock.sleep(250)
+        }
+        if (!settled) {
+            return JSONObject().put("phase", "round").put("librarySize", librarySize)
+                .put("select", selectCount).put("round", round)
+                .put("valid", false).put("reason", "ui-click").put("step", "analysis-settle")
+        }
+
+        // ---- 勾选 selectCount 张 ----
+        val selected = mutableListOf<String>()
+        for (i in 0 until selectCount) {
+            val name = benchNames[i]
+            if (!tapIntentThumb(name, expectedSelected = i + 1)) {
+                return JSONObject().put("phase", "round").put("librarySize", librarySize)
+                    .put("select", selectCount).put("round", round)
+                    .put("valid", false).put("reason", "ui-click").put("step", "select")
+                    .put("target", name)
+            }
+            selected += name
+        }
+        val submit = waitForEnabledSubmit()
+        if (submit == null) {
+            return JSONObject().put("phase", "round").put("librarySize", librarySize)
+                .put("select", selectCount).put("round", round)
+                .put("valid", false).put("reason", "ui-click").put("step", "submit-enabled")
+        }
+
+        // ---- 提交：点「移入回收站」→ 撤销提示可操作 ----
+        val submitStartMono = mono()
+        submit.clickable!!.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        var undoVisible = false
+        val undoDeadlineMono = mono() + 60_000L
+        while (mono() < undoDeadlineMono) {
+            if (screenTexts().any { it.contains("已移入回收站 $selectCount 张") }) {
+                undoVisible = true; break
+            }
+            android.os.SystemClock.sleep(50)
+        }
+        val submitElapsedMs = mono() - submitStartMono
+        if (!undoVisible) {
+            return JSONObject().put("phase", "round").put("librarySize", librarySize)
+                .put("select", selectCount).put("round", round)
+                .put("valid", false).put("reason", "ui-click").put("step", "undo-snackbar")
+        }
+        // 单独测提交前复核查询（loadAllData + loadRecycleBin）：
+        // 此时主线程空闲（提示已挂），后台跑一次同口径查询计时。
+        val preCheckQueryMs = runBlocking {
+            val t0 = mono()
+            LocalImageRepository(ctx).loadAllData()
+            RecycleBinManager.getInstance(ctx).loadRecycleBin()
+            mono() - t0
+        }
+        val binAfterSubmit = binUris()
+        val addedToBin = binAfterSubmit - binBefore
+        // 提交后自动重建 OCR 批次（rebuildIntentBatch）：取最近一条 benchmark 行
+        val rebuild = latestRebuild()
+
+        // ---- 撤销：点「撤销」→ 恢复可见 + 回收站记录移除 ----
+        assertTrue("撤销按钮必须存在", tapByBounds("撤销", timeout = 5000))
+        val undoStartMono = mono()
+        var restoreVisible = false
+        var restoreQueryMs = -1L
+        val undoDeadlineMono = mono() + 60_000L
+        while (mono() < undoDeadlineMono) {
+            // 判据：回收站记录移除 + 恢复 toast
+            val binNow = binUris()
+            if (addedToBin.all { it !in binNow } &&
+                screenTexts().any { it.contains("已恢复 $selectCount 张") }
+            ) {
+                restoreVisible = true
+                break
+            }
+            android.os.SystemClock.sleep(50)
+        }
+        val undoElapsedMs = mono() - undoStartMono
+        if (!restoreVisible) {
+            return JSONObject().put("phase", "round").put("librarySize", librarySize)
+                .put("select", selectCount).put("round", round)
+                .put("valid", false).put("reason", "ui-click").put("step", "undo-restore")
+        }
+        // 恢复可见性查询（undo 路径里的 loadAllData associateBy）：单独计时一次同口径
+        restoreQueryMs = runBlocking {
+            val t0 = mono()
+            LocalImageRepository(ctx).loadAllData().allImages.associateBy { "${it.volumeName ?: ""}|${it.id}" }
+            mono() - t0
+        }
+        // 删除状态核验（undo 路径里 verifyDeletionState 逐 URI 探针）：单独计时同口径。
+        // 口径 = 撤销时实际核验的选中张（每 URI 一次 MediaStore 点查），不是全库。
+        val verifyMs = runBlocking {
+            val uris = binAfterSubmit.intersect(allUris.toSet()).toList()
+            val t0 = mono()
+            com.tabula.v3.data.repository.FileOperationManager(ctx).verifyDeletionState(uris)
+            mono() - t0
+        }
+        // 恢复后 OCR 批次重建（recomputeStagedCleanupSelection + rebuildIntentBatch）
+        val rebuildAfterUndo = latestRebuild()
+        // 核对：只变动本轮选中的媒体身份
+        val libraryNow = libraryRows()
+        val binNowCount = binRows()
+
+        return JSONObject()
+            .put("phase", "round")
+            .put("librarySize", librarySize)
+            .put("select", selectCount)
+            .put("round", round)
+            .put("valid", true)
+            .put("libraryRows", libraryNow)
+            .put("selectedCount", selectCount)
+            .put("selectedNames", org.json.JSONArray(selected))
+            .put("binRowsBefore", binBefore.size)
+            .put("binRowsAfterSubmit", binAfterSubmit.size)
+            .put("binRowsAfterUndo", binNowCount)
+            .put("submitElapsedMs", submitElapsedMs)
+            .put("preCheckQueryMs", preCheckQueryMs)
+            .put("undoElapsedMs", undoElapsedMs)
+            .put("verifyDeletionStateMs", verifyMs)
+            .put("restoreVisibilityQueryMs", restoreQueryMs)
+            .put("rebuildAfterSubmitMs", rebuild?.first ?: -1)
+            .put("rebuildAfterSubmitAttempts", rebuild?.second ?: -1)
+            .put("rebuildAfterUndoMs", rebuildAfterUndo?.first ?: -1)
+            .put("rebuildAfterUndoAttempts", rebuildAfterUndo?.second ?: -1)
+            .put("restoredCount", selectCount)
+    }
+}
