@@ -440,10 +440,11 @@ class IntentSubmitUndoBenchmarkTest {
                 .put("select", selectCount).put("round", round)
                 .put("valid", false).put("reason", "ui-click").put("step", "open-intent-batch")
         }
-        waitForTextContaining("已检查", timeout = 180_000)
-        // 等 OCR 批次完成（候选 12 张固定，规模无关）；settled 判据与
+        // 等 OCR 批次完成（候选 12 张固定，规模无关）。settled 判据与
         // IntentBatchPageFlowTest.waitForAnalysisSettled 一致：
-        // 「候选 N 张」状态行出现（或明确空批），且不再处于「正在准备/已检查」加载态
+        // 「候选 N 张」状态行出现（或明确空批），且不再处于加载态。
+        // 注意：12 张小候选分析很快，进页轮询前可能已经完成——
+        // 不能先等「已检查」，直接进入轮询即可。
         var settled = false
         val settleDeadline = now() + 180_000L
         while (now() < settleDeadline) {
