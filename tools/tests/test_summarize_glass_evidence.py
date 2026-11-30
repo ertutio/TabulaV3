@@ -265,6 +265,18 @@ class GlassEvidenceClassificationTest(unittest.TestCase):
                 self.assertEqual(2, run_cli(None, viewer, mode="viewer"))
             self.assertIn("result=missing_evidence", output.getvalue())
 
+    def test_historical_viewer_failure_survives_lost_transport_before_final_report(self):
+        raw = ROOT / "docs" / "evidence-2026-11-24" / "pr92-api33-instrumentation-viewer.txt"
+        junit_status = "INSTRUMENTATION_STATUS_CODE: -2"
+        prefix, found, _ = raw.read_text(encoding="utf-8").partition(junit_status)
+        self.assertEqual(junit_status, found)
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "instrumentation-viewer.txt"
+            log.write_text(f"{prefix}{found}\nadb: device offline\n", encoding="utf-8")
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(1, run_cli(None, write_viewer(Path(tmp), 2), mode="viewer"))
+            self.assertIn("result=assertion_failed", output.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -30,7 +30,7 @@ gh run rerun "$RUN_ID" -R ertutio/TabulaV3 --job "$JOB_ID"
 | 判定 | 退出码 | 证据 |
 | --- | --- | --- |
 | `pass` | 0 | 查看器实际运行 1 项测试，或探针完整结束并通过本 API 的检查 |
-| `assertion_failed` | 1 | instrumentation 的 `FAILURES!!!` 或探针记录的失败项。即使随后掉线，断言结果仍保留 |
+| `assertion_failed` | 1 | instrumentation 的 `FAILURES!!!`、JUnit 失败状态 `-2` 或探针记录的失败项。即使随后掉线，断言结果仍保留 |
 | `device_offline` | 2 | ADB 传输中断。查看 `adb-transport.txt`、首次失败命令和已完成检查 |
 | `missing_evidence` | 2 | 预期的日志、退出码或 summary 缺失或不完整 |
 | `environment_interrupted` | 2 | 探针明确记录了其他环境中断，查看 summary 中的原始原因 |

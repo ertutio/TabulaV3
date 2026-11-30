@@ -83,7 +83,7 @@ diagnostic_adb() {
 
 device_ready() {
   if [ -n "$TIMEOUT_CMD" ]; then
-    "$TIMEOUT_CMD" 2s adb get-state 2>/dev/null | grep -qx 'device'
+    "$TIMEOUT_CMD" -k 1s 2s adb get-state 2>/dev/null | grep -qx 'device'
   else
     adb get-state 2>/dev/null | grep -qx 'device'
   fi
@@ -216,7 +216,8 @@ elif [ "$API_LEVEL" -ge 33 ]; then
       cp "$OUT_DIR/instrumentation-viewer.txt" "$OUT_DIR/instrumentation-viewer-attempt-$ATTEMPT.txt"
       cat "$OUT_DIR/instrumentation-viewer.txt"
 
-      if grep -q "FAILURES!!!" "$OUT_DIR/instrumentation-viewer.txt"; then
+      if grep -Eq '^(FAILURES!!!|INSTRUMENTATION_STATUS_CODE: -2)([[:space:]]|$)' \
+          "$OUT_DIR/instrumentation-viewer.txt"; then
         # 断言失败必须失败：这是实现问题，重跑没有意义。
         # 但**必须**把现场拉回来，否则"为什么失败"只能靠猜。
         echo "::error::真实查看器设备测试断言失败（见 instrumentation-viewer.txt）"

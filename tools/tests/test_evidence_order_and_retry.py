@@ -22,8 +22,10 @@ SCRIPT = ROOT / "tools" / "run-emulator-evidence.sh"
 BASH = shutil.which("bash")
 
 
-def fake_bin(tmp: Path, instrument_script: str, state_script: str = "echo device") -> Path:
-    """伪造 adb：install/grant 一律成功，`am instrument` 按给定脚本输出。"""
+def fake_bin(
+    tmp: Path, instrument_script: str, state_script: str = "echo device", install_script: str = "true",
+) -> Path:
+    """伪造 adb，默认设备在线、安装成功。"""
     bindir = tmp / "bin"
     bindir.mkdir(exist_ok=True)
     adb = bindir / "adb"
@@ -33,7 +35,8 @@ def fake_bin(tmp: Path, instrument_script: str, state_script: str = "echo device
         "#!/bin/sh\n"
         'case "$1" in\n'
         f"  get-state) {state_script} ;;\n"
-        "  install|shell)\n"
+        f"  install) {install_script} ;;\n"
+        "  shell)\n"
         "    case \"$*\" in\n"
         "      *instrument*)\n"
         f"        {instrument_script}\n"
@@ -166,11 +169,39 @@ class EvidenceOrderAndRetryTest(unittest.TestCase):
         self.assertIn("reason=device_offline", out)
         self.assertNotIn("viewer attempt 2", out)
 
+    def test_keeps_junit_failure_if_disconnect_prevents_final_report(self):
+        bindir = fake_bin(
+            self.tmp,
+            'echo "INSTRUMENTATION_STATUS_CODE: -2"; echo "adb: device offline"; exit 1',
+        )
+        code, out = self.run_viewer(bindir)
+        self.assertEqual(1, code, out)
+        self.assertIn("result=assertion_failed", out)
+        self.assertNotIn("viewer attempt 2", out)
+
     def test_does_not_retry_when_online_but_result_is_missing(self):
         code, out = self.run_viewer(fake_bin(self.tmp, "true"))
         self.assertEqual(2, code, out)
         self.assertIn("reason=evidence_incomplete", out)
         self.assertNotIn("viewer attempt 2", out)
+
+    def test_install_retry_requires_transport_failure_and_ready_device(self):
+        for name, install_script, state_script, retries in [
+            ("recovers", 'if [ ! -f "$OUT_DIR/reattach" ]; then touch "$OUT_DIR/reattach"; '
+                         'echo "adb: device offline"; exit 1; fi', "echo device", True),
+            ("stays offline", 'echo "adb: device offline"; exit 1',
+             'if [ -f "$OUT_DIR/install-attempt-1.txt" ]; then exit 1; fi; echo device', False),
+            ("package error", 'echo INSTALL_FAILED_INVALID_APK; exit 1', "echo device", False),
+        ]:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                bindir = fake_bin(work, 'echo "OK (1 test)"', state_script, install_script)
+                code, out = run_script({
+                    "MODE": "viewer",
+                    "PATH": bash_path(bindir, os.environ.get("PATH", "").replace(";", ":")),
+                }, work)
+                self.assertEqual(0 if retries else 2, code, out)
+                self.assertEqual(retries, (work / "out" / "install-attempt-2.txt").is_file())
 
     def run_viewer(self, bindir: Path) -> tuple[int, str]:
         return run_script(

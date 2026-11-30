@@ -47,6 +47,7 @@ EXIT_ASSERTION_FAILED = 1
 EXIT_ENVIRONMENT_INTERRUPTED = 2
 
 VIEWER_EXIT_RE = re.compile(r"^viewer exit=(\d+|na)(?: reason=(\w+))?(?:\s|$)", re.MULTILINE)
+VIEWER_FAILURE_RE = re.compile(r"^(?:FAILURES!!!|INSTRUMENTATION_STATUS_CODE: -2)(?:\s|$)", re.MULTILINE)
 ADB_TRANSPORT_RE = re.compile(
     r"device offline|device(?: '[^']+')? not found|no devices/emulators found|"
     r"error: closed|protocol fault|connection reset",
@@ -121,7 +122,7 @@ def read_viewer(path: Path | None, log: Path | None) -> tuple[str | None, str | 
     if log is None and path is not None:
         log = path.with_name("instrumentation-viewer.txt")
     raw = read_text(log)
-    if "FAILURES!!!" in raw or code == "1":
+    if VIEWER_FAILURE_RE.search(raw) or code == "1":
         return "1", None, "viewer(exit=1)"
     if code == "na":
         return "na", None, "viewer(n/a: API<33 无采样层)"

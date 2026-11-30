@@ -331,7 +331,7 @@ jobs:
           disable-animations: true
           script: |
             grep -E '^Pkg\.Revision=' "$ANDROID_HOME/system-images/android-${{ matrix.api }}/google_apis/x86_64/source.properties" || true
-            adb shell getprop ro.build.fingerprint || true
+            timeout -k 1s 5s adb shell getprop ro.build.fingerprint || true
             API_LEVEL=${{ matrix.api }} MODE=viewer bash tools/run-emulator-evidence.sh
 
       - name: Summarize viewer outcome
@@ -439,7 +439,7 @@ jobs:
           # 不冒充通过也不假装未完成。
           script: |
             grep -E '^Pkg\.Revision=' "$ANDROID_HOME/system-images/android-${{ matrix.api }}/google_apis/x86_64/source.properties" || true
-            adb shell getprop ro.build.fingerprint || true
+            timeout -k 1s 5s adb shell getprop ro.build.fingerprint || true
             API_LEVEL=${{ matrix.api }} MODE=probe bash tools/run-emulator-evidence.sh
 
       - name: Summarize probe outcome
