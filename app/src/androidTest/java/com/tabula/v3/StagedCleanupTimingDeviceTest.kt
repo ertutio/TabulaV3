@@ -74,7 +74,9 @@ class StagedCleanupTimingDeviceTest {
 
     private fun measure(sample: Int) {
         awaitScreen("gallery ready") {
-            it.target("设置") != null && it.target("暂存清理") != null
+            it.target("设置", requireEnabled = true) != null && it.any { node ->
+                node.label.startsWith("fixture-") && node.label.endsWith(".jpg")
+            }
         }
         tap(awaitTarget("设置").bounds)
         val entry = awaitScreen("settings staged-cleanup entry") { nodes ->
