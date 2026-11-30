@@ -92,6 +92,13 @@ jobs:
           # 必须用 android.testOptions 的 unitTests.all { systemProperty ... } 转发；
           # 这里通过环境变量 + build.gradle.kts 读取实现（见 app/build.gradle.kts）。
           export ROBO_ANDROID_ALL_DIR
+          # 缓存预热：先只解析 androidTest 运行时依赖（javawriter/hamcrest 等
+          # espresso 传递依赖是 429 重灾区），把 Gradle 缓存填上——后续主构建
+          # 命中缓存不再访问 Maven Central。预热失败不阻塞（429 时下面的
+          # run-ci-gradle.sh 仍会带重试跑主构建）。
+          bash tools/run-ci-gradle.sh --no-daemon \
+            ":app:dependencies" --configuration debugAndroidTestRuntimeClasspath || \
+            echo "::warning::dependency warm-up failed; main build will retry with backoff"
           # run-ci-gradle.sh：Maven 429 自动重试（20s/60s 两轮），只对依赖解析失败生效；
           # 三个 Gradle 任务与 Robolectric 预下载逻辑保持不变。
           bash tools/run-ci-gradle.sh --no-daemon --stacktrace \
