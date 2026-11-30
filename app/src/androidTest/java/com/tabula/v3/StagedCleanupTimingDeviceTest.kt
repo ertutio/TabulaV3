@@ -105,12 +105,16 @@ class StagedCleanupTimingDeviceTest {
         val confirmStarted = tap(confirm.bounds)
         val candidate = awaitScreen("only the new source fixture is actionable") {
             it.target(PHOTO_B, requireEnabled = true) != null &&
-                it.target(PHOTO_A) == null && it.target("本轮 1 个来源 · 点击查看") != null
+                it.target(PHOTO_A) == null && it.target("已选中") == null &&
+                it.target("本轮 1 个来源 · 点击查看") != null
         }.target(PHOTO_B, requireEnabled = true)!!
         val candidateReady = SystemClock.elapsedRealtimeNanos()
         tap(candidate.bounds)
-        awaitScreen("photo click enables the recycle-bin button") {
-            it.any { node -> node.label.startsWith("移入回收站（1") && node.enabled }
+        awaitScreen("the new source photo becomes selected") { nodes ->
+            val photo = nodes.target(PHOTO_B, requireEnabled = true)
+            photo != null && nodes.any { node ->
+                node.label == "已选中" && photo.bounds.contains(node.bounds)
+            }
         }
         instrument.sendStatus(
             2,
