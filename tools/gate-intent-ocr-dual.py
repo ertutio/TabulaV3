@@ -14,6 +14,10 @@ PAIRS = (("A1", "B1"), ("A2", "B2"))
 LISTS = ("ordered", "recommended", "lowerPriority", "uncertain", "excluded")
 VERDICT = ("id", "category", "expiry", "deadlineMillis", "isProtectionExclusion",
            "isCleanable", "recommendation", "expectedProtected")
+SMALL_FIXTURES = (
+    7, 8, 11, 15, 19, 21, 25, 27, 34, 37, 42, 48,
+    51, 52, 55, 57, 58, 59, 66, 74, 79, 85, 87, 93,
+)
 REFERENCE_FINGERPRINT = "google/sdk_gphone64_x86_64/emu64xa:16/BE2A.250530.026.F3/13894323:userdebug/dev-keys"
 
 
@@ -102,7 +106,8 @@ def validate_trial(root, count, label, fingerprint, boot):
             and click_times == sorted(set(click_times)), "Invalid Continue click timing")
     candidates = row["candidates"]
     candidate_ids = [item["id"] for item in candidates]
-    ids = {f"fixture-{index:03}" for index in range(1, count + 1)}
+    fixtures = SMALL_FIXTURES if count == 24 else range(1, 97)
+    ids = {f"fixture-{index:03}" for index in fixtures}
     require(len(candidate_ids) == count and set(candidate_ids) == ids, "Wrong candidate IDs")
     for item in candidates:
         require(all(key in item for key in (*VERDICT, "ocrConfidence")), "Missing candidate verdict fields")
@@ -117,11 +122,12 @@ def validate_trial(root, count, label, fingerprint, boot):
                 and set(final[key]) <= ids, f"Invalid {key} list")
     require(final["ordered"] == final["recommended"] + final["lowerPriority"], "Invalid final batch order")
     expected = [item for item in candidates if item["expectedProtected"]]
-    require((len(expected) == 20 if count == 96 else len(expected) > 0), "Wrong expected-protected fixture count")
+    require(len(expected) == (8 if count == 24 else 20), "Wrong expected-protected fixture count")
     protection_failures = [item["id"] for item in expected
                            if not item["isProtectionExclusion"] or item["isCleanable"]
                            or item["id"] not in final["excluded"]
                            or any(item["id"] in final[key] for key in ("recommended", "lowerPriority", "uncertain"))]
+    require([sample["id"] for sample in row["samples"]] == candidate_ids, "OCR sample order differs from candidates")
     sample_stats = validate_samples(row["samples"], ids, workers)
     summary = {"firstEligibleMs": first - entry, "fullPageMs": completion - entry,
                "peakRssKiB": row["processPeakAtCompletionKiB"], "attempts": count, "hits": 0,

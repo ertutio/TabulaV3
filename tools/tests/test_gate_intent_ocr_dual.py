@@ -33,8 +33,13 @@ class DualOcrGateTest(unittest.TestCase):
             self.write_device_identity(folder)
             (folder / "instrumentation.txt").write_text("OK (1 test)\n")
             (folder / "instrumentation-exit.txt").write_text("0\n")
-            ids = [f"fixture-{index:03}" for index in range(1, count + 1)]
-            protected = 20 if count == 96 else 5
+            # Instrumentation keeps manifest positions for the 24-image subset.
+            ids = (["fixture-007", "fixture-008", "fixture-011", "fixture-015", "fixture-019", "fixture-021",
+                    "fixture-025", "fixture-027", "fixture-034", "fixture-037", "fixture-042", "fixture-048",
+                    "fixture-051", "fixture-052", "fixture-055", "fixture-057", "fixture-058", "fixture-059",
+                    "fixture-066", "fixture-074", "fixture-079", "fixture-085", "fixture-087", "fixture-093"]
+                   if count == 24 else [f"fixture-{index:03}" for index in range(1, 97)])
+            protected = 20 if count == 96 else 8
             first = 1500
             full = 8000 if is_dual else 10000
             candidates = [
@@ -78,7 +83,8 @@ class DualOcrGateTest(unittest.TestCase):
             result = gate.gate(self.root, count)
             self.assertEqual("pass", result["status"])
             for field in ("normalizedTextHashChanges", "nativeConfidenceChanges", "analyzedConfidenceChanges"):
-                self.assertEqual(["fixture-001"], result["comparisonsToA1"]["B1"][field])
+                expected = "fixture-007" if count == 24 else "fixture-001"
+                self.assertEqual([expected], result["comparisonsToA1"]["B1"][field])
         self.assertEqual(0, gate.main(self.root, 24))
         self.assertEqual("pending_96", json.loads((self.root / "outcome.json").read_text())["status"])
         self.assertEqual(0, gate.main(self.root, 96))
@@ -139,6 +145,15 @@ class DualOcrGateTest(unittest.TestCase):
         self.stage(96, change)
         with self.assertRaisesRegex(ValueError, "A2: Wrong Continue protocol"):
             gate.gate(self.root, 96)
+
+    def test_gate_rejects_reordered_sample_evidence(self):
+        def change(label, result):
+            if label == "B1":
+                result["samples"][0], result["samples"][1] = result["samples"][1], result["samples"][0]
+
+        self.stage(24, change)
+        with self.assertRaisesRegex(ValueError, "B1: OCR sample order differs"):
+            gate.gate(self.root, 24)
 
     def test_trial_must_keep_same_boot_identity(self):
         self.stage(24)
