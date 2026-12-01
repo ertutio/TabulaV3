@@ -28,10 +28,10 @@ jobs:
       - name: Prefetch Robolectric platform
         run: bash tools/prefetch-robolectric-jar.sh
       - name: Build test APKs
-        run: bash gradlew --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest
+        run: bash tools/run-ci-gradle.sh --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Measure recognition counts
         run: |
-          bash gradlew --no-daemon :app:testDebugUnitTest --tests '*IntentVerdictCacheCapacityTest' --tests '*IntentVerdictCacheReopenTest'
+          bash tools/run-ci-gradle.sh --no-daemon :app:testDebugUnitTest --tests '*IntentVerdictCacheCapacityTest' --tests '*IntentVerdictCacheReopenTest'
           mkdir -p capacity-results
           python3 - <<'PY' | tee capacity-results/jvm-rounds.jsonl
           import json
