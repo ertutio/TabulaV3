@@ -1,0 +1,87 @@
+{
+  "phase": "measure",
+  "cacheState": "cold",
+  "mode": "segmented",
+  "candidateCount": 96,
+  "firstCandidate": "code-invite-02-hires.png",
+  "textAssist": false,
+  "pageElapsedMs": 22629,
+  "fullScanMs": 71511,
+  "analyzerMs": 70269,
+  "decodeMs": 5018.817543,
+  "nativeRecognitionMs": 60970.937636,
+  "decodedCount": 96,
+  "ocrAttempts": 96,
+  "cacheHits": 0,
+  "processPeakBeforeClickKiB": 290836,
+  "processPeakAtCompletionKiB": 386840,
+  "continueClicks": [
+    {
+      "checked": 24,
+      "elapsedMs": 22629
+    },
+    {
+      "checked": 48,
+      "elapsedMs": 37118
+    },
+    {
+      "checked": 72,
+      "elapsedMs": 53283
+    }
+  ],
+  "ocrStatus": "本地识别 96 张",
+  "engineSegments": [
+    {
+      "engine": "tesseract4android-4.8.0/chi_sim",
+      "checked": "24",
+      "initializationNanos": "1933576983",
+      "tessTotalInstances": "1",
+      "tessInstances": "0",
+      "tessInitCalls": "1",
+      "tessInitFailures": "0",
+      "tessInitNanos": "1271683091",
+      "tessExtractionCalls": "1",
+      "tessExtractionFailures": "0",
+      "tessExtractionNanos": "499846151"
+    },
+    {
+      "engine": "tesseract4android-4.8.0/chi_sim",
+      "checked": "48",
+      "initializationNanos": "6403",
+      "tessTotalInstances": "1",
+      "tessInstances": "0",
+      "tessInitCalls": "0",
+      "tessInitFailures": "0",
+      "tessInitNanos": "0",
+      "tessExtractionCalls": "0",
+      "tessExtractionFailures": "0",
+      "tessExtractionNanos": "0"
+    },
+    {
+      "engine": "tesseract4android-4.8.0/chi_sim",
+      "checked": "72",
+      "initializationNanos": "5681",
+      "tessTotalInstances": "1",
+      "tessInstances": "0",
+      "tessInitCalls": "0",
+      "tessInitFailures": "0",
+      "tessInitNanos": "0",
+      "tessExtractionCalls": "0",
+      "tessExtractionFailures": "0",
+      "tessExtractionNanos": "0"
+    },
+    {
+      "engine": "tesseract4android-4.8.0/chi_sim",
+      "checked": "96",
+      "initializationNanos": "7564",
+      "tessTotalInstances": "1",
+      "tessInstances": "0",
+      "tessInitCalls": "0",
+      "tessInitFailures": "0",
+      "tessInitNanos": "0",
+      "tessExtractionCalls": "0",
+      "tessExtractionFailures": "0",
+      "tessExtractionNanos": "0"
+    }
+  ]
+}
