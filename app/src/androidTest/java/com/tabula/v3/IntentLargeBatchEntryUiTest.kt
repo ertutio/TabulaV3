@@ -48,8 +48,6 @@ class IntentLargeBatchEntryUiTest {
     @After fun cleanUp() = benchmark.cleanUp()
 
     @Test fun measuresFirstUsableBatchOn96Fixtures() = benchmark.measureOriginal96()
-
-    @Test fun comparesScanAllWithManualOn96Fixtures() = benchmark.compareScanAll()
 }
 
 /** Drives the actual page entry and scan actions for both benchmark suites. */
@@ -494,7 +492,7 @@ internal class IntentBatchPageBenchmark {
         return PairedFixture(expectedByUri.values.toSet(), fixtureDigest.toHex(), expectedDigest.toHex())
     }
 
-    fun compareScanAll() {
+    fun compareScanAll(readResult: (String, Set<String>) -> Map<String, String>) {
         val fixture = stagePairedFixture(96)
         val order = InstrumentationRegistry.getArguments().getString("intentScanAllOrder") ?: "manual,auto"
         check(order in setOf("manual,auto", "auto,manual"))
@@ -506,10 +504,16 @@ internal class IntentBatchPageBenchmark {
                 clearVerdicts()
                 val mode = if (label == "auto") "scan-all" else "segmented"
                 val measure = measurePass("cold", mode, 96, fixture.names, compareScanAll = true)
-                captureScanAllEvidence(ins, ctx, "scan-all-benchmark-$label-complete")
-                val result = completedResult(fixture.names)
+                val classifications = readResult(label, fixture.names)
+                val result = completedResult(fixture.names).copy(classifications = classifications)
+                val classificationDigest = MessageDigest.getInstance("SHA-256")
+                classifications.toSortedMap().forEach { (name, classification) ->
+                    classificationDigest.update("$name|$classification\n".toByteArray(Charsets.UTF_8))
+                }
                 val row = measure.row.put("path", label)
                     .put("fixtureDigest", fixture.fixtureDigest)
+                    .put("verdictCount", classifications.size)
+                    .put("verdictDigest", classificationDigest.toHex())
                     .put("rankedNames", JSONArray(result.rankedNames))
                     .put("tierSummary", result.tierSummary)
                     .put("protectedSummary", result.protectedSummary)
@@ -527,7 +531,8 @@ internal class IntentBatchPageBenchmark {
         val rankedNames: List<String>,
         val rankedRows: Map<String, List<String>>,
         val tierSummary: String,
-        val protectedSummary: String
+        val protectedSummary: String,
+        val classifications: Map<String, String> = emptyMap()
     )
 
     private fun completedResult(names: Set<String>): CompletedResult {

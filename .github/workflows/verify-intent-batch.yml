@@ -362,7 +362,7 @@ jobs:
             cat device-results/instrumentation-page.txt
             adb logcat -d > device-results/logcat-page.txt
             adb logcat -c
-            timeout 1800s adb shell am instrument -w -r -e captureBatchUndo true -e class com.tabula.v3.IntentLargeBatchEntryUiTest#comparesScanAllWithManualOn96Fixtures com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-scan-all-96.txt 2>&1 || true
+            timeout 1800s adb shell am instrument -w -r -e captureBatchUndo true -e class com.tabula.v3.IntentScanAllEntryUiTest#comparesScanAllWithManualOn96Fixtures com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-scan-all-96.txt 2>&1 || true
             cat device-results/instrumentation-scan-all-96.txt
             adb logcat -d -s IntentBatchBenchmark System.out > device-results/logcat-scan-all-96.txt
             adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/batch-undo-evidence device-results/ui || true
