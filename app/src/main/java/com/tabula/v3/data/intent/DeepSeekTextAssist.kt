@@ -1,5 +1,6 @@
 package com.tabula.v3.data.intent
 
+import com.tabula.v3.BuildConfig
 import java.io.BufferedReader
 import java.io.IOException
 import java.io.InputStreamReader
@@ -45,7 +46,7 @@ import kotlinx.coroutines.withContext
 class DeepSeekTextAssist(
     private val keyStore: IntentAssistKeyStore,
     private val userEnabledForBatch: Boolean,
-    private val transport: AssistTransport = HttpAssistTransport(),
+    private val transport: AssistTransport = debugTransport ?: HttpAssistTransport(),
     private val baseUrl: String = DEFAULT_BASE_URL,
     private val model: String = DEFAULT_MODEL,
     private val timeoutMillis: Int = DEFAULT_TIMEOUT_MILLIS,
@@ -182,6 +183,14 @@ class DeepSeekTextAssist(
     private fun escape(text: String): String = IntentAssistPrompt.escape(text)
 
     companion object {
+        @Volatile
+        private var debugTransport: AssistTransport? = null
+
+        internal fun overrideTransportForDebugTest(transport: AssistTransport?) {
+            check(BuildConfig.DEBUG)
+            debugTransport = transport
+        }
+
         const val DEFAULT_BASE_URL = "https://api.deepseek.com"
         const val DEFAULT_MODEL = "deepseek-chat"
         const val DEFAULT_TIMEOUT_MILLIS = 8_000
