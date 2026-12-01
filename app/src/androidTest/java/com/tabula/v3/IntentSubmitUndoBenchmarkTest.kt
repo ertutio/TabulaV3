@@ -207,7 +207,7 @@ class IntentSubmitUndoBenchmarkTest {
             val name = candidateNamePattern.find(node.contentDescription?.toString().orEmpty())?.value
             if (name != null && node.isVisibleToUser) {
                 val row = generateSequence(node) { it.parent }.firstOrNull {
-                    it.isVisibleToUser && it.isCheckable && it.isClickable
+                    it.isVisibleToUser && it.isClickable
                 }
                 if (row != null) rows.putIfAbsent(name, row)
             }
@@ -221,7 +221,8 @@ class IntentSubmitUndoBenchmarkTest {
         val remaining = names.toMutableSet()
         val seenViewports = mutableSetOf<Set<String>>()
         val scrollEvents = JSONArray()
-        result.put("selectionScrolls", scrollEvents)
+        val checkedCounts = JSONArray()
+        result.put("selectionScrolls", scrollEvents).put("verifiedSelectedCounts", checkedCounts)
         while (remaining.isNotEmpty()) {
             val rows = candidateRows()
             val visible = rows.keys.toSet()
@@ -236,6 +237,7 @@ class IntentSubmitUndoBenchmarkTest {
                 if (!row.performAction(AccessibilityNodeInfo.ACTION_CLICK) ||
                     !waitForSelectedCount(expected, timeoutMs = 2500)
                 ) return false
+                checkedCounts.put(expected)
                 remaining.remove(name)
             }
             if (remaining.isEmpty()) break
@@ -275,6 +277,7 @@ class IntentSubmitUndoBenchmarkTest {
         .put("description", node.contentDescription?.toString().orEmpty())
         .put("clickable", node.isClickable)
         .put("scrollable", node.isScrollable)
+        .put("checkable", node.isCheckable)
         .put("checked", node.isChecked)
         .put("actions", JSONArray(node.actionList.map { it.id }))
 
@@ -532,7 +535,8 @@ class IntentSubmitUndoBenchmarkTest {
         }
         expect(openIntentBatch(), "无法打开凑一批")
         result.put("currentStep", "select")
-        waitForTextContaining("候选 ${benchNames.size} 张", timeout = 180000)
+        // All twelve fixtures must be indexed, while the page presents up to ten suggestions.
+        waitForTextContaining("全部检查完成", timeout = 180000)
         val beforeKeys = records().map { it.mediaIdentityKey() }.toSet()
         result.put("binRowsBefore", beforeKeys.size)
         expect(beforeKeys.isEmpty(), "本轮开始时回收站应为空")
