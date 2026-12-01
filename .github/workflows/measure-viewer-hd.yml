@@ -49,20 +49,101 @@ jobs:
           } > viewer-hd-results/runner-start.txt
       - name: Run API 36 viewer measurement
         timeout-minutes: 23
-        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         env:
           VIEWER_MEASURE_MODE: ${{ inputs.mode || 'pilot' }}
-        with:
-          api-level: 36
-          target: google_apis
-          arch: x86_64
-          profile: pixel_6
-          cores: 2
-          ram-size: 3072M
-          disk-size: 8G
-          disable-animations: false
-          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
-          script: bash tools/measure-viewer-hd.sh "$VIEWER_MEASURE_MODE"
+          ANDROID_SERIAL: emulator-5554
+        run: |
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
+          image='system-images;android-36;google_apis;x86_64'
+          timeout -k 5s 180s "$sdk/sdkmanager" --install --channel=0 emulator platform-tools "$image"
+          printf 'no\n' | "$sdk/avdmanager" create avd --force -n test --package "$image" --device pixel_6
+          printf 'hw.cpu.ncore=2\nhw.ramSize=3072M\ndisk.dataPartition.size=8G\n' >> "$ANDROID_AVD_HOME/test.avd/config.ini"
+          timeout -k 3s 15s adb start-server
+          python3 - <<'PY'
+          import datetime
+          import os
+          from pathlib import Path
+          import signal
+          import subprocess
+          import time
+
+          results = Path("viewer-hd-results")
+
+          def mark(event):
+              now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
+              line = f"{now} {event}"
+              with (results / "emulator-lifecycle.txt").open("a") as log:
+                  print(line, file=log)
+              print(line, flush=True)
+
+          def stop(signum, _frame):
+              mark(f"runner_signal signal={signal.Signals(signum).name}")
+              raise SystemExit(128 + signum)
+
+          signal.signal(signal.SIGINT, stop)
+          signal.signal(signal.SIGTERM, stop)
+
+          def adb(*args, seconds=5, **options):
+              return subprocess.run(["timeout", "-k", "1s", f"{seconds}s", "adb", *args], **options)
+
+          def record_exit(status):
+              if status < 0:
+                  mark(f"emulator_exit signal={signal.Signals(-status).name} wait_status={status}")
+              else:
+                  mark(f"emulator_exit exit_code={status} wait_status={status}")
+
+          with (results / "emulator-stdout.txt").open("wb") as stdout, (results / "emulator-stderr.txt").open("wb") as stderr:
+              emulator = subprocess.Popen([
+                  f"{os.environ['ANDROID_HOME']}/emulator/emulator", "-port", "5554",
+                  "-avd", "test", "-no-window", "-gpu", "swiftshader", "-no-snapshot",
+                  "-noaudio", "-no-boot-anim", "-no-metrics",
+              ], stdout=stdout, stderr=stderr, start_new_session=True)
+              mark(f"emulator_started pid={emulator.pid}")
+              measurement = None
+              exit_recorded = False
+              try:
+                  deadline = time.monotonic() + 600
+                  while emulator.poll() is None and time.monotonic() < deadline:
+                      boot = adb("shell", "getprop", "sys.boot_completed", capture_output=True, text=True)
+                      if boot.stdout.strip() == "1":
+                          break
+                      time.sleep(2)
+                  else:
+                      mark("emulator_boot_incomplete")
+                      raise SystemExit(1)
+
+                  mark("emulator_boot_complete")
+                  adb("shell", "input", "keyevent", "82", seconds=10, check=True)
+                  measurement = subprocess.Popen([
+                      "timeout", "-k", "5s", "550s", "bash", "tools/measure-viewer-hd.sh",
+                      os.environ["VIEWER_MEASURE_MODE"],
+                  ])
+                  mark(f"measurement_started pid={measurement.pid}")
+                  while measurement.poll() is None:
+                      if not exit_recorded and emulator.poll() is not None:
+                          record_exit(emulator.returncode)
+                          exit_recorded = True
+                      time.sleep(0.2)
+                  mark(f"measurement_exit status={measurement.returncode}")
+              finally:
+                  if emulator.poll() is None:
+                      mark("cleanup_started action=adb_emu_kill")
+                      adb("emu", "kill", seconds=8)
+                      try:
+                          emulator.wait(timeout=10)
+                      except subprocess.TimeoutExpired:
+                          mark("cleanup_escalated action=SIGKILL")
+                          emulator.kill()
+                          emulator.wait(timeout=5)
+                  else:
+                      mark("cleanup_skipped emulator_already_exited")
+                  if not exit_recorded:
+                      record_exit(emulator.wait())
+                  if measurement is not None and measurement.poll() is None:
+                      measurement.terminate()
+              raise SystemExit(measurement.returncode)
+          PY
       - name: Record host state after emulator step
         if: always()
         run: |
