@@ -65,7 +65,7 @@ jobs:
             | sed -e 's/^.*CDATA\[//' -e 's/]]>.*$//' -e 's/[[:space:]]*$//' \
             > artifacts/cache-reopen-rounds.txt || true
           cat artifacts/cache-reopen-rounds.txt
-          # 硬闸门：六条定向用例必须全部出现且通过；数量变了说明有人删了场景。
+          # 硬闸门：核对 26 个预期轮次标签和每轮的计数。
           python3 - <<'PY'
           import glob, json, sys, xml.etree.ElementTree as ET
           rounds = []
