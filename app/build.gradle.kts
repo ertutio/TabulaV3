@@ -18,6 +18,10 @@ kotlin {
     }
 }
 
+val offlineOcrExperiment = providers.gradleProperty("offlineOcrExperiment").orNull
+require(offlineOcrExperiment in setOf(null, "baseline", "ppocr"))
+val ppOcrExperimentAssets = layout.buildDirectory.dir("generated/offline-ocr-experiment-assets")
+
 android {
     namespace = "com.tabula.v3"
     compileSdk = 36
@@ -30,6 +34,7 @@ android {
         versionName = "3.4"
         buildConfigField("String", "RELEASE_DATE", "\"2026.11.16\"")
 
+        buildConfigField("boolean", "OFFLINE_OCR_EXPERIMENT", "false")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -47,6 +52,7 @@ android {
         debug {
             applicationIdSuffix = ".recyclebin.test"
             versionNameSuffix = "-recyclebin-test"
+            buildConfigField("boolean", "OFFLINE_OCR_EXPERIMENT", (offlineOcrExperiment != null).toString())
         }
         release {
             if (!releaseKeystore.isNullOrBlank()) {
@@ -98,6 +104,12 @@ android {
     // #94：合成样图（50 张 PNG + 金标准）同时作为 androidTest 的 assets，
     // 让设备测试跑的是与 JVM 单测同一批文件，避免两份数据走样。
     sourceSets {
+        if (offlineOcrExperiment == "ppocr") {
+            getByName("debug") {
+                java.srcDir("src/ocrExperiment/java")
+                assets.srcDir(ppOcrExperimentAssets)
+            }
+        }
         getByName("test").java.srcDir("src/sharedTest/java")
         getByName("androidTest") {
             java.srcDir("src/sharedTest/java")
@@ -143,6 +155,12 @@ dependencies {
     // 代价是每个 ABI 约 7MB 原生库 + 2.4MB 模型（实测数字见
     // docs/intent-ocr-evaluation-2026-11-25.md）。见 readme 中的「体积」一节。
     implementation(libs.tesseract4android)
+
+    // The candidate runtime is available only in the explicit experimental Debug build.
+    if (offlineOcrExperiment == "ppocr") {
+        debugImplementation("com.microsoft.onnxruntime:onnxruntime-android:1.21.1")
+        debugImplementation("com.quickbirdstudios:opencv:4.5.3")
+    }
 
     // Debug
     debugImplementation(libs.androidx.ui.tooling)

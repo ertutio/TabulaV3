@@ -31,6 +31,11 @@ interface TextRecognizer {
     fun close()
 }
 
+/** An OCR engine that can report recognition time after bitmap decoding. */
+internal interface TimedTextRecognizer : TextRecognizer {
+    suspend fun recognize(bitmap: Bitmap, onNativeRecognition: ((Long) -> Unit)?): OcrResult
+}
+
 /** OCR 结果。 */
 sealed interface OcrResult {
     /**

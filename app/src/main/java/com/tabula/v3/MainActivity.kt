@@ -182,6 +182,7 @@ import com.tabula.v3.data.intent.IntentBatchAnalyzer
 import com.tabula.v3.data.intent.IntentBatchBuilder
 import com.tabula.v3.data.intent.IntentBatchProgress
 import com.tabula.v3.data.intent.IntentTesseractFactory
+import com.tabula.v3.data.intent.TesseractExperimentMetrics
 import com.tabula.v3.data.intent.IntentVerdictCache
 import com.tabula.v3.data.intent.IntentAssistAuthorization
 import com.tabula.v3.data.intent.IntentCommitGuard
@@ -1307,9 +1308,15 @@ private fun TabulaApp(
                     }
                     return@launch
                 }
+                val tessBefore = if (BuildConfig.OFFLINE_OCR_EXPERIMENT) {
+                    TesseractExperimentMetrics.snapshot()
+                } else {
+                    null
+                }
+                val recognizer = IntentTesseractFactory.get(context)
                 val analyzer = IntentBatchAnalyzer(
                     context = context,
-                    recognizer = IntentTesseractFactory.get(context),
+                    recognizer = recognizer,
                     cache = intentVerdictCache,
                     textAssist = assistant,
                     batchGeneration = { intentBatchGeneration.get() },
@@ -1352,6 +1359,21 @@ private fun TabulaApp(
                             "hits=${analysis.usedCacheCount} decoded=${timings?.decodedSizes?.size ?: 0} " +
                             "decodeNanos=${timings?.decodeNanos ?: 0} recognitionNanos=${timings?.nativeRecognitionNanos ?: 0} " +
                             "checked=${analysis.checkedCandidates.size} total=${scan.images.size}"
+                    )
+                }
+                if (tessBefore != null) {
+                    val tessTotal = TesseractExperimentMetrics.snapshot()
+                    val tess = tessTotal - tessBefore
+                    Log.i(
+                        "OfflineOcrSegment",
+                        "engine=${recognizer.engineId} checked=${analysis.checkedCandidates.size} " +
+                            "initializationNanos=${timings?.initializationNanos ?: 0} " +
+                            "tessTotalInstances=${tessTotal.recognizerInstances} " +
+                            "tessInstances=${tess.recognizerInstances} tessInitCalls=${tess.initCalls} " +
+                            "tessInitFailures=${tess.initFailures} tessInitNanos=${tess.initNanos} " +
+                            "tessExtractionCalls=${tess.modelExtractionCalls} " +
+                            "tessExtractionFailures=${tess.modelExtractionFailures} " +
+                            "tessExtractionNanos=${tess.modelExtractionNanos}"
                     )
                 }
                 intentBatchEngineNote = analysis.engineNote

@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import com.googlecode.tesseract.android.TessBaseAPI
+import com.tabula.v3.BuildConfig
 import java.io.File
 import java.io.FileOutputStream
 import kotlinx.coroutines.Dispatchers
@@ -26,7 +27,11 @@ import kotlinx.coroutines.withContext
 class TesseractTextRecognizer(
     private val context: Context,
     private val language: String = "chi_sim"
-) : TextRecognizer {
+) : TimedTextRecognizer {
+
+    init {
+        if (BuildConfig.OFFLINE_OCR_EXPERIMENT) TesseractExperimentMetrics.recordInstance()
+    }
 
     override val engineId: String get() = "tesseract4android-4.8.0/$language"
 
@@ -52,7 +57,9 @@ class TesseractTextRecognizer(
             return try {
                 val dataDir = prepareTrainedData()
                 val api = TessBaseAPI()
-                val ok = api.init(dataDir.absolutePath, language, TessBaseAPI.OEM_LSTM_ONLY)
+                val ok = TesseractExperimentMetrics.measureInit {
+                    api.init(dataDir.absolutePath, language, TessBaseAPI.OEM_LSTM_ONLY)
+                }
                 if (!ok) {
                     api.recycle()
                     initFailure = "Tesseract init 返回 false（模型或语言包不可用）"
@@ -76,15 +83,17 @@ class TesseractTextRecognizer(
         val target = File(tessDir, "$language.traineddata")
         if (target.exists() && target.length() > MIN_MODEL_BYTES) return dataDir
         val assetName = "ocr/$language.traineddata"
-        context.assets.open(assetName).use { input ->
-            FileOutputStream(target).use { output -> input.copyTo(output, DEFAULT_BUFFER_SIZE) }
+        TesseractExperimentMetrics.measureModelExtraction {
+            context.assets.open(assetName).use { input ->
+                FileOutputStream(target).use { output -> input.copyTo(output, DEFAULT_BUFFER_SIZE) }
+            }
         }
         return dataDir
     }
 
     override suspend fun recognize(bitmap: Bitmap): OcrResult = recognize(bitmap, null)
 
-    internal suspend fun recognize(
+    override suspend fun recognize(
         bitmap: Bitmap,
         onNativeRecognition: ((Long) -> Unit)?
     ): OcrResult = withContext(Dispatchers.Default) {
@@ -162,5 +171,77 @@ class TesseractTextRecognizer(
                 null
             }
         }
+    }
+}
+
+/** Process counters for comparing cold and warm scan segments in the OCR experiment. */
+internal object TesseractExperimentMetrics {
+    data class Snapshot(
+        val recognizerInstances: Long = 0,
+        val initCalls: Long = 0,
+        val initFailures: Long = 0,
+        val initNanos: Long = 0,
+        val modelExtractionCalls: Long = 0,
+        val modelExtractionFailures: Long = 0,
+        val modelExtractionNanos: Long = 0
+    ) {
+        operator fun minus(previous: Snapshot): Snapshot = Snapshot(
+            recognizerInstances = recognizerInstances - previous.recognizerInstances,
+            initCalls = initCalls - previous.initCalls,
+            initFailures = initFailures - previous.initFailures,
+            initNanos = initNanos - previous.initNanos,
+            modelExtractionCalls = modelExtractionCalls - previous.modelExtractionCalls,
+            modelExtractionFailures = modelExtractionFailures - previous.modelExtractionFailures,
+            modelExtractionNanos = modelExtractionNanos - previous.modelExtractionNanos
+        )
+    }
+
+    private var current = Snapshot()
+
+    @Synchronized
+    fun snapshot(): Snapshot = current
+
+    @Synchronized
+    fun recordInstance() {
+        current = current.copy(recognizerInstances = current.recognizerInstances + 1)
+    }
+
+    inline fun measureInit(operation: () -> Boolean): Boolean =
+        measure(operation, { it }, ::recordInit)
+
+    inline fun <T> measureModelExtraction(operation: () -> T): T =
+        measure(operation, { true }, ::recordModelExtraction)
+
+    private inline fun <T> measure(
+        operation: () -> T,
+        succeeded: (T) -> Boolean,
+        record: (Boolean, Long) -> Unit
+    ): T {
+        if (!BuildConfig.OFFLINE_OCR_EXPERIMENT) return operation()
+        val started = System.nanoTime()
+        var success = false
+        try {
+            return operation().also { success = succeeded(it) }
+        } finally {
+            record(success, System.nanoTime() - started)
+        }
+    }
+
+    @Synchronized
+    private fun recordInit(success: Boolean, nanos: Long) {
+        current = current.copy(
+            initCalls = current.initCalls + 1,
+            initFailures = current.initFailures + if (success) 0 else 1,
+            initNanos = current.initNanos + nanos
+        )
+    }
+
+    @Synchronized
+    private fun recordModelExtraction(success: Boolean, nanos: Long) {
+        current = current.copy(
+            modelExtractionCalls = current.modelExtractionCalls + 1,
+            modelExtractionFailures = current.modelExtractionFailures + if (success) 0 else 1,
+            modelExtractionNanos = current.modelExtractionNanos + nanos
+        )
     }
 }

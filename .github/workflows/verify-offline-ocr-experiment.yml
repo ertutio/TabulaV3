@@ -1,0 +1,64 @@
+name: Offline Chinese OCR engine comparison
+
+on:
+  workflow_call:
+    inputs:
+      phase:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  experiment:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    env:
+      OCR_PHASE: ${{ inputs.phase }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Install Android build SDK
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
+      - name: Build instrumented Tesseract
+        run: |
+          mkdir -p offline-ocr-results
+          git rev-parse HEAD > offline-ocr-results/revision.txt
+          bash tools/run-ci-gradle.sh --no-daemon --stacktrace -PofflineOcrExperiment=baseline :app:assembleDebug :app:assembleDebugAndroidTest
+          cp app/build/outputs/apk/debug/app-debug.apk offline-ocr-results/A.apk
+          cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk offline-ocr-results/test.apk
+          sha256sum offline-ocr-results/*.apk > offline-ocr-results/apk-sha256.txt
+          wc -c offline-ocr-results/*.apk > offline-ocr-results/apk-bytes.txt
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run offline OCR experiment on Android
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 3072M
+          disk-size: 8G
+          avd-name: tabula-offline-ocr
+          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics -camera-back none -camera-front none -timezone Asia/Shanghai
+          disable-animations: true
+          script: bash tools/run-offline-ocr-experiment.sh "$OCR_PHASE"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: Offline-OCR-${{ inputs.phase }}
+          path: offline-ocr-results/
+          if-no-files-found: error
+          retention-days: 30

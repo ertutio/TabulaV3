@@ -291,7 +291,7 @@ class IntentBatchAnalyzer(
         return try {
             currentCoroutineContext().ensureActive()
             timings?.decodedSizes?.add(bitmap.width to bitmap.height)
-            if (timings != null && recognizer is TesseractTextRecognizer) {
+            if (timings != null && recognizer is TimedTextRecognizer) {
                 recognizer.recognize(bitmap) { timings.nativeRecognitionNanos += it }
             } else {
                 recognizer.recognize(bitmap)

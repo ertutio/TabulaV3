@@ -9,7 +9,9 @@ import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.tabula.v3.data.intent.IntentTesseractFactory
 import com.tabula.v3.data.intent.IntentVerdictCache
+import com.tabula.v3.data.intent.TextRecognizer
 import java.io.File
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
@@ -54,6 +56,7 @@ class IntentLargeBatchEntryUiTest {
     fun cleanUp() {
         inserted.forEach { runCatching { ctx.contentResolver.delete(it, null, null) } }
         inserted.clear()
+        if (BuildConfig.OFFLINE_OCR_EXPERIMENT) IntentTesseractFactory.shutdown()
     }
 
     private data class ManifestRow(
@@ -312,6 +315,22 @@ class IntentLargeBatchEntryUiTest {
 
     @Test
     fun measuresFirstUsableBatchOn96Fixtures() {
+        val args = InstrumentationRegistry.getArguments()
+        val engine = args.getString("offlineOcrEngine")
+        if (engine != null) {
+            check(BuildConfig.OFFLINE_OCR_EXPERIMENT)
+            check(IntentVerdictCache.MAX_ENTRIES == 400)
+            when (engine) {
+                "tesseract" -> Unit
+                "ppocr" -> {
+                    val candidate = Class.forName("com.tabula.v3.data.intent.PpOcrV5ExperimentRecognizer")
+                        .getConstructor(Context::class.java)
+                        .newInstance(ctx.applicationContext) as TextRecognizer
+                    IntentTesseractFactory.override(candidate)
+                }
+                else -> error("Unknown experimental OCR engine: $engine")
+            }
+        }
         val manifest = loadManifestNames()
         assertEquals(96, manifest.size)
         val sample = InstrumentationRegistry.getArguments().getString("intentScanSample") ?: "standalone"
@@ -352,7 +371,8 @@ class IntentLargeBatchEntryUiTest {
 
         val mode = InstrumentationRegistry.getArguments().getString("intentScanMode") ?: "segmented"
         require(mode == "legacy" || mode == "segmented") { "Invalid scan mode: $mode" }
-        for (pass in listOf("cold", "warm")) {
+        val passes = if (engine == null) listOf("cold", "warm") else listOf("cold")
+        for (pass in passes) {
             val target = awaitEntryTarget() ?: recordInvalidEntry(pass, "entry-target-not-found")
             if (batchSnapshot(names)?.status != null) recordInvalidEntry(pass, "result-visible-before-click")
             val tap = "input tap ${target.centerX()} ${target.centerY()}"
@@ -439,7 +459,7 @@ class IntentLargeBatchEntryUiTest {
                     JSONObject().put("checked", checked).put("elapsedMs", elapsed)
                 }))
                 .put("ocrStatus", ocrStatus))
-            if (pass == "cold") {
+            if (pass == "cold" && engine == null) {
                 // 返回凑一批入口（候选页），暖轮重进；退回判据 = 入口行重新可见
                 var back: android.view.accessibility.AccessibilityNodeInfo? = null
                 fun collectBack(n: android.view.accessibility.AccessibilityNodeInfo?) {

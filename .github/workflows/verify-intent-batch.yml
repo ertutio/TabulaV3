@@ -8,6 +8,11 @@ on:
       - perf/ocr-large-batch-baseline
   workflow_dispatch:
     inputs:
+      offline_ocr_experiment:
+        description: 'Run only the offline Chinese OCR experiment'
+        type: choice
+        options: [off, baseline]
+        default: 'off'
       run_recovery_only:
         description: 'Run only the three background recovery page tests'
         type: boolean
@@ -34,11 +39,18 @@ permissions:
   actions: read
 
 concurrency:
-  group: intent-batch-${{ github.ref }}-${{ github.event.inputs.run_large_batch == 'true' && 'large' || 'regular' }}-paired-${{ github.event.inputs.run_paired_96 || 'false' }}-partial-${{ github.event.inputs.run_partial_ocr || 'false' }}-recovery-${{ github.event.inputs.run_recovery_only || 'false' }}
+  group: intent-batch-${{ github.ref }}-${{ github.event.inputs.run_large_batch == 'true' && 'large' || 'regular' }}-paired-${{ github.event.inputs.run_paired_96 || 'false' }}-partial-${{ github.event.inputs.run_partial_ocr || 'false' }}-recovery-${{ github.event.inputs.run_recovery_only || 'false' }}-offline-${{ inputs.offline_ocr_experiment || 'off' }}
   cancel-in-progress: true
 
 jobs:
+  offline-ocr-experiment:
+    if: inputs.offline_ocr_experiment != '' && inputs.offline_ocr_experiment != 'off'
+    uses: ./.github/workflows/verify-offline-ocr-experiment.yml
+    with:
+      phase: ${{ inputs.offline_ocr_experiment }}
+
   build:
+    if: inputs.offline_ocr_experiment == '' || inputs.offline_ocr_experiment == 'off'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
