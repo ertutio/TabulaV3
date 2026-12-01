@@ -14,14 +14,20 @@ import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import com.tabula.v3.data.cleanup.StagedCleanupRules
 import com.tabula.v3.data.cleanup.StagedSourceKey
+import com.tabula.v3.data.intent.IntentBatchAnalyzer
+import com.tabula.v3.data.intent.IntentCandidate
+import com.tabula.v3.data.intent.IntentOcrExperiment
 import com.tabula.v3.data.intent.IntentVerdictCache
+import com.tabula.v3.data.intent.OcrResult
 import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.data.repository.LocalImageRepository
 import java.io.File
 import java.security.DigestInputStream
 import java.security.MessageDigest
 import java.util.Calendar
+import java.util.Collections
 import java.util.Locale
+import java.util.TimeZone
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
@@ -29,6 +35,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -48,6 +55,14 @@ class IntentLargeBatchEntryUiTest {
     @After fun cleanUp() = benchmark.cleanUp()
 
     @Test fun measuresFirstUsableBatchOn96Fixtures() = benchmark.measureOriginal96()
+
+    @Test fun measureOcrExperimentOnDevice() {
+        val args = InstrumentationRegistry.getArguments()
+        val mode = args.getString("ocrExperimentMode")
+        val count = args.getString("ocrExperimentCount")
+        assumeTrue("The device OCR experiment is opt-in", mode != null || count != null)
+        benchmark.measureOcrExperiment(mode, count?.toIntOrNull())
+    }
 }
 
 /** Drives the actual page entry and scan actions for both benchmark suites. */
@@ -80,7 +95,12 @@ internal class IntentBatchPageBenchmark {
     }
 
     private data class ManifestRow(
-        val file: String, val savedDaysAgo: Int, val sha256: String
+        val file: String,
+        val savedDaysAgo: Int,
+        val sha256: String,
+        val mustKeepProtected: Boolean,
+        val width: Int,
+        val height: Int
     )
 
     private fun loadManifestNames(): List<ManifestRow> {
@@ -90,7 +110,10 @@ internal class IntentBatchPageBenchmark {
         val files = root.getJSONArray("files")
         return (0 until files.length()).map { i ->
             val o = files.getJSONObject(i)
-            ManifestRow(o.getString("file"), o.getInt("savedDaysAgo"), o.getString("sha256"))
+            ManifestRow(
+                o.getString("file"), o.getInt("savedDaysAgo"), o.getString("sha256"),
+                o.getBoolean("mustKeepProtected"), o.getInt("width"), o.getInt("height")
+            )
         }
     }
 
@@ -427,6 +450,198 @@ internal class IntentBatchPageBenchmark {
         }
     }
 
+    private data class ExperimentFixture(val index: Int, val row: ManifestRow, val dateMillis: Long) {
+        val id: String = "fixture-%03d".format(Locale.ROOT, index)
+        val displayName: String = "$id.png"
+    }
+
+    private fun stageExperimentFixtures(count: Int, fixedNow: Long): Pair<List<ExperimentFixture>, String> {
+        val manifest = loadManifestNames()
+        check(manifest.size == 96 && manifest.map { it.file }.toSet().size == 96)
+        // Two fixture sizes with long articles, ambiguous dates, and keep labels for orders,
+        // invoices and tickets. IDs use the position in the unchanged full manifest.
+        val subset = setOf(
+            7, 8, 11, 15, 19, 21, 25, 27, 34, 37, 42, 48,
+            51, 52, 55, 57, 58, 59, 66, 74, 79, 85, 87, 93
+        )
+        val fixtures = manifest.mapIndexedNotNull { offset, row ->
+            val index = offset + 1
+            if (count == 96 || index in subset) {
+                ExperimentFixture(index, row, fixedNow - row.savedDaysAgo * 86_400_000L + offset * 1000L)
+            } else {
+                null
+            }
+        }
+        check(fixtures.size == count && fixtures.any { it.row.mustKeepProtected })
+        if (count == 24) {
+            check(fixtures.groupingBy { it.row.width to it.row.height }.eachCount() ==
+                mapOf((720 to 1280) to 12, (1440 to 2560) to 12))
+        }
+        // A unique source also isolates files left by an interrupted prior round.
+        val path = "Pictures/Screenshots/OcrExperiment-${UUID.randomUUID()}/"
+        val source = StagedSourceKey("external_primary", path.trimEnd('/').lowercase(Locale.ROOT))
+        val fixtureByUri = fixtures.associateBy { fixture ->
+            stageFixture(fixture.row, fixture.displayName, fixture.dateMillis / 1000L, path, verifyContent = true)
+        }
+        val repo = LocalImageRepository(ctx)
+        val deadline = now() + 120_000L
+        var selected = emptyList<ImageFile>()
+        while (now() < deadline) {
+            selected = StagedCleanupRules.select(
+                allImages = runBlocking { repo.loadAllData().allImages },
+                sources = listOf(source),
+                nowMillis = System.currentTimeMillis()
+            ).allCandidateImages
+            if (selected.size >= count) break
+            SystemClock.sleep(1000)
+        }
+        check(selected.size == count && selected.map { it.uri }.toSet() == fixtureByUri.keys) {
+            "Staged source configured for $count fixtures; MediaStore yielded ${selected.size}"
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+        val ordered = selected.map { image ->
+            val fixture = fixtureByUri.getValue(image.uri)
+            check(image.displayName == fixture.displayName && image.dateAdded == fixture.dateMillis) {
+                "MediaStore changed the name or fixed DATE_ADDED of ${fixture.id}"
+            }
+            digest.update(
+                "${fixture.id}|${fixture.row.sha256}|${fixture.dateMillis}\n".toByteArray(Charsets.UTF_8)
+            )
+            fixture
+        }
+        prefs.hasStagedCleanupSourceChoice = true
+        prefs.stagedCleanupSourceKeys = setOf("${source.volumeName}|${source.relativePath}")
+        return ordered to digest.toHex()
+    }
+
+    fun measureOcrExperiment(mode: String?, count: Int?) {
+        val output = File(ctx.filesDir, "intent-ocr-dual-result.json")
+        val result = JSONObject()
+            .put("status", "error")
+            .put("mode", mode ?: JSONObject.NULL)
+            .put("candidateCount", count ?: JSONObject.NULL)
+        var phase = "configure"
+        try {
+            check(BuildConfig.DEBUG)
+            check(mode == "A" || mode == "B") { "ocrExperimentMode must be A or B" }
+            require(count != null && count in setOf(24, 96)) { "ocrExperimentCount must be 24 or 96" }
+            val parallelism = if (mode == "A") 1 else 2
+            val timeZone = TimeZone.getTimeZone("Asia/Shanghai")
+            val fixedNow = Calendar.getInstance(timeZone).apply {
+                clear()
+                set(2026, Calendar.NOVEMBER, 28, 12, 0)
+            }.timeInMillis
+            result.put("parallelism", parallelism)
+                .put("frozenNowMillis", fixedNow)
+                .put("timeZone", timeZone.id)
+                .put("debug", BuildConfig.DEBUG)
+                .put("deviceApi", android.os.Build.VERSION.SDK_INT)
+                .put("processId", android.os.Process.myPid())
+                .put("elapsedRealtimeMsAtConfiguration", SystemClock.elapsedRealtime())
+
+            phase = "stage"
+            val (fixtures, digest) = stageExperimentFixtures(count, fixedNow)
+            result.put("fixtureDigest", digest)
+                .put("expectedProtectedCount", fixtures.count { it.row.mustKeepProtected })
+            val byName = fixtures.associateBy { it.displayName }
+            val samples = Collections.synchronizedList(mutableListOf<IntentOcrExperiment.Sample>())
+            val segments = Collections.synchronizedList(mutableListOf<IntentBatchAnalyzer.Analysis>())
+            IntentOcrExperiment.start(
+                IntentOcrExperiment.Session(parallelism, fixedNow, timeZone, { samples.add(it) }, { segments.add(it) })
+            )
+            try {
+                phase = "open-page"
+                val activity = launchActivity()
+                try {
+                    awaitAppReady()
+                    openStagedCleanupCandidates()
+                    phase = "cold-scan"
+                    val measurement = measurePass("cold", "segmented", count, byName.keys, experiment = true).row
+                    result.put("firstCandidateId", byName.getValue(measurement.getString("firstCandidate")).id)
+                    measurement.remove("firstCandidate")
+                    for (key in measurement.keys()) {
+                        if (key != "mode") result.put(key, measurement.get(key))
+                    }
+                } finally {
+                    finishActivity(activity)
+                }
+            } finally {
+                IntentOcrExperiment.stop()
+            }
+
+            phase = "evidence"
+            val sampleSnapshot = synchronized(samples) { samples.toList() }
+            val segmentSnapshot = synchronized(segments) { segments.toList() }
+            val expectedChecked = if (count == 24) listOf(24) else listOf(24, 48, 72, 96)
+            val final = segmentSnapshot.lastOrNull() ?: error("Missing settled analysis")
+            val expectedNames = fixtures.map { it.displayName }
+            check(segmentSnapshot.map { it.checkedCandidates.size } == expectedChecked &&
+                segmentSnapshot.zip(expectedChecked).all { (segment, checked) ->
+                    segment.engineAvailable && !segment.stale && segment.assistRequestCount == 0 &&
+                        segment.usedCacheCount == 0 &&
+                        segment.checkedCandidates.map { it.image.displayName } == expectedNames.take(checked)
+                } && segmentSnapshot.sumOf { it.ocrAttemptCount } == count) {
+                "Settled segments differ from the fixed candidate order or expected cold counts"
+            }
+            check(sampleSnapshot.map { it.image.displayName } == expectedNames) {
+                "OCR samples differ from the fixed candidate order"
+            }
+            check(final.checkedCandidates.zip(fixtures).all { (candidate, fixture) ->
+                candidate.savedAtMillis == fixture.dateMillis
+            }) { "Analysis did not use the fixed MediaStore dates" }
+            fun candidateIds(items: List<IntentCandidate>) = items.map { byName.getValue(it.image.displayName).id }
+            result.put("samples", JSONArray(sampleSnapshot.map { sample ->
+                val fixture = byName.getValue(sample.image.displayName)
+                val recognized = sample.result as? OcrResult.Success
+                val textHash = MessageDigest.getInstance("SHA-256").apply {
+                    update((recognized?.text ?: "").toByteArray(Charsets.UTF_8))
+                }.toHex()
+                JSONObject().put("id", fixture.id).put("worker", sample.worker)
+                    .put("inputWidth", fixture.row.width).put("inputHeight", fixture.row.height)
+                    .put("decodedWidth", sample.decodedWidth).put("decodedHeight", sample.decodedHeight)
+                    .put("decodeNanos", sample.decodeNanos).put("nativeStartNanos", sample.nativeStartNanos)
+                    .put("nativeEndNanos", sample.nativeEndNanos)
+                    .put("result", when (sample.result) {
+                        is OcrResult.Success -> "success"
+                        OcrResult.Empty -> "empty"
+                        is OcrResult.Failed -> "failed"
+                        is OcrResult.Unavailable -> "unavailable"
+                    })
+                    .put("textSha256", textHash).put("confidence", (recognized?.meanConfidence ?: 0f).toDouble())
+            }))
+                .put("workers", JSONArray(sampleSnapshot.groupBy { it.worker }.toSortedMap().map { (worker, rows) ->
+                    JSONObject().put("worker", worker)
+                        .put("nativeCalls", rows.count { it.nativeEndNanos > it.nativeStartNanos })
+                        .put("firstNativeStartNanos", rows.minOf { it.nativeStartNanos })
+                        .put("lastNativeEndNanos", rows.maxOf { it.nativeEndNanos })
+                }))
+                .put("candidates", JSONArray(final.checkedCandidates.map { candidate ->
+                    val fixture = byName.getValue(candidate.image.displayName)
+                    val verdict = candidate.verdict
+                    JSONObject().put("id", fixture.id).put("savedAtMillis", candidate.savedAtMillis)
+                        .put("expectedProtected", fixture.row.mustKeepProtected)
+                        .put("category", verdict.category.name).put("expiry", verdict.expiry.name)
+                        .put("deadlineMillis", verdict.deadlineMillis ?: JSONObject.NULL)
+                        .put("isProtectionExclusion", verdict.isProtectionExclusion)
+                        .put("isCleanable", verdict.recommendation.isCleanable)
+                        .put("recommendation", verdict.recommendation.name)
+                        .put("ocrConfidence", verdict.ocrConfidence.toDouble())
+                }))
+                .put("finalLists", JSONObject()
+                    .put("ordered", JSONArray(candidateIds(final.batch.ordered)))
+                    .put("recommended", JSONArray(candidateIds(final.batch.recommended)))
+                    .put("lowerPriority", JSONArray(candidateIds(final.batch.lowerPriority)))
+                    .put("uncertain", JSONArray(candidateIds(final.batch.uncertain)))
+                    .put("excluded", JSONArray(candidateIds(final.batch.excluded))))
+                .put("status", "ok")
+        } catch (failure: Throwable) {
+            result.put("failurePhase", phase).put("failureType", failure.javaClass.simpleName)
+            throw failure
+        } finally {
+            output.writeText(result.toString(2))
+        }
+    }
+
     private data class PairedFixture(
         val names: Set<String>,
         val fixtureDigest: String,
@@ -588,7 +803,8 @@ internal class IntentBatchPageBenchmark {
         mode: String,
         candidateCount: Int,
         names: Set<String>,
-        capacity: Int? = null
+        capacity: Int? = null,
+        experiment: Boolean = false
     ): Measurement {
         fun reject(reason: String, started: Long? = null): Nothing {
             if (capacity == null) recordInvalidEntry(pass, reason, started)
@@ -599,6 +815,7 @@ internal class IntentBatchPageBenchmark {
         if (batchSnapshot(names)?.status != null) reject("result-visible-before-click")
         val tap = "input tap ${target.centerX()} ${target.centerY()}"
         val peakBefore = peakResidentKiB()
+        val entryNanoTime = System.nanoTime()
         val started = SystemClock.elapsedRealtime()
         // Dispatch once. A late action may have already started a cold analysis.
         try {
@@ -659,7 +876,9 @@ internal class IntentBatchPageBenchmark {
         assertEquals(candidateCount, attempts + hits)
         if (pass == "cold") {
             assertEquals(0, hits)
-            if (mode == "segmented") assertTrue("冷轮必须点击继续扫描", continueClicks.isNotEmpty())
+            if (mode == "segmented" && (!experiment || candidateCount > 24)) {
+                assertTrue("冷轮必须点击继续扫描", continueClicks.isNotEmpty())
+            }
         } else {
             assertTrue("暖轮必须复用缓存", hits > 0)
         }
@@ -680,6 +899,14 @@ internal class IntentBatchPageBenchmark {
                 JSONObject().put("checked", checked).put("elapsedMs", elapsed)
             }))
             .put("ocrStatus", ocrStatus)
+        if (experiment) {
+            row.put("continuePollIntervalMs", 50)
+                .put("entryElapsedRealtimeMs", started)
+                .put("firstEligibleElapsedRealtimeMs", firstReadyAt)
+                .put("completionElapsedRealtimeMs", fullReadyAt)
+                .put("entryNanoTime", entryNanoTime)
+                .put("segments", JSONArray(segments.map(AnalysisSegment::toJson)))
+        }
         val resultCache = if (capacity != null) {
             val cache = segments.map { it.cache ?: reject("missing-capacity-diagnostics", started) }
             val digest = cache.first().digest

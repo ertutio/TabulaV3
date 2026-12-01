@@ -8,6 +8,7 @@ import com.googlecode.tesseract.android.TessBaseAPI
 import java.io.File
 import java.io.FileOutputStream
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
@@ -25,7 +26,8 @@ import kotlinx.coroutines.withContext
  */
 class TesseractTextRecognizer(
     private val context: Context,
-    private val language: String = "chi_sim"
+    private val language: String = "chi_sim",
+    private val preparedData: (() -> File)? = null
 ) : TextRecognizer {
 
     override val engineId: String get() = "tesseract4android-4.8.0/$language"
@@ -50,7 +52,7 @@ class TesseractTextRecognizer(
             engine?.let { return it }
             initFailure?.let { return null }
             return try {
-                val dataDir = prepareTrainedData()
+                val dataDir = preparedData?.invoke() ?: prepareTrainedData(context, language)
                 val api = TessBaseAPI()
                 val ok = api.init(dataDir.absolutePath, language, TessBaseAPI.OEM_LSTM_ONLY)
                 if (!ok) {
@@ -69,33 +71,28 @@ class TesseractTextRecognizer(
         }
     }
 
-    /** 把 assets/ocr/<lang>.traineddata 解压到 `filesDir/ocr/tessdata/`（幂等）。 */
-    private fun prepareTrainedData(): File {
-        val dataDir = File(context.filesDir, "ocr")
-        val tessDir = File(dataDir, "tessdata").apply { mkdirs() }
-        val target = File(tessDir, "$language.traineddata")
-        if (target.exists() && target.length() > MIN_MODEL_BYTES) return dataDir
-        val assetName = "ocr/$language.traineddata"
-        context.assets.open(assetName).use { input ->
-            FileOutputStream(target).use { output -> input.copyTo(output, DEFAULT_BUFFER_SIZE) }
-        }
-        return dataDir
-    }
-
     override suspend fun recognize(bitmap: Bitmap): OcrResult = recognize(bitmap, null)
 
     internal suspend fun recognize(
         bitmap: Bitmap,
-        onNativeRecognition: ((Long) -> Unit)?
+        onNativeRecognition: ((Long, Long) -> Unit)?
     ): OcrResult = withContext(Dispatchers.Default) {
-        synchronized(this@TesseractTextRecognizer) {
+        recognizeOnCurrentThread(bitmap, onNativeRecognition)
+    }
+
+    internal suspend fun recognizeOnCurrentThread(
+        bitmap: Bitmap,
+        onNativeRecognition: ((Long, Long) -> Unit)?
+    ): OcrResult {
+        val caller = currentCoroutineContext()
+        return synchronized(this) {
             // A cancelled caller may have been waiting for a previous native call to finish.
-            ensureActive()
+            caller.ensureActive()
             recognizeLocked(bitmap, onNativeRecognition)
         }
     }
 
-    private fun recognizeLocked(bitmap: Bitmap, onNativeRecognition: ((Long) -> Unit)?): OcrResult {
+    private fun recognizeLocked(bitmap: Bitmap, onNativeRecognition: ((Long, Long) -> Unit)?): OcrResult {
         val api = ensureEngine() ?: return OcrResult.Unavailable(
             initFailure ?: "OCR 引擎不可用"
         )
@@ -108,7 +105,7 @@ class TesseractTextRecognizer(
                 raw = api.getUTF8Text().orEmpty()
                 confidence = (api.meanConfidence().coerceIn(0, 100)) / 100f
             } finally {
-                onNativeRecognition?.invoke(System.nanoTime() - nativeStarted)
+                onNativeRecognition?.invoke(nativeStarted, System.nanoTime())
             }
             val lines = raw.split('\n')
                 .map { it.trim() }
@@ -133,6 +130,20 @@ class TesseractTextRecognizer(
     companion object {
         /** 小于这个字节数的模型文件视为解压不完整，重新解压。 */
         private const val MIN_MODEL_BYTES = 1_000_000L
+
+        /** Prepare the bundled model before passing its data directory to TessBaseAPI. */
+        @Synchronized
+        internal fun prepareTrainedData(context: Context, language: String): File {
+            val dataDir = File(context.filesDir, "ocr")
+            val tessDir = File(dataDir, "tessdata").apply { mkdirs() }
+            val target = File(tessDir, "$language.traineddata")
+            if (target.exists() && target.length() > MIN_MODEL_BYTES) return dataDir
+            val assetName = "ocr/$language.traineddata"
+            context.assets.open(assetName).use { input ->
+                FileOutputStream(target).use { output -> input.copyTo(output, DEFAULT_BUFFER_SIZE) }
+            }
+            return dataDir
+        }
 
         /**
          * 解码一张图给 OCR 用。

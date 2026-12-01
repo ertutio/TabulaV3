@@ -68,6 +68,8 @@ class IntentBatchAnalyzer(
     private val assistCachePrefix: String = "assist"
 ) {
 
+    internal var experimentRun: IntentOcrExperiment.Run? = null
+
     /** 一次分析的结果。 */
     data class Analysis(
         val batch: IntentBatch,
@@ -111,6 +113,8 @@ class IntentBatchAnalyzer(
 
         require(maxOcrAttempts == null || (maxOcrAttempts > 0 && !assistEnabled))
         require(previouslyChecked.size <= images.size)
+        val experiment = experimentRun
+        require(experiment == null || (!assistEnabled && cacheReader != null))
         val readCache = cacheReader ?: cache::read
         val inputs = mutableListOf<IntentCandidateInput>()
         val cacheableFingerprints = mutableMapOf<Int, String>()
@@ -132,7 +136,7 @@ class IntentBatchAnalyzer(
 
         if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
         val initializationStart = timings?.let { System.nanoTime() }
-        val engineAvailable = recognizer.isAvailable
+        val engineAvailable = experiment?.initialize() ?: recognizer.isAvailable
         if (timings != null && initializationStart != null) {
             timings.initializationNanos = System.nanoTime() - initializationStart
         }
@@ -159,16 +163,23 @@ class IntentBatchAnalyzer(
             }
         }
 
+        fun fingerprintOf(image: ImageFile) = IntentVerdictCache.mediaFingerprint(
+            image.volumeName, image.id, image.size, image.dateModified
+        )
+        fun readVerdict(identity: String, fingerprint: String) =
+            readCache(identity, fingerprint, recognizer.engineId, assistTag, nowMillis)
+
+        var prefetchedIndex = -1
+        var prefetched: IntentOcrExperiment.Sample? = null
+
         publishChecked(previouslyChecked.size)
         for (index in previouslyChecked.size until images.size) {
             val image = images[index]
             ensureActive()
             if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
             val identity = IntentBatchBuilder.cleanupIdentity(image)
-            val fingerprint = IntentVerdictCache.mediaFingerprint(
-                image.volumeName, image.id, image.size, image.dateModified
-            )
-            val cached = readCache(identity, fingerprint, recognizer.engineId, assistTag, nowMillis)
+            val fingerprint = fingerprintOf(image)
+            val cached = readVerdict(identity, fingerprint)
             if (cached != null) {
                 cachedCount++
                 inputs += IntentCandidateInput(
@@ -182,7 +193,44 @@ class IntentBatchAnalyzer(
                 continue
             }
             if (maxOcrAttempts != null && ocrCount == maxOcrAttempts) break
-            val ocr = runCatching { recognizeOne(image, timings) }.getOrElse { error ->
+            val ocr = runCatching {
+                if (experiment == null) {
+                    recognizeOne(image, recognizer, observe = timings?.let { it::record })
+                } else {
+                    val sample = if (prefetchedIndex == index) {
+                        checkNotNull(prefetched).also {
+                            prefetchedIndex = -1
+                            prefetched = null
+                        }
+                    } else {
+                        val secondIndex = if (experiment.session.parallelism == 2 &&
+                            (maxOcrAttempts == null || ocrCount + 1 < maxOcrAttempts)
+                        ) {
+                            ((index + 1) until images.size).firstOrNull { next ->
+                                val candidate = images[next]
+                                readVerdict(IntentBatchBuilder.cleanupIdentity(candidate), fingerprintOf(candidate)) == null
+                            }
+                        } else null
+                        if (secondIndex == null) {
+                            recognizeExperiment(experiment, 1, image)
+                        } else {
+                            val (first, second) = orderedOcrPair(
+                                first = { recognizeExperiment(experiment, 1, image) },
+                                second = { recognizeExperiment(experiment, 2, images[secondIndex]) }
+                            )
+                            prefetchedIndex = secondIndex
+                            prefetched = second
+                            first
+                        }
+                    }
+                    ensureActive()
+                    experiment.ensureOpen()
+                    if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
+                    timings?.record(sample)
+                    experiment.session.onSample(sample)
+                    sample.result
+                }
+            }.getOrElse { error ->
                 if (error is CancellationException) throw error
                 OcrResult.Failed(error.javaClass.simpleName)
             }
@@ -254,7 +302,13 @@ class IntentBatchAnalyzer(
             synchronized(cache) {
                 ensureActive()
                 if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
-                cache.writeBatch(writes, recognizer.engineId, assistTag) { ensureActive() }
+                if (experiment == null) {
+                    cache.writeBatch(writes, recognizer.engineId, assistTag) { ensureActive() }
+                } else {
+                    experiment.whileOpen {
+                        cache.writeBatch(writes, recognizer.engineId, assistTag) { ensureActive() }
+                    }
+                }
             }
             if (timings != null && cacheWriteStart != null) {
                 timings.cacheWriteNanos = System.nanoTime() - cacheWriteStart
@@ -279,25 +333,50 @@ class IntentBatchAnalyzer(
         images.forEach { cache.invalidate(IntentBatchBuilder.cleanupIdentity(it)) }
     }
 
-    private suspend fun recognizeOne(image: ImageFile, timings: Timings?): OcrResult {
-        val decodeStart = timings?.let { System.nanoTime() }
-        val decoded: Bitmap? = try {
+    private suspend fun recognizeExperiment(
+        run: IntentOcrExperiment.Run, worker: Int, image: ImageFile
+    ): IntentOcrExperiment.Sample = run.recognize(worker) { engine ->
+        var sample: IntentOcrExperiment.Sample? = null
+        recognizeOne(image, engine, worker, beforeRecognition = run::ensureOpen) { sample = it }
+        checkNotNull(sample)
+    }
+
+    private suspend fun recognizeOne(
+        image: ImageFile,
+        engine: TextRecognizer,
+        worker: Int = 0,
+        beforeRecognition: (() -> Unit)? = null,
+        observe: ((IntentOcrExperiment.Sample) -> Unit)?
+    ): OcrResult {
+        val decodeStart = if (observe == null) 0L else System.nanoTime()
+        val bitmap: Bitmap? = try {
             TesseractTextRecognizer.decodeForOcr(context, image.uri)
         } catch (e: SecurityException) {
             null
         }
-        if (timings != null && decodeStart != null) timings.decodeNanos += System.nanoTime() - decodeStart
-        val bitmap = decoded ?: return OcrResult.Failed("decode")
+        val decodeNanos = if (observe == null) 0L else System.nanoTime() - decodeStart
+        var start = 0L
+        var end = 0L
+        val nativeTiming: ((Long, Long) -> Unit)? = observe?.let {
+            { from, to -> start = from; end = to }
+        }
         return try {
             currentCoroutineContext().ensureActive()
-            timings?.decodedSizes?.add(bitmap.width to bitmap.height)
-            if (timings != null && recognizer is TesseractTextRecognizer) {
-                recognizer.recognize(bitmap) { timings.nativeRecognitionNanos += it }
-            } else {
-                recognizer.recognize(bitmap)
+            beforeRecognition?.invoke()
+            val result = when {
+                bitmap == null -> OcrResult.Failed("decode")
+                engine is TesseractTextRecognizer && worker > 0 ->
+                    engine.recognizeOnCurrentThread(bitmap, nativeTiming)
+                engine is TesseractTextRecognizer && nativeTiming != null ->
+                    engine.recognize(bitmap, nativeTiming)
+                else -> engine.recognize(bitmap)
             }
+            observe?.invoke(IntentOcrExperiment.Sample(
+                image, worker, bitmap?.width ?: 0, bitmap?.height ?: 0, decodeNanos, start, end, result
+            ))
+            result
         } finally {
-            if (!bitmap.isRecycled) bitmap.recycle()
+            if (bitmap != null && !bitmap.isRecycled) bitmap.recycle()
         }
     }
 
@@ -307,6 +386,12 @@ class IntentBatchAnalyzer(
         var nativeRecognitionNanos = 0L
         var cacheWriteNanos = 0L
         val decodedSizes = mutableListOf<Pair<Int, Int>>()
+
+        fun record(sample: IntentOcrExperiment.Sample) {
+            decodeNanos += sample.decodeNanos
+            nativeRecognitionNanos += sample.nativeEndNanos - sample.nativeStartNanos
+            if (sample.decodedWidth > 0) decodedSizes += sample.decodedWidth to sample.decodedHeight
+        }
 
         fun finish() = IntentBatchTimings(
             initializationNanos, decodeNanos, nativeRecognitionNanos, cacheWriteNanos, decodedSizes.toList()

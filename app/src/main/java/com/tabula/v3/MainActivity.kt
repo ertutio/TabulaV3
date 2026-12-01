@@ -181,6 +181,7 @@ import com.tabula.v3.data.intent.IntentBatch
 import com.tabula.v3.data.intent.IntentBatchAnalyzer
 import com.tabula.v3.data.intent.IntentBatchBuilder
 import com.tabula.v3.data.intent.IntentBatchProgress
+import com.tabula.v3.data.intent.IntentOcrExperiment
 import com.tabula.v3.data.intent.IntentTesseractFactory
 import com.tabula.v3.data.intent.IntentVerdictCache
 import com.tabula.v3.data.intent.IntentAssistAuthorization
@@ -365,6 +366,7 @@ class MainActivity : ComponentActivity() {
 
     private fun invalidateIntentGeneration() {
         synchronized(intentVerdictCache) { intentBatchGeneration.incrementAndGet() }
+        IntentOcrExperiment.current()?.closeRun()
     }
 
     override fun onDestroy() {
@@ -742,6 +744,7 @@ private fun TabulaApp(
     // 「旧结果覆盖新批次」不可能发生——这一层不依赖协程取消是否及时。
     // 在途分析任务：关开关/离开页面时取消它，尽快停掉原生 OCR 与网络 IO。
     var intentBatchJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var intentOcrExperimentRun by remember { mutableStateOf<IntentOcrExperiment.Run?>(null) }
     // 当前批次的文字辅助实例（默认 null = 关闭）。换批/关开关/离开页面时作废。
     // 类型用 [InvalidatableTextAssist]：两个服务（DeepSeek / OpenCode Go）都能装进来，
     // 上层只依赖「可作废」这一条契约，不必对每个具体类写一次 when。
@@ -1180,10 +1183,14 @@ private fun TabulaApp(
      * 2. 取消在途 Job → 尽快停掉原生 OCR 与网络 IO（省电、省流量）；
      * 3. 让共用的文字辅助失效 → 它的 classify 之后一律返回空/过期建议。
      */
-    fun cancelIntentAnalysis() {
+    fun cancelIntentAnalysis(keepExperimentRun: Boolean = false) {
         synchronized(intentVerdictCache) { intentBatchGeneration.incrementAndGet() }
         intentBatchJob?.cancel()
         intentBatchJob = null
+        if (!keepExperimentRun) {
+            intentOcrExperimentRun?.close()
+            intentOcrExperimentRun = null
+        }
         intentBatchAssistant?.invalidate()
         intentBatchAssistant = null
         intentBatchProgress = null
@@ -1266,7 +1273,7 @@ private fun TabulaApp(
         } else {
             emptyMap()
         }
-        cancelIntentAnalysis()
+        cancelIntentAnalysis(keepExperimentRun = checkpoint != null)
         if (recheckSelections) intentBatchSelectedKeys = emptySet()
         if (checkpoint == null) {
             intentScan = null
@@ -1308,11 +1315,12 @@ private fun TabulaApp(
         }
         intentBatchAssistant = assistant
 
+        val experiment = if (allowAssist) null else IntentOcrExperiment.current()
         // 候选范围 = 暂存清理当前看到的全部照片（含未到期的，排序可以解释它们为什么排后面）
         val scan = checkpoint ?: IntentScan(
             images = stagedCleanupSelection?.allCandidateImages.orEmpty(),
-            nowMillis = System.currentTimeMillis(),
-            timeZone = java.util.TimeZone.getDefault(),
+            nowMillis = experiment?.nowMillis ?: System.currentTimeMillis(),
+            timeZone = experiment?.timeZone ?: java.util.TimeZone.getDefault(),
             retainedKeys = preferences.stagedCleanupRetainedIdentityKeys,
             usedTextAssist = allowAssist,
             cacheReader = if (allowAssist) null else intentVerdictCache.snapshotReader(),
@@ -1329,6 +1337,10 @@ private fun TabulaApp(
                     }
                     return@launch
                 }
+                val experimentRun = experiment?.let { session ->
+                    intentOcrExperimentRun?.takeIf { it.session === session && it.isOpen() }
+                        ?: session.open(context).also { intentOcrExperimentRun = it }
+                }
                 val analyzer = IntentBatchAnalyzer(
                     context = context,
                     recognizer = IntentTesseractFactory.get(context),
@@ -1342,29 +1354,32 @@ private fun TabulaApp(
                         IntentAssistService.OPENCODE_GO -> "assist-opencode-go"
                     }
                 )
+                analyzer.experimentRun = experimentRun
                 val cachedBefore = scan.benchmarkCandidateDigest?.let {
                     intentVerdictCache.retainedIdentityKeys()
                 }
                 var timings: IntentBatchTimings? = null
-                val analysis = analyzer.analyze(
-                    images = scan.images,
-                    batchLimit = MAX_INTENT_BATCH,
-                    nowMillis = scan.nowMillis,
-                    retainedIdentityKeys = scan.retainedKeys,
-                    timeZone = scan.timeZone,
-                    allowTextAssist = allowAssist,
-                    startedGeneration = generationAtStart,
-                    onTimings = if (BuildConfig.DEBUG) ({ timings = it }) else null,
-                    maxOcrAttempts = INTENT_SCAN_OCR_BUDGET.takeUnless { allowAssist },
-                    previouslyChecked = scan.checked,
-                    cacheReader = scan.cacheReader
-                ) { progress ->
-                    withContext(Dispatchers.Main.immediate) {
-                        if (intentBatchGeneration.get() == generationAtStart) {
-                            intentBatchProgress = progress
+                suspend fun analyzeSegment(): IntentBatchAnalyzer.Analysis =
+                    analyzer.analyze(
+                        images = scan.images,
+                        batchLimit = MAX_INTENT_BATCH,
+                        nowMillis = scan.nowMillis,
+                        retainedIdentityKeys = scan.retainedKeys,
+                        timeZone = scan.timeZone,
+                        allowTextAssist = allowAssist,
+                        startedGeneration = generationAtStart,
+                        onTimings = if (BuildConfig.DEBUG) ({ timings = it }) else null,
+                        maxOcrAttempts = INTENT_SCAN_OCR_BUDGET.takeUnless { allowAssist },
+                        previouslyChecked = scan.checked,
+                        cacheReader = scan.cacheReader
+                    ) { progress ->
+                        withContext(Dispatchers.Main.immediate) {
+                            if (intentBatchGeneration.get() == generationAtStart) {
+                                intentBatchProgress = progress
+                            }
                         }
                     }
-                }
+                val analysis = experimentRun?.segment { analyzeSegment() } ?: analyzeSegment()
                 // 代际不符 = 用户已经换了批/关了开关/离开了页面：**丢弃**，不写界面
                 if (analysis.stale || intentBatchGeneration.get() != generationAtStart) {
                     return@launch
@@ -1387,8 +1402,19 @@ private fun TabulaApp(
                     )
                 }
                 intentBatchEngineNote = analysis.engineNote
-                if (!analysis.engineAvailable) return@launch
-                intentBatch = analysis.batch
+                if (!analysis.engineAvailable) {
+                    experimentRun?.close()
+                    if (intentOcrExperimentRun === experimentRun) intentOcrExperimentRun = null
+                    return@launch
+                }
+                if (experimentRun != null) {
+                    experimentRun.whileOpen {
+                        experimentRun.session.onSegment(analysis)
+                        intentBatch = analysis.batch
+                    }
+                } else {
+                    intentBatch = analysis.batch
+                }
                 val checkedByKey = analysis.checkedCandidates.associateBy(::intentIdentityOf)
                 val pendingSelections = scan.pendingSelections.filterKeys { key ->
                     key !in checkedByKey && scan.images.any { cleanupIdentityKey(it) == key }
@@ -1417,6 +1443,10 @@ private fun TabulaApp(
                     if (updatedScan.cacheHits > 0) append("，复用缓存 ${updatedScan.cacheHits} 张")
                     if (analysis.assistRequestCount > 0) append("，文字辅助 ${analysis.assistRequestCount} 次")
                     append("，用时 ${updatedScan.elapsedMillis} ms")
+                }
+                if (experimentRun != null && updatedScan.checked.size == updatedScan.images.size) {
+                    experimentRun.close()
+                    intentOcrExperimentRun = null
                 }
             } catch (e: CancellationException) {
                 throw e
