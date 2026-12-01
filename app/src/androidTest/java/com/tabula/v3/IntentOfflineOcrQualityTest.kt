@@ -3,7 +3,6 @@ package com.tabula.v3
 import android.content.Context
 import com.tabula.v3.data.intent.TextRecognizer
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -25,6 +24,8 @@ import java.util.TimeZone
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
+import org.junit.Assume.assumeTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -69,6 +70,11 @@ class IntentOfflineOcrQualityTest {
     }
 
     private var output: java.io.PrintWriter? = null
+
+    @Before
+    fun requireExperimentOptIn() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("offlineOcrQuality") == "ppocr")
+    }
 
     @Test fun offlineSmoke() = runBlocking {
         val engine = candidate()
@@ -176,8 +182,14 @@ class IntentOfflineOcrQualityTest {
                     } else if (benchmarkProtection && rows[0].isProtectionExclusion && !rows[1].isProtectionExclusion) {
                         risks += "${fixture.id}: became a cleanup candidate"
                     }
-                    if ((benchmarkProtection || validCoupon) && rows[0].recommendation.name != "RECOMMEND" && rows[1].recommendation.name == "RECOMMEND") {
-                        risks += "${fixture.id}: newly recommended cleanup"
+                    val goldDisallowsRecommendation = protected || validCoupon ||
+                        (fixture.suite == "mini" && fixture.expectedTier == "uncertain")
+                    val newlyRecommendedProtected =
+                        benchmarkProtection && rows[0].recommendation.name != "RECOMMEND"
+                    if ((goldDisallowsRecommendation || newlyRecommendedProtected) &&
+                        rows[1].recommendation.name == "RECOMMEND"
+                    ) {
+                        risks += "${fixture.id}: recommended cleanup against protection or gold label"
                     }
                     if (validCoupon && rows[1].expiry.name == "EXPIRED") {
                         risks += "${fixture.id}: valid coupon misclassified as expired"

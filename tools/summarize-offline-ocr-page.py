@@ -35,6 +35,16 @@ if engine == "ppocr":
         for line in log.splitlines() if "PpOcrExperiment" in line and "event=initialize" in line
     ]
     assert len(init_events) == 1 and init_events[0]["result"] == "ready", init_events
+    extract_events = [
+        dict(re.findall(r"(\w+)=([^\s]+)", line))
+        for line in log.splitlines() if "PpOcrExperiment" in line and "event=extract" in line
+    ]
+    assert len(extract_events) == 96, len(extract_events)
+    assert all(event["result"] in {"Success", "Empty"} for event in extract_events), extract_events
     sample["candidateInitialization"] = init_events[0]
+    sample["candidateExtractCounts"] = {
+        result: sum(event["result"] == result for event in extract_events)
+        for result in ("Success", "Empty")
+    }
 sample["engineSegments"] = details
 print(json.dumps(sample, indent=2, ensure_ascii=False))

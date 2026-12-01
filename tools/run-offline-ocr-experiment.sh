@@ -63,9 +63,9 @@ disable_network() {
 quality_suite() {
     local method=$1 name=$2 expected=$3 dest="$root/$2"
     local status=0
-    instrument "$dest" "$quality_class#$method" 1 || status=$?
-    adb pull "/sdcard/Android/data/$app/files/offline-ocr-quality/$name.jsonl" "$dest/$name.jsonl"
-    python3 tools/report-offline-ocr-quality.py "$dest/$name.jsonl" "$expected" > "$dest/report.md"
+    instrument "$dest" "$quality_class#$method" 1 -e offlineOcrQuality ppocr || status=$?
+    adb pull "/sdcard/Android/data/$app/files/offline-ocr-quality/$name.jsonl" "$dest/$name.jsonl" || return 1
+    python3 tools/report-offline-ocr-quality.py "$dest/$name.jsonl" "$expected" > "$dest/report.md" || return 1
     test "$status" = 0
 }
 
@@ -76,6 +76,7 @@ lifecycle() {
         backgroundResumeDuringThirdSegmentPreservesPublishedResults; do
         fresh_install B "$root/$method"
         instrument "$root/$method" "$flow_class#$method" 1 -e offlineOcrLateReturn ppocr
+        grep -Fq 'late native result returned: pp-ocrv5-' "$root/$method/metrics.txt"
     done
 }
 
@@ -87,7 +88,8 @@ case "$phase" in
     quality)
         disable_network
         fresh_install B "$root/smoke"
-        instrument "$root/smoke" "$quality_class#offlineSmoke" 1
+        instrument "$root/smoke" "$quality_class#offlineSmoke" 1 -e offlineOcrQuality ppocr
+        grep -Fq 'cache isolation verified in both directions' "$root/smoke/metrics.txt"
         quality_status=0
         if quality_suite compareSevenGold seven 7; then
             quality_suite compareExpanded96 expanded96 96 || quality_status=$?
