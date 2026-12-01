@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       run_recovery_only:
-        description: 'Run only the two background recovery page tests'
+        description: 'Run only the three background recovery page tests'
         type: boolean
         default: false
       run_large_batch:
@@ -282,7 +282,7 @@ jobs:
             # 现在定位改为「只取有可点祖先的列表行缩略图」，并轮询等到
             # 「已选 N 张」真的更新（a11y 快照比状态慢一拍），本机复跑
             # `OK (1 test)` 全链路通过。断言恢复为精确匹配。
-            grep -Fx 'OK (16 tests)' device-results/instrumentation-page.txt
+            grep -Fx 'OK (17 tests)' device-results/instrumentation-page.txt
             grep -F '[ocr-ui-benchmark] ' device-results/stdout-page.txt > device-results/ocr-ui-benchmark.txt
             test "$(wc -l < device-results/ocr-ui-benchmark.txt)" -eq 2
             # #105 大批量 OCR 基线（96 张夹具 + 410 张容量边界）：只在显式开启时跑。
@@ -322,11 +322,11 @@ jobs:
             mkdir -p device-results
             adb install -r device-apks/app-debug.apk
             adb install -r device-apks/app-debug-androidTest.apk
-            timeout 1500s adb shell am instrument -w -r -e class com.tabula.v3.IntentBatchPageFlowTest#assistResultReturnsToLocalTierAfterBackgroundResume,com.tabula.v3.IntentBatchPageFlowTest#backgroundResumeDuringThirdSegmentPreservesPublishedResults com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-page.txt 2>&1 || true
+            timeout 1500s adb shell am instrument -w -r -e class com.tabula.v3.IntentBatchPageFlowTest#assistResultReturnsToLocalTierAfterBackgroundResume,com.tabula.v3.IntentBatchPageFlowTest#backgroundResumeDuringThirdSegmentPreservesPublishedResults,com.tabula.v3.IntentBatchPageFlowTest#changedSecondSegmentSelectionIsNotRestoredAcrossBackgrounds com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-page.txt 2>&1 || true
             cat device-results/instrumentation-page.txt
             adb logcat -d -s System.out > device-results/stdout-page.txt
             grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-page.txt > device-results/summary-page.txt
-            grep -Fx 'OK (2 tests)' device-results/instrumentation-page.txt
+            grep -Fx 'OK (3 tests)' device-results/instrumentation-page.txt
       - name: Verify large-batch results
         if: ${{ always() && env.RUN_LARGE_BATCH == 'true' }}
         run: |

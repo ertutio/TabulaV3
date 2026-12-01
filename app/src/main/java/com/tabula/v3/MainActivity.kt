@@ -208,6 +208,16 @@ private const val MAX_INTENT_BATCH = 10
 /** 候选的媒体身份键，与暂存清理同口径（卷|ID）。 */
 private const val INTENT_SCAN_OCR_BUDGET = 24
 
+private data class IntentSelectionSnapshot(
+    val contentDigest: String,
+    val dateAdded: Long
+) {
+    constructor(image: ImageFile) : this(IntentCommitGuard.contentDigest(image), image.dateAdded)
+
+    fun matches(image: ImageFile): Boolean =
+        contentDigest == IntentCommitGuard.contentDigest(image) && dateAdded == image.dateAdded
+}
+
 private data class IntentScan(
     val images: List<ImageFile>,
     val nowMillis: Long,
@@ -216,7 +226,7 @@ private data class IntentScan(
     val usedTextAssist: Boolean,
     val cacheReader: ((String, String, String, String, Long) -> IntentVerdict?)?,
     val checked: List<IntentCandidate> = emptyList(),
-    val pendingSelectionKeys: Set<String> = emptySet(),
+    val pendingSelections: Map<String, IntentSelectionSnapshot> = emptyMap(),
     val ocrAttempts: Int = 0,
     val cacheHits: Int = 0,
     val elapsedMillis: Long = 0
@@ -1226,7 +1236,16 @@ private fun TabulaApp(
             (intentBatchProgress != null && intentBatchProgress != IntentBatchProgress.Stopped ||
                 intentBatchSaving || checkpoint.checked.size >= checkpoint.images.size)
         ) return
+        // Capture the checked version before discarding the old batch.
+        val selectionsToRecheck = if (recheckSelections) {
+            intentScan?.checked.orEmpty()
+                .filter { intentIdentityOf(it) in intentBatchSelectedKeys }
+                .associate { intentIdentityOf(it) to IntentSelectionSnapshot(it.image) }
+        } else {
+            emptyMap()
+        }
         cancelIntentAnalysis()
+        if (recheckSelections) intentBatchSelectedKeys = emptySet()
         if (checkpoint == null) {
             intentScan = null
             intentBatch = null
@@ -1267,23 +1286,24 @@ private fun TabulaApp(
         }
         intentBatchAssistant = assistant
 
+        // 候选范围 = 暂存清理当前看到的全部照片（含未到期的，排序可以解释它们为什么排后面）
+        val scan = checkpoint ?: IntentScan(
+            images = stagedCleanupSelection?.allCandidateImages.orEmpty(),
+            nowMillis = System.currentTimeMillis(),
+            timeZone = java.util.TimeZone.getDefault(),
+            retainedKeys = preferences.stagedCleanupRetainedIdentityKeys,
+            usedTextAssist = allowAssist,
+            cacheReader = if (allowAssist) null else intentVerdictCache.snapshotReader(),
+            pendingSelections = selectionsToRecheck
+        )
+        if (selectionsToRecheck.isNotEmpty() && scan.images.isNotEmpty()) intentScan = scan
+
         intentBatchJob = scope.launch {
             try {
-                // 候选范围 = 暂存清理当前看到的全部照片（含未到期的，排序可以解释它们为什么排后面）
-                val scan = checkpoint ?: IntentScan(
-                    images = stagedCleanupSelection?.allCandidateImages.orEmpty(),
-                    nowMillis = System.currentTimeMillis(),
-                    timeZone = java.util.TimeZone.getDefault(),
-                    retainedKeys = preferences.stagedCleanupRetainedIdentityKeys,
-                    usedTextAssist = allowAssist,
-                    cacheReader = if (allowAssist) null else intentVerdictCache.snapshotReader(),
-                    pendingSelectionKeys = if (recheckSelections) intentBatchSelectedKeys else emptySet()
-                )
                 if (scan.images.isEmpty()) {
                     if (intentBatchGeneration.get() == generationAtStart) {
                         intentBatch = IntentBatch(emptyList(), emptyList(), emptyList(), emptyList(), 0)
                         intentBatchStatus = "这些来源里没有候选"
-                        if (recheckSelections) intentBatchSelectedKeys = emptySet()
                     }
                     return@launch
                 }
@@ -1337,14 +1357,13 @@ private fun TabulaApp(
                 intentBatchEngineNote = analysis.engineNote
                 if (!analysis.engineAvailable) return@launch
                 intentBatch = analysis.batch
-                val pendingKeys = if (scan.pendingSelectionKeys.isEmpty()) emptySet() else {
-                    val checkedKeys = analysis.checkedCandidates.mapTo(mutableSetOf(), ::intentIdentityOf)
-                    scan.images.map(::cleanupIdentityKey)
-                        .filterTo(mutableSetOf()) { it in scan.pendingSelectionKeys && it !in checkedKeys }
+                val checkedByKey = analysis.checkedCandidates.associateBy(::intentIdentityOf)
+                val pendingSelections = scan.pendingSelections.filterKeys { key ->
+                    key !in checkedByKey && scan.images.any { cleanupIdentityKey(it) == key }
                 }
                 val updatedScan = scan.copy(
                     checked = analysis.checkedCandidates,
-                    pendingSelectionKeys = pendingKeys,
+                    pendingSelections = pendingSelections,
                     ocrAttempts = scan.ocrAttempts + analysis.ocrAttemptCount,
                     cacheHits = scan.cacheHits + analysis.usedCacheCount,
                     elapsedMillis = scan.elapsedMillis + analysis.elapsedMillis
@@ -1353,11 +1372,14 @@ private fun TabulaApp(
                 val validKeys = analysis.checkedCandidates
                     .filter { it.verdict.recommendation.isCleanable }
                     .mapTo(mutableSetOf(), ::intentIdentityOf)
-                // Restored selections become actionable only after a local verdict.
-                val requestedKeys = intentBatchSelectedKeys + scan.pendingSelectionKeys
-                val removed = (requestedKeys - validKeys - pendingKeys).size
+                val restoredKeys = scan.pendingSelections.filter { (key, snapshot) ->
+                    key in validKeys && snapshot.matches(checkedByKey.getValue(key).image)
+                }.keys
+                val requestedKeys = intentBatchSelectedKeys + scan.pendingSelections.keys
+                val selectedKeys = intentBatchSelectedKeys.intersect(validKeys) + restoredKeys
+                val removed = (requestedKeys - selectedKeys - pendingSelections.keys).size
                 if (removed > 0) intentSelectionNotice = "$removed 张已选照片无法继续提交，已取消勾选"
-                intentBatchSelectedKeys = requestedKeys.intersect(validKeys)
+                intentBatchSelectedKeys = selectedKeys
                 intentBatchStatus = buildString {
                     append("本地识别 ${updatedScan.ocrAttempts} 张")
                     if (updatedScan.cacheHits > 0) append("，复用缓存 ${updatedScan.cacheHits} 张")
@@ -1468,10 +1490,7 @@ private fun TabulaApp(
         val freshByKey = fresh.associateBy(::cleanupIdentityKey)
         val checked = scan.checked.mapNotNull { candidate ->
             val image = freshByKey[intentIdentityOf(candidate)] ?: return@mapNotNull null
-            val original = candidate.image
-            if (IntentCommitGuard.contentDigest(image) != IntentCommitGuard.contentDigest(original) ||
-                image.dateAdded != original.dateAdded
-            ) return@mapNotNull null
+            if (!IntentSelectionSnapshot(candidate.image).matches(image)) return@mapNotNull null
             candidate.copy(image = image)
         }
         val checkedKeys = checked.mapTo(mutableSetOf(), ::intentIdentityOf)
@@ -1490,7 +1509,7 @@ private fun TabulaApp(
             retainedKeys = stagedCleanupRetainedKeys,
             cacheReader = cacheReader,
             checked = checked,
-            pendingSelectionKeys = scan.pendingSelectionKeys.intersect(freshByKey.keys)
+            pendingSelections = scan.pendingSelections.filterKeys { it in freshByKey }
         )
         intentBatch = IntentBatchBuilder.assembleCandidates(checked, MAX_INTENT_BATCH)
         val removed = intentBatchSelectedKeys - checkedKeys
@@ -1562,7 +1581,13 @@ private fun TabulaApp(
                         if (currentScreen == AppScreen.INTENT_BATCH) {
                             intentBatchProgress = null
                             if (intentScan?.usedTextAssist == false) {
+                                val interruptedFirstSegment = intentScan?.let {
+                                    it.checked.isEmpty() && it.pendingSelections.isNotEmpty()
+                                } == true
                                 reconcilePublishedIntentScan()
+                                if (interruptedFirstSegment) {
+                                    runIntentBatchAnalysis(revokeAssist = false, continuing = true)
+                                }
                             } else {
                                 rebuildIntentBatch(recheckSelections = true)
                             }

@@ -1021,12 +1021,20 @@ class IntentBatchPageFlowTest {
     }
 
     private fun backgroundAndResumeApp() {
+        backgroundApp()
+        resumeApp()
+    }
+
+    private fun backgroundApp() {
         shell("input keyevent KEYCODE_HOME")
         val deadline = now() + 10000
         fun outsideApp(): Boolean =
             ins.uiAutomation.rootInActiveWindow?.packageName?.toString()?.let { it != ctx.packageName } == true
         while (now() < deadline && !outsideApp()) android.os.SystemClock.sleep(100)
         assertTrue("Home 必须确实离开应用", outsideApp())
+    }
+
+    private fun resumeApp() {
         shell("am start -n ${ctx.packageName}/com.tabula.v3.MainActivity")
     }
 
@@ -1487,6 +1495,88 @@ class IntentBatchPageFlowTest {
         }
     }
 
+    @Test
+    fun changedSecondSegmentSelectionIsNotRestoredAcrossBackgrounds() {
+        val fixture = UUID.randomUUID().toString().take(8)
+        val images = stageSegmentImages(fixture, count = 25)
+        val calls = AtomicInteger()
+        val ocrCalls = AtomicInteger()
+        val cache = IntentVerdictCache(ctx.getSharedPreferences("tabula_intent_verdicts", android.content.Context.MODE_PRIVATE))
+        val transport = object : com.tabula.v3.data.intent.AssistTransport {
+            override fun post(url: String, body: String, authHeader: String, timeoutMillis: Int, headers: Map<String, String>): String {
+                calls.incrementAndGet()
+                return """{"choices":[{"message":{"content":"LOWER"}}]}"""
+            }
+        }
+        IntentTesseractFactory.override(segmentRecognizer(fixture) {
+            when (ocrCalls.incrementAndGet()) {
+                24, 48 -> expiredCoupon
+                25, 49 -> OcrResult.Success(listOf("某视频平台", "复制链接", "扫码观看"), 0.95f)
+                else -> protectedOrder
+            }
+        })
+        com.tabula.v3.data.intent.DeepSeekTextAssist.overrideTransportForDebugTest(transport)
+        try {
+            assertTrue(IntentAssistKeyStore(ctx).write("sk-synthetic-pageflow-0001"))
+            startApp()
+            openStagedCleanupCandidates(hasSelectedSource = true)
+            openIntentBatch()
+            waitForTextContaining("已检查 24 / 25 张")
+            val b = images.keys.single { intentListThumbNodes(it).isNotEmpty() }
+            assertTrue(tapAssistSwitch())
+            if (screenTexts().any { it.contains("开启前请确认") }) {
+                assertTrue(tapByBounds("明白，本批次开启", timeout = 10000))
+            }
+            waitForTextContaining("低优先级 · 文字辅助", timeout = 60000)
+            assertEquals(1, calls.get())
+            val a = images.keys.single { it != b && intentListThumbNodes(it).isNotEmpty() }
+            assertTrue(tapIntentThumb(b, expectedSelected = 1))
+            assertTrue(tapIntentThumb(a, expectedSelected = 2))
+            val aUri = images.getValue(a)
+            val bUri = images.getValue(b)
+            val repo = com.tabula.v3.data.repository.LocalImageRepository(ctx)
+            fun readImage(uri: Uri) = runBlocking { repo.loadAllData().allImages.single { it.uri == uri } }
+            val originalA = readImage(aUri)
+            val originalB = readImage(bUri)
+            cache.clear()
+            backgroundApp()
+            overwriteImage(aUri, differentContent = true)
+            val rewrittenA = readImage(aUri)
+            assertEquals(IntentCommitGuard.mediaIdentity(originalA), IntentCommitGuard.mediaIdentity(rewrittenA))
+            assertEquals("改写须保留原分段顺序", originalA.dateAdded, rewrittenA.dateAdded)
+            assertTrue("改写必须改变产品使用的内容版本",
+                IntentCommitGuard.contentDigest(originalA) != IntentCommitGuard.contentDigest(rewrittenA))
+            ocrCalls.set(0)
+            resumeApp()
+            waitForTextContaining("已检查 24 / 25 张")
+            assertTrue("首段只恢复 B", waitForSelectedCount(1))
+            assertTrue(intentListThumbNodes(b).isNotEmpty())
+            assertTrue("A 必须留到第二段", intentListThumbNodes(a).isEmpty())
+            assertEquals(24, ocrCalls.get())
+            // Interrupt while A's saved selection is still awaiting its second segment.
+            backgroundAndResumeApp()
+            waitForTextContaining("已检查 24 / 25 张")
+            assertTrue(waitForSelectedCount(1))
+            assertTrue(intentListThumbNodes(a).isEmpty())
+            tap("继续扫描")
+            waitForTextContaining("全部检查完成")
+            assertEquals(25, ocrCalls.get())
+            assertTrue("A 和 B 均须仍可勾选",
+                intentListThumbNodes(a).isNotEmpty() && intentListThumbNodes(b).isNotEmpty())
+            assertTrue("改写的 A 不得恢复勾选", waitForSelectedCount(1))
+            assertTrue("改写后的 A 可以手动重新勾选", tapIntentThumb(a, expectedSelected = 2))
+            assertTrue(tapIntentThumb(a, expectedSelected = 1))
+            assertEquals("恢复不能追加辅助请求", 1, calls.get())
+            assertTrue(clickSubmit())
+            val recycled = runBlocking { RecycleBinManager.getInstance(ctx).loadRecycleBin() }
+            assertEquals(listOf(IntentCommitGuard.mediaIdentity(originalB)), recycled.map { IntentCommitGuard.mediaIdentity(it) })
+            assertEquals(1, calls.get())
+            println("[intent-selection-snapshot] rewritten=A secondSegment=true backgroundCycles=2 selected=1 recycled=B assistRequests=1")
+        } finally {
+            com.tabula.v3.data.intent.DeepSeekTextAssist.overrideTransportForDebugTest(null)
+            IntentTesseractFactory.override(null)
+        }
+    }
     @Test
     fun assistResultReturnsToLocalTierAfterBackgroundResume() {
         val fixture = UUID.randomUUID().toString().take(8)
