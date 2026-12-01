@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.util.Log
+import android.os.Looper
 import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONObject
@@ -41,6 +42,7 @@ import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -576,6 +578,12 @@ private class BatchRecycleUndo(
 // A claimed commit can finish after the permission gate disposes TabulaApp.
 private var intentBatchSaving by mutableStateOf(false)
 private var intentCommitRevision by mutableIntStateOf(0)
+private fun logIntentUndoTiming(phase: String, receipt: Long, at: Long = SystemClock.elapsedRealtime()) {
+    Log.i("SubmitUndoBenchmark", JSONObject()
+        .put("phase", phase).put("receipt", receipt).put("atElapsedMs", at)
+        .put("mainThread", Looper.myLooper() == Looper.getMainLooper()).toString())
+}
+
 private var intentCommitUndos by mutableStateOf<List<BatchRecycleUndo>>(emptyList())
 
 @Composable
@@ -1122,10 +1130,11 @@ private fun TabulaApp(
     // 身份键后，按存入时间 (DATE_ADDED) 分旧/新/未知三段。纯规则在
     // StagedCleanupRules 里，JVM 单测覆盖；这里只负责把状态接起来。
 
-    fun recomputeStagedCleanupSelection(onReady: () -> Unit = {}) {
+    fun recomputeStagedCleanupSelection(undoReceipt: Long? = null, onReady: () -> Unit = {}) {
         stagedCleanupLoading = true
         scope.launch {
             try {
+                if (BuildConfig.DEBUG && undoReceipt != null) logIntentUndoTiming("intent-recompute-start", undoReceipt)
                 val sourceKeys = preferences.stagedCleanupSourceKeys
                 val selectedSources = sourceKeys.mapNotNull { raw ->
                     val separator = raw.indexOf('|')
@@ -1148,6 +1157,7 @@ private fun TabulaApp(
                     .map { cleanupIdentityKey(it) }
                     .toSet()
                 stagedCleanupSelectedKeys = stagedCleanupSelectedKeys.intersect(validKeys)
+                if (BuildConfig.DEBUG && undoReceipt != null) logIntentUndoTiming("intent-recompute-end", undoReceipt)
                 onReady()
             } finally {
                 stagedCleanupLoading = false
@@ -1250,7 +1260,8 @@ private fun TabulaApp(
     fun runIntentBatchAnalysis(
         revokeAssist: Boolean,
         continuing: Boolean = false,
-        recheckSelections: Boolean = false
+        recheckSelections: Boolean = false,
+        undoReceipt: Long? = null
     ) {
         if (!intentMediaReady() || currentScreen != AppScreen.INTENT_BATCH) return
         val checkpoint = if (continuing) intentScan ?: return else null
@@ -1329,6 +1340,7 @@ private fun TabulaApp(
                     }
                     return@launch
                 }
+                if (BuildConfig.DEBUG && undoReceipt != null) logIntentUndoTiming("intent-rebuild-start", undoReceipt)
                 val analyzer = IntentBatchAnalyzer(
                     context = context,
                     recognizer = IntentTesseractFactory.get(context),
@@ -1426,6 +1438,7 @@ private fun TabulaApp(
                     intentBatchEngineNote = "本地识别没能完成，先不排序"
                 }
             } finally {
+                if (BuildConfig.DEBUG && undoReceipt != null) logIntentUndoTiming("intent-rebuild-end", undoReceipt)
                 if (intentBatchGeneration.get() == generationAtStart) {
                     intentBatchProgress = null
                 }
@@ -1442,8 +1455,8 @@ private fun TabulaApp(
     fun reanalyzeCurrentBatch() = runIntentBatchAnalysis(revokeAssist = false)
 
     /** 批次内容变了（提交 / 长期保留 / 范围变化 / 手动重来）：吊销授权后重建。 */
-    fun rebuildIntentBatch(recheckSelections: Boolean = false) =
-        runIntentBatchAnalysis(revokeAssist = true, recheckSelections = recheckSelections)
+    fun rebuildIntentBatch(recheckSelections: Boolean = false, undoReceipt: Long? = null) =
+        runIntentBatchAnalysis(revokeAssist = true, recheckSelections = recheckSelections, undoReceipt = undoReceipt)
 
     /**
      * 用户切换文字辅助的**服务**（DeepSeek ↔ OpenCode Go）。
@@ -2051,6 +2064,29 @@ private fun TabulaApp(
             key(undo) {
                 val isBurst = undo.source == AppScreen.BURST_SELECTION
                 val isOnDeck = currentScreen == AppScreen.DECK
+                val receipt = if (BuildConfig.DEBUG && undo.source == AppScreen.INTENT_BATCH) {
+                    undo.records.firstOrNull()?.deletedAt
+                } else null
+                val canUndo = (undo in pendingBatchUndos || undo in intentCommitUndos) &&
+                    undo.canShowOn(currentScreen) &&
+                    !batchUndoInFlight && !isDeletingRecycleBin && !deletePermissionInFlight &&
+                    !intentBatchSaving && !burstCommitting
+                val onUndoButtonLayout: (() -> Unit)? = receipt?.let { id ->
+                    val observed = remember { booleanArrayOf(false, false) }
+                    SideEffect {
+                        if (canUndo && !observed[0]) {
+                            observed[0] = true
+                            logIntentUndoTiming("intent-undo-enabled", id)
+                        }
+                    }
+                    val onLayout: () -> Unit = {
+                        if (!observed[1]) {
+                            observed[1] = true
+                            logIntentUndoTiming("intent-undo-layout", id)
+                        }
+                    }
+                    onLayout
+                }
                 UndoSnackbar(
                     visible = true,
                     message = buildString {
@@ -2071,7 +2107,8 @@ private fun TabulaApp(
                         }
                     },
                     modifier = modifier,
-                    animate = false
+                    animate = false,
+                    onActionLayout = onUndoButtonLayout
                 )
             }
         }
@@ -3315,6 +3352,7 @@ private fun TabulaApp(
                                     .put("atElapsedMs", end)
                                     .put("binWriteMs", end - binWriteStart)
                                     .put("addedRows", addition.added.size)
+                                    .put("receipt", addition.added.firstOrNull()?.deletedAt)
                                     .put("addedIdentityKeys", JSONArray(addition.added.map { it.mediaIdentityKey() }.sorted()))
                                     .toString())
                             }
@@ -3325,6 +3363,8 @@ private fun TabulaApp(
 
                             // ---------- 3. 按本次实际新增的记录更新状态 ----------
                             val confirmed = addition.added
+                            val undoReceipt = if (BuildConfig.DEBUG) confirmed.firstOrNull()?.deletedAt else null
+                            if (undoReceipt != null) logIntentUndoTiming("intent-postwrite-main-start", undoReceipt)
                             val confirmedKeys = confirmed.map { cleanupIdentityKey(it) }.toSet()
                             val notConfirmed = report.eligible.count { cleanupIdentityKey(it) !in confirmedKeys }
                             allImages = allImages.filterNot { cleanupIdentityKey(it) in confirmedKeys }
@@ -3340,10 +3380,10 @@ private fun TabulaApp(
                                 intentBatchSelectedKeys = emptySet()
                                 intentSelectionNotice = report.describe().takeIf { it.isNotEmpty() }
                             }
-                            recomputeStagedCleanupSelection {
+                            recomputeStagedCleanupSelection(undoReceipt) {
                                 if (currentScreen == AppScreen.INTENT_BATCH && intentMediaReady()) {
                                     if (stillCurrent && intentBatchGeneration.get() == commitGeneration) {
-                                        rebuildIntentBatch()
+                                        rebuildIntentBatch(undoReceipt = undoReceipt)
                                     } else {
                                         intentBatchSelectedKeys -= confirmedKeys
                                         reconcilePublishedIntentScan()
@@ -3361,6 +3401,13 @@ private fun TabulaApp(
                                 intentCommitUndos += BatchRecycleUndo(
                                     confirmed, AppScreen.INTENT_BATCH, report = message
                                 )
+                                if (undoReceipt != null) {
+                                    Log.i("SubmitUndoBenchmark", JSONObject()
+                                        .put("phase", "intent-undo-published").put("receipt", undoReceipt)
+                                        .put("atElapsedMs", SystemClock.elapsedRealtime())
+                                        .put("identityKeys", JSONArray(confirmed.map { it.mediaIdentityKey() }.sorted()))
+                                        .toString())
+                                }
                             } else if (message.isNotEmpty()) {
                                 Toast.makeText(context, message, Toast.LENGTH_LONG).show()
                             }
