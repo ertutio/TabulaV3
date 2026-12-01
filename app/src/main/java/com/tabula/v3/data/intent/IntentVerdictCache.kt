@@ -19,7 +19,7 @@ import android.content.SharedPreferences
  */
 class IntentVerdictCache(
     private val prefs: SharedPreferences,
-    private val maxEntries: Int = MAX_ENTRIES
+    internal val maxEntries: Int = MAX_ENTRIES
 ) {
 
     internal data class Write(
@@ -52,9 +52,26 @@ class IntentVerdictCache(
         engineId: String,
         assistTag: String,
         nowMillis: Long = System.currentTimeMillis()
+    ): IntentVerdict? = readEntry(
+        prefs.getString(keyOf(identityKey), null), mediaFingerprint, engineId, assistTag, nowMillis
+    )
+
+    // Preserve the same cache inputs across segments even when a segment write evicts later hits.
+    internal fun snapshotReader(): (String, String, String, String, Long) -> IntentVerdict? {
+        val entries = prefs.all
+        return { identityKey, fingerprint, engineId, assistTag, nowMillis ->
+            readEntry(entries[keyOf(identityKey)] as? String, fingerprint, engineId, assistTag, nowMillis)
+        }
+    }
+
+    private fun readEntry(
+        raw: String?,
+        mediaFingerprint: String,
+        engineId: String,
+        assistTag: String,
+        nowMillis: Long
     ): IntentVerdict? {
-        val raw = prefs.getString(keyOf(identityKey), null) ?: return null
-        val cached = decode(raw) ?: return null
+        val cached = raw?.let(::decode) ?: return null
         val deadlineHasPassed = cached.expiry == ExpiryState.STILL_VALID &&
             cached.deadlineMillis != null && cached.deadlineMillis <= nowMillis
         val recheckIsDue = cached.recheckAtMillis != null && cached.recheckAtMillis <= nowMillis

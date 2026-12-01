@@ -29,13 +29,14 @@
 #   API_LEVEL       目标 API（默认取 $API_LEVEL，缺省 33）
 #   VIEWER_ATTEMPTS 设备测试在环境中断时的尝试次数（默认 2；断言失败不重试）
 #   TIMEOUT_CMD     超时保护命令（默认 `timeout`；置空则不加超时，供本地单测）
-#   DEVICE_WAIT_SECONDS 等设备就绪的轮数上限（默认 30，每轮 2s；0 = 不等）
+#   DEVICE_WAIT_SECONDS 等设备就绪的秒数上限（默认 30；0 = 只检查一次）
 #   MODE            跑哪一段：viewer / probe / all（默认 all）
 #   INSTALL_ATTEMPTS 装 APK 的尝试次数（默认 3；单测置 1）
 #   OUT_DIR     结果目录（默认 device-results）
 #   APK_APP     应用 APK 路径
 #   APK_TEST    androidTest APK 路径
 #   PROBE_CMD   探针命令（默认 python tools/run-liquid-glass-preview-probe.py）
+#   CAPTURE_HOST_KERNEL=1 在第一次断连时采集 Linux runner 内核日志
 set +e
 
 API_LEVEL="${API_LEVEL:-33}"
@@ -57,6 +58,10 @@ MODE="${MODE:-all}"
 
 mkdir -p "$OUT_DIR"
 
+if [ "$MODE" != probe ]; then
+  rm -f -- "$OUT_DIR/instrumentation-viewer.txt"
+fi
+
 # 兜底结论：先写"未完成"，后续任一分支成功再覆盖。
 #
 # 为什么：脚本可能在任何一步被打断（模拟器没起来、job 超时被 kill、
@@ -65,7 +70,7 @@ mkdir -p "$OUT_DIR"
 # 先落一份 2（未完成），任何真实结论都会把它覆盖掉。
 case "$MODE" in
   probe) echo "viewer exit=na  # MODE=probe，本 job 不跑设备测试" > "$OUT_DIR/viewer-exit.txt" ;;
-  *)     echo "viewer exit=2  # 兜底：脚本未跑完（环境中断）" > "$OUT_DIR/viewer-exit.txt" ;;
+  *)     echo "viewer exit=2 reason=evidence_incomplete" > "$OUT_DIR/viewer-exit.txt" ;;
 esac
 
 # 设备侧证据目录（测试自己写的失败现场）
@@ -81,8 +86,48 @@ diagnostic_adb() {
   fi
 }
 
+device_ready() {
+  if [ -n "$TIMEOUT_CMD" ]; then
+    "$TIMEOUT_CMD" -k 1s 2s adb get-state 2>/dev/null | grep -qx 'device'
+  else
+    adb get-state 2>/dev/null | grep -qx 'device'
+  fi
+}
+
+transport_error() {
+  grep -Eiq "device offline|device( '[^']+')? not found|no devices/emulators found|error: closed|protocol fault|connection reset" "$1"
+}
+
+record_transport_loss() {
+  local command="$1"
+  {
+    printf '%s transport unavailable after %s\n' "$(date -u +%FT%TZ)" "$command"
+    diagnostic_adb devices -l
+    ps -eo pid,stat,etime,rss,comm | grep -E 'PID|qemu|emulator'
+  } >> "$OUT_DIR/adb-transport.txt" 2>&1
+
+  if [ "${CAPTURE_HOST_KERNEL:-0}" = 1 ] && [ "${kernel_evidence_collected:-}" != yes ]; then
+    kernel_evidence_collected=yes
+    local kernel_log
+    {
+      printf '%s host kernel evidence after %s\n' "$(date -u +%FT%TZ)" "$command"
+      if kernel_log=$(timeout -k 1s 5s sudo -n journalctl -k --since '5 minutes ago' --no-pager 2>&1); then
+        printf '%s\n' "$kernel_log" | grep -Ei 'qemu|emulator|out of memory|oom|segfault' \
+          || echo "No matching kernel messages in the last 5 minutes."
+      else
+        printf 'Host kernel log unavailable: %s\n' "$kernel_log"
+      fi
+    } > "$OUT_DIR/host-kernel.txt"
+  fi
+}
+
 pull_device_evidence() {
   REASON="$1"
+  if ! device_ready; then
+    record_transport_loss "$REASON"
+    echo "::warning::设备未就绪，已保存主机侧 ADB 和模拟器进程状态"
+    return
+  fi
   mkdir -p "$OUT_DIR/device-evidence"
   echo "=== 拉取设备侧证据（$REASON）==="
 
@@ -115,50 +160,53 @@ if [ "$MODE" = "probe" ]; then
 elif [ "$API_LEVEL" -ge 33 ]; then
   # 采样层要求 API 33+。低版本写 `na`：不算通过，也不把合法矩阵项判成未完成。
   VIEWER=2
+  VIEWER_REASON=evidence_incomplete
 
   # `Boot completed` 打印之后 adb 还要一小会儿才认设备，此时 install 直接
   # 报 `device offline`（run 45400686137 的 API 35）。先等设备就绪，有上限。
-  # 等待上限可配：CI 用默认 30 次 × 2s；单测置 DEVICE_WAIT_SECONDS=0 立即返回。
+  # 单测置 DEVICE_WAIT_SECONDS=0 时，只检查一次。
   wait_for_device() {
-    WAIT=0
-    while [ "$WAIT" -lt "${DEVICE_WAIT_SECONDS:-30}" ]; do
-      if adb get-state 2>/dev/null | grep -q device; then
-        return 0
+    local deadline=$((SECONDS + ${DEVICE_WAIT_SECONDS:-30}))
+    until device_ready; do
+      if [ "$SECONDS" -ge "$deadline" ]; then
+        return 1
       fi
       sleep 2
-      WAIT=$((WAIT + 1))
     done
-    # 上限为 0 时也算"不等了"，返回当前状态而不是无条件失败
-    adb get-state 2>/dev/null | grep -q device
   }
 
   install_apks() {
-    install_attempt=1
+    local install_attempt=1 install_log
     while [ "$install_attempt" -le "${INSTALL_ATTEMPTS:-3}" ]; do
-      if adb install -r -t "$APK_APP" && adb install -r -t "$APK_TEST"; then
+      install_log="$OUT_DIR/install-attempt-$install_attempt.txt"
+      if { adb install -r -t "$APK_APP" && adb install -r -t "$APK_TEST"; } > "$install_log" 2>&1; then
+        cat "$install_log"
         return 0
       fi
+      cat "$install_log"
+      if ! transport_error "$install_log"; then
+        return 1
+      fi
+      VIEWER_REASON=device_offline
+      record_transport_loss "install attempt $install_attempt"
+      if [ "$install_attempt" -ge "${INSTALL_ATTEMPTS:-3}" ] || ! wait_for_device; then
+        return 1
+      fi
+      VIEWER_REASON=evidence_incomplete
       echo "::warning::安装 APK 失败（第 $install_attempt 次），等设备就绪后重试"
-      wait_for_device
-      sleep 3
       install_attempt=$((install_attempt + 1))
     done
     return 1
   }
 
-  wait_for_device
-
-  # 应用 APK 缺失是真的装不上；androidTest APK 缺失通常意味着**本分支没有
-  # 设备测试**（例如 #91 的 RecycleBinViewerBackdropDeviceTest 属于 #92）。
-  # 后者判 `na`：不冒充通过，也不假装"环境中断"把 PR 永远卡住。
   if [ ! -f "$APK_TEST" ]; then
-    echo "viewer exit=na  # 本分支没有 androidTest APK（$APK_TEST 不存在）" \
-      | tee "$OUT_DIR/viewer-exit.txt"
-    VIEWER=0
-    SKIP_VIEWER=1
-  fi
-
-  if [ "${SKIP_VIEWER:-0}" -ne 1 ] && install_apks; then
+    VIEWER_REASON=missing_evidence
+    echo "::error::缺少查看器测试 APK（$APK_TEST）"
+  elif ! wait_for_device; then
+    VIEWER_REASON=device_offline
+    record_transport_loss "viewer startup"
+    echo "::error::设备未就绪，查看器未执行"
+  elif install_apks; then
     adb shell pm grant "$TEST_PKG" android.permission.READ_MEDIA_IMAGES 2>/dev/null
     adb shell pm grant "$TEST_PKG" android.permission.READ_MEDIA_VISUAL_USER_SELECTED 2>/dev/null
 
@@ -180,13 +228,8 @@ elif [ "$API_LEVEL" -ge 33 ]; then
       cp "$OUT_DIR/instrumentation-viewer.txt" "$OUT_DIR/instrumentation-viewer-attempt-$ATTEMPT.txt"
       cat "$OUT_DIR/instrumentation-viewer.txt"
 
-      if [ "$AM" -eq 124 ]; then
-        echo "::error::真实查看器设备测试超时（900s），取证未完成"
-        pull_device_evidence "viewer-timeout"
-        VIEWER=2
-        break
-      fi
-      if grep -q "FAILURES!!!" "$OUT_DIR/instrumentation-viewer.txt"; then
+      if grep -Eq '^(FAILURES!!!|INSTRUMENTATION_STATUS_CODE: -2)([[:space:]]|$)' \
+          "$OUT_DIR/instrumentation-viewer.txt"; then
         # 断言失败必须失败：这是实现问题，重跑没有意义。
         # 但**必须**把现场拉回来，否则"为什么失败"只能靠猜。
         echo "::error::真实查看器设备测试断言失败（见 instrumentation-viewer.txt）"
@@ -194,28 +237,34 @@ elif [ "$API_LEVEL" -ge 33 ]; then
         VIEWER=1
         break
       fi
-      if [ "$AM" -eq 0 ] && grep -qE "^OK \(1 tests?\)[[:space:]]*$" "$OUT_DIR/instrumentation-viewer.txt"; then
+      if [ "$AM" -eq 0 ] && grep -qE "^OK \(1 test\)[[:space:]]*$" "$OUT_DIR/instrumentation-viewer.txt"; then
         echo "viewer device test: OK"
         VIEWER=0
         break
       fi
 
-      # 没有结论：先看设备还在不在，等它回来再试一次
-      VIEWER=2
-      if [ "$ATTEMPT" -lt "${VIEWER_ATTEMPTS:-2}" ]; then
-        echo "::warning::设备测试没有产出结论（am exit=$AM），等设备恢复后重试"
-        wait_for_device
-        sleep 5
-      else
-        echo "::error::真实查看器设备测试未能执行完（am exit=$AM），取证未完成"
+      VIEWER_REASON=evidence_incomplete
+      if transport_error "$OUT_DIR/instrumentation-viewer.txt" || ! device_ready; then
+        VIEWER_REASON=device_offline
+        record_transport_loss "viewer attempt $ATTEMPT (am exit=$AM)"
+        if [ "$ATTEMPT" -lt "${VIEWER_ATTEMPTS:-2}" ] && wait_for_device; then
+          echo "::warning::ADB 已恢复，重试设备测试（am exit=$AM）"
+          ATTEMPT=$((ATTEMPT + 1))
+          continue
+        fi
+      elif [ "$AM" -eq 124 ]; then
+        pull_device_evidence "viewer-timeout"
       fi
-      ATTEMPT=$((ATTEMPT + 1))
+      echo "::error::真实查看器设备测试未能执行完（am exit=$AM, reason=$VIEWER_REASON）"
+      break
     done
-  elif [ "${SKIP_VIEWER:-0}" -ne 1 ]; then
-    echo "::error::安装 APK 失败，设备测试未执行（环境中断）"
+  else
+    echo "::error::安装 APK 失败，设备测试未执行（reason=$VIEWER_REASON）"
     VIEWER=2
   fi
-  if [ "${SKIP_VIEWER:-0}" -ne 1 ]; then
+  if [ "$VIEWER" -eq 2 ]; then
+    echo "viewer exit=2 reason=$VIEWER_REASON" | tee "$OUT_DIR/viewer-exit.txt"
+  else
     echo "viewer exit=$VIEWER" | tee "$OUT_DIR/viewer-exit.txt"
   fi
 else
@@ -247,8 +296,12 @@ if [ "$PROBE" -eq 1 ] || [ "$VIEWER" -eq 1 ]; then
   echo "result=assertion_failed"
   exit 1
 fi
-if [ "$PROBE" -eq 2 ] || [ "$VIEWER" -eq 2 ]; then
-  echo "result=environment_interrupted"
+if [ "$PROBE" -ne 0 ] || [ "$VIEWER" -eq 2 ]; then
+  if [ "${VIEWER_REASON:-}" = missing_evidence ]; then
+    echo "result=missing_evidence"
+  else
+    echo "result=environment_interrupted"
+  fi
   exit 2
 fi
 echo "result=pass"

@@ -11,6 +11,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.tabula.v3.data.intent.IntentBatchAnalyzer
 import com.tabula.v3.data.intent.IntentBatchBuilder
 import com.tabula.v3.data.intent.IntentBatchTimings
+import com.tabula.v3.data.intent.IntentCandidate
 import com.tabula.v3.data.intent.IntentVerdictCache
 import com.tabula.v3.data.intent.TesseractTextRecognizer
 import com.tabula.v3.data.intent.allCandidates
@@ -46,6 +47,7 @@ import org.junit.runner.RunWith
  * 2. 暖轮：零 OCR 尝试、全部命中缓存，且判定与冷轮逐张一致；
  * 3. 保护类夹具在任何轮次都不得进入推荐列表；
  * 4. 辅助请求数为 0（文字辅助关闭）。
+ * 5. 首轮的独立冷缓存分段扫描在四段内覆盖同一 96 张图，逐张判定和最终顺序与旧入口一致。
  *
  * 输出：每轮一条 `[ocr-large-benchmark]` JSON 行（解析脚本按行取）。
  */
@@ -180,6 +182,7 @@ class IntentLargeBatchOcrBenchmarkTest {
                 recognizer = TesseractTextRecognizer(context)
                 val analyzer = IntentBatchAnalyzer(context, recognizer, cache)
                 var coldVerdicts: Map<String, List<Any?>> = emptyMap()
+                var oneShot: IntentBatchAnalyzer.Analysis? = null
                 for (pass in listOf("cold", "warm")) {
                     var timings: IntentBatchTimings? = null
                     val start = System.nanoTime()
@@ -206,6 +209,7 @@ class IntentLargeBatchOcrBenchmarkTest {
                         assertEquals("冷轮必须逐张识别", images.size, result.ocrAttemptCount)
                         assertEquals("冷轮不得命中缓存", 0, result.usedCacheCount)
                         coldVerdicts = verdicts
+                        oneShot = result
                     } else {
                         // 暖轮命中 = 全部减去 recheck 到期重判的行（STALE_NEWS 7 天窗口）。
                         // 断言「零 OCR」会与 #110 的到期重查语义冲突，这里核对总数与判定一致。
@@ -246,9 +250,59 @@ class IntentLargeBatchOcrBenchmarkTest {
                         .put("batchLimit", result.batch.batchLimit)
                     )
                 }
+                if (round == 0) {
+                    cache.clear()
+                    recognizer.close()
+                    recognizer = TesseractTextRecognizer(context)
+                    verifySegmentedColdScan(images, protectedNames, cache, reference, timeZone, checkNotNull(oneShot))
+                }
             }
         } finally {
             cache.clear()
+        }
+    }
+
+    private suspend fun verifySegmentedColdScan(
+        images: List<ImageFile>,
+        protectedNames: Set<String>,
+        cache: IntentVerdictCache,
+        reference: Long,
+        timeZone: TimeZone,
+        oneShot: IntentBatchAnalyzer.Analysis
+    ) {
+        val analyzer = IntentBatchAnalyzer(context, recognizer, cache)
+        val previousVerdicts = oneShot.checkedCandidates.map { it.image.displayName to it.verdict }
+        assertEquals("一次性分析也必须逐张提供判定", images.size, previousVerdicts.size)
+        var checked = emptyList<IntentCandidate>()
+        repeat(4) { segment ->
+            val result = analyzer.analyze(
+                images = images,
+                batchLimit = 10,
+                nowMillis = reference,
+                timeZone = timeZone,
+                allowTextAssist = false,
+                maxOcrAttempts = 24,
+                previouslyChecked = checked
+            )
+            assertTrue("第 ${segment + 1} 段必须成功", result.engineAvailable && !result.stale)
+            assertEquals(24, result.ocrAttemptCount)
+            assertEquals(0, result.usedCacheCount)
+            assertEquals(0, result.assistRequestCount)
+            val checkedCount = 24 * (segment + 1)
+            assertEquals(checkedCount, result.checkedCandidates.size)
+            assertEquals(images.take(checkedCount), result.checkedCandidates.map { it.image })
+            assertEquals(
+                "第 ${segment + 1} 段的逐张判定应与一次性分析一致",
+                previousVerdicts.take(checkedCount),
+                result.checkedCandidates.map { it.image.displayName to it.verdict }
+            )
+            val visibleNames = (result.batch.ordered + result.batch.uncertain).map { it.image.displayName }.toSet()
+            val protectedLeaked = visibleNames.intersect(protectedNames)
+            assertTrue("第 ${segment + 1} 段不得显示保护项：$protectedLeaked", protectedLeaked.isEmpty())
+            if (checkedCount == images.size) {
+                assertEquals("最终分档和排序应与一次性分析一致", oneShot.batch, result.batch)
+            }
+            checked = result.checkedCandidates
         }
     }
 

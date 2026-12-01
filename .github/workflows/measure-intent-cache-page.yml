@@ -1,0 +1,84 @@
+name: Measure intent cache page
+on:
+  workflow_dispatch:
+    inputs:
+      candidates:
+        description: Candidate count (96, 410, or 1000)
+        required: true
+        type: choice
+        options: ['96', '410', '1000']
+      order:
+        description: Capacity order
+        required: true
+        type: choice
+        options: ['AB', 'BA']
+  push:
+    tags:
+      - 'intent-cache-page-*-*-*'
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 95
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Validate measurement selection
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_CANDIDATES: ${{ inputs.candidates }}
+          INPUT_ORDER: ${{ inputs.order }}
+        run: |
+          if [[ "$EVENT" == push ]]; then
+            [[ "$REF_NAME" =~ ^intent-cache-page-(96|410|1000)-(ab|ba)-[A-Za-z0-9._-]+$ ]] || exit 1
+            candidates="${BASH_REMATCH[1]}"
+            order="${BASH_REMATCH[2]^^}"
+          else
+            candidates="$INPUT_CANDIDATES"
+            order="$INPUT_ORDER"
+          fi
+          [[ "$candidates" =~ ^(96|410|1000)$ && "$order" =~ ^(AB|BA)$ ]] || exit 1
+          printf 'INTENT_CAPACITY_CANDIDATES=%s\nINTENT_CAPACITY_ORDER=%s\n' "$candidates" "$order" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Initialize evidence directory
+        run: mkdir -p page-results
+      - name: Install build SDK
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
+      - name: Build test APKs
+        run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Measure paired capacities
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 3072M
+          disk-size: 8G
+          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
+          disable-animations: true
+          script: bash tools/measure-intent-cache-page.sh
+      - name: Record failure outside measurement
+        if: failure()
+        run: |
+          mkdir -p page-results
+          test -f page-results/invalid-reason.txt || echo 'Workflow failed before measurement validation completed; inspect job logs.' > page-results/invalid-reason.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: IntentCachePage-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: page-results/
+          if-no-files-found: warn

@@ -3,6 +3,7 @@ package com.tabula.v3.data.repository
 import android.content.Context
 import android.net.Uri
 import android.util.AtomicFile
+import com.tabula.v3.BuildConfig
 import com.tabula.v3.data.preferences.AppPreferences
 import com.tabula.v3.data.model.ImageFile
 import kotlinx.coroutines.CancellationException
@@ -62,8 +63,15 @@ class RecycleBinManager internal constructor(
 
     companion object {
         @Volatile private var instance: RecycleBinManager? = null
+        @Volatile private var debugTestInstance: RecycleBinManager? = null
+
+        internal fun overrideForDebugTest(manager: RecycleBinManager?) {
+            check(BuildConfig.DEBUG)
+            debugTestInstance = manager
+        }
+
         fun getInstance(context: Context): RecycleBinManager =
-            instance ?: synchronized(this) {
+            debugTestInstance ?: instance ?: synchronized(this) {
                 instance ?: RecycleBinManager(context.applicationContext).also { instance = it }
             }
     }
@@ -71,7 +79,11 @@ class RecycleBinManager internal constructor(
     private val mutex = Mutex()
     private var lastInsertionTime = 0L
 
-    internal data class BatchAddition(val added: List<ImageFile>, val records: List<ImageFile>)
+    internal data class BatchAddition(
+        val added: List<ImageFile>,
+        val records: List<ImageFile>,
+        val stale: Boolean = false
+    )
     internal data class BatchRemoval(
         val restored: List<ImageFile>,
         val missing: List<ImageFile>,
@@ -98,8 +110,17 @@ class RecycleBinManager internal constructor(
         addBatchToRecycleBin(images)
     }
 
-    internal suspend fun addBatchToRecycleBin(images: List<ImageFile>) = transaction {
-        val items = loadUnlocked().toMutableList()
+    internal suspend fun addBatchToRecycleBin(
+        images: List<ImageFile>,
+        claimIfCurrent: (() -> Boolean)? = null
+    ) = transaction {
+        // The caller may hold a generation lock to claim here. Release it before any
+        // storage access, including legacy migration and AtomicFile read-back.
+        if (claimIfCurrent?.invoke() == false) {
+            return@transaction BatchAddition(emptyList(), emptyList(), stale = true)
+        }
+        var needsMigration = false
+        val items = loadUnlocked { needsMigration = true }.toMutableList()
         val added = mutableListOf<ImageFile>()
         // Even two writes in the same millisecond must have distinct undo receipts.
         val now = maxOf(System.currentTimeMillis(), lastInsertionTime + 1)
@@ -110,10 +131,8 @@ class RecycleBinManager internal constructor(
                 added.add(row)
             }
         }
-        if (added.isNotEmpty()) {
-            saveUnlocked(items)
-            lastInsertionTime = now
-        }
+        if (needsMigration || added.isNotEmpty()) saveUnlocked(items)
+        if (added.isNotEmpty()) lastInsertionTime = now
         BatchAddition(added, items)
     }
 
@@ -156,6 +175,9 @@ class RecycleBinManager internal constructor(
     }
 
     suspend fun loadRecycleBin(): List<ImageFile> = transaction { loadUnlocked() }
+
+    internal suspend fun readRecycleBinForReview(): List<ImageFile> =
+        transaction { loadUnlocked { } }
     suspend fun getRecycleBinCount(): Int = loadRecycleBin().size
 
     suspend fun pendingDeletionUris(): List<Uri> = transaction { pendingUnlocked() }
@@ -206,7 +228,7 @@ class RecycleBinManager internal constructor(
         pendingStorage.write(JSONArray(uris.map { it.toString() }).toString())
     }
 
-    private fun loadUnlocked(): List<ImageFile> {
+    private fun loadUnlocked(persistMigration: (List<ImageFile>) -> Unit = ::saveUnlocked): List<ImageFile> {
         val raw = storage.read() ?: return emptyList()
         // A present but truncated/blank file is corruption, not an empty recycle bin.
         val array = JSONArray(raw)
@@ -232,7 +254,7 @@ class RecycleBinManager internal constructor(
         val migrated = items.mapIndexed { index, image ->
             if (image.deletedAt == 0L) image.copy(deletedAt = (index + 1).toLong()) else image
         }
-        saveUnlocked(migrated)
+        persistMigration(migrated)
         return migrated
     }
 

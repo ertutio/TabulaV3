@@ -26,7 +26,9 @@ object IntentBatchBuilder {
     data class Classified(
         val input: IntentCandidateInput,
         val verdict: IntentVerdict
-    )
+    ) {
+        fun toCandidate() = IntentCandidate(input.image, verdict, input.savedAtMillis)
+    }
 
     /**
      * 第一步：纯规则判定（不含文字辅助）。
@@ -115,19 +117,19 @@ object IntentBatchBuilder {
     fun assemble(
         classified: List<Classified>,
         batchLimit: Int
+    ): IntentBatch = assembleCandidates(classified.map { it.toCandidate() }, batchLimit)
+
+    internal fun assembleCandidates(
+        candidates: List<IntentCandidate>,
+        batchLimit: Int
     ): IntentBatch {
         val recommended = mutableListOf<IntentCandidate>()
         val lower = mutableListOf<IntentCandidate>()
         val uncertain = mutableListOf<IntentCandidate>()
         val protected = mutableListOf<IntentCandidate>()
 
-        classified.forEach { item ->
-            val candidate = IntentCandidate(
-                image = item.input.image,
-                verdict = item.verdict,
-                savedAtMillis = item.input.savedAtMillis
-            )
-            when (item.verdict.recommendation) {
+        candidates.forEach { candidate ->
+            when (candidate.verdict.recommendation) {
                 IntentRecommendation.RECOMMEND -> recommended += candidate
                 IntentRecommendation.LOWER_PRIORITY -> lower += candidate
                 IntentRecommendation.UNCERTAIN -> uncertain += candidate

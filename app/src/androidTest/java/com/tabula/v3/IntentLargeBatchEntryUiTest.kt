@@ -1,5 +1,6 @@
 package com.tabula.v3
 
+import android.app.Activity
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Rect
@@ -9,9 +10,21 @@ import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
+import com.tabula.v3.data.cleanup.StagedCleanupRules
+import com.tabula.v3.data.cleanup.StagedSourceKey
 import com.tabula.v3.data.intent.IntentVerdictCache
+import com.tabula.v3.data.model.ImageFile
+import com.tabula.v3.data.repository.LocalImageRepository
 import java.io.File
+import java.security.DigestInputStream
+import java.security.MessageDigest
+import java.util.Calendar
+import java.util.Locale
+import java.util.UUID
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -21,18 +34,24 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * #105 大批量夹具上的**实际入口**首张结果可操作时间：暂存清理 → 凑一批，
- * 96 张（与 `IntentLargeBatchOcrBenchmarkTest` 同一份 perf_large_manifest 夹具）。
- *
- * 与 12 张版 `IntentBatchPageFlowTest.measuresTimeToFirstUsableBatchFromCleanup` 的分工：
- * 那条钉入口链路行为；本条把候选放大到 96 张，**同时记录两个时钟**：
- * - `pageElapsedMs`：发出入口点击前 → 同一快照可见识别状态和首个可操作候选。
- * - `analyzerMs`：同一轮分析结果的调试计时记录。
- *
- * 硬断言：冷轮零命中、暖轮复用缓存、两次的识别+命中数覆盖 96 张。
+ * The #112 96-photo fixture suite driven through 暂存清理 → 凑一批 on both revisions.
+ * An enabled fixture checkbox gives time to first usable result. Completion is the final OCR
+ * status (and 全部检查完成 on the segmented revision). Each new visible, enabled 继续扫描 action
+ * is clicked once on detection, without an artificial delay between segments.
  */
 @RunWith(AndroidJUnit4::class)
 class IntentLargeBatchEntryUiTest {
+    private val benchmark = IntentBatchPageBenchmark()
+
+    @Before fun setUp() = benchmark.setUp()
+
+    @After fun cleanUp() = benchmark.cleanUp()
+
+    @Test fun measuresFirstUsableBatchOn96Fixtures() = benchmark.measureOriginal96()
+}
+
+/** Drives the actual page entry and scan actions for both benchmark suites. */
+internal class IntentBatchPageBenchmark {
 
     private val ins = InstrumentationRegistry.getInstrumentation()
     private val ctx = ins.targetContext
@@ -40,28 +59,28 @@ class IntentLargeBatchEntryUiTest {
     private val inserted = mutableListOf<Uri>()
     private val prefs = com.tabula.v3.data.preferences.AppPreferences(ctx)
 
-    private val cacheDir by lazy { File(ctx.cacheDir, "intent-large-entry").apply { mkdirs() } }
-
-    @Before
     fun setUp() {
         prefs.hasCompletedOnboarding = true
         prefs.hasAcknowledgedDisclaimer = true
         prefs.hasStagedCleanupSourceChoice = false
         prefs.stagedCleanupSourceKeys = emptySet()
         // 大字号/服务选择等不碰：本条不涉及辅助。
+        clearVerdicts()
+    }
+
+    private fun clearVerdicts() {
         IntentVerdictCache(
             ctx.getSharedPreferences("tabula_intent_verdicts", Context.MODE_PRIVATE)
         ).clear()
     }
 
-    @After
     fun cleanUp() {
         inserted.forEach { runCatching { ctx.contentResolver.delete(it, null, null) } }
         inserted.clear()
     }
 
     private data class ManifestRow(
-        val file: String, val savedDaysAgo: Int
+        val file: String, val savedDaysAgo: Int, val sha256: String
     )
 
     private fun loadManifestNames(): List<ManifestRow> {
@@ -71,30 +90,36 @@ class IntentLargeBatchEntryUiTest {
         val files = root.getJSONArray("files")
         return (0 until files.length()).map { i ->
             val o = files.getJSONObject(i)
-            ManifestRow(o.getString("file"), o.getInt("savedDaysAgo"))
+            ManifestRow(o.getString("file"), o.getInt("savedDaysAgo"), o.getString("sha256"))
         }
     }
 
     /** 把 assets 夹具插入指定来源目录（与页面来源键对齐）。 */
-    private fun stageFixture(row: ManifestRow, index: Int, path: String): Uri {
-        val file = File(cacheDir, row.file)
-        testContext.assets.open("intent_samples/${row.file}").use { input ->
-            file.outputStream().use { output -> input.copyTo(output) }
-        }
+    private fun stageFixture(
+        row: ManifestRow,
+        displayName: String,
+        old: Long,
+        path: String,
+        verifyContent: Boolean = false
+    ): Uri {
         val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, row.file)
+            put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
             put(MediaStore.Images.Media.MIME_TYPE, "image/png")
             put(MediaStore.Images.Media.RELATIVE_PATH, path)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
         val uri = ctx.contentResolver.insert(
             MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values
-        ) ?: error("无法插入 ${row.file}")
+        ) ?: error("无法插入 $displayName")
         inserted += uri
-        ctx.contentResolver.openOutputStream(uri)!!.use { out ->
-            file.inputStream().copyTo(out)
+        val contentDigest = if (verifyContent) MessageDigest.getInstance("SHA-256") else null
+        testContext.assets.open("intent_samples/${row.file}").use { asset ->
+            val input = contentDigest?.let { DigestInputStream(asset, it) } ?: asset
+            checkNotNull(ctx.contentResolver.openOutputStream(uri)).use { out -> input.copyTo(out) }
         }
-        val old = System.currentTimeMillis() / 1000 - row.savedDaysAgo * 86_400L + index
+        if (contentDigest != null) {
+            check(contentDigest.toHex() == row.sha256) { "Fixture bytes disagree with manifest: ${row.file}" }
+        }
         check(
             ctx.contentResolver.update(
                 uri,
@@ -186,29 +211,51 @@ class IntentLargeBatchEntryUiTest {
         return false
     }
 
-    private data class ReadyBatch(val status: String, val candidate: String)
+    private data class BatchSnapshot(
+        val status: String?,
+        val candidate: String?,
+        val checked: Int?,
+        val total: Int?,
+        val complete: Boolean,
+        val continueButton: AccessibilityNodeInfo?
+    )
 
-    private fun readyBatch(names: Set<String>): ReadyBatch? {
+    private fun batchSnapshot(names: Set<String>): BatchSnapshot? {
         val root = ins.uiAutomation.rootInActiveWindow ?: return null
         if (root.packageName?.toString() != ctx.packageName) return null
         var status: String? = null
         var candidate: String? = null
+        var progress: MatchResult? = null
+        var complete = false
+        var continueButton: AccessibilityNodeInfo? = null
+        val progressPattern = Regex("已检查 (\\d+) / (\\d+) 张")
 
         fun scan(node: AccessibilityNodeInfo?, insideCandidate: Boolean) {
             if (node == null || !node.isVisibleToUser) return
             val label = node.text?.toString()
             if (label?.startsWith("本地识别") == true) status = label
-            // The staged list and Deck may also expose the same filenames.
-            // The batch row is an enabled, actionable checkbox.
-            val action = node.isEnabled && node.isCheckable && node.isClickable &&
+            if (label != null) progressPattern.find(label)?.let { progress = it }
+            if (label == "全部检查完成") complete = true
+            if (label == "继续扫描") {
+                val button = generateSequence(node) { it.parent }.take(5).firstOrNull {
+                    it.isVisibleToUser && it.isEnabled && it.isClickable &&
+                        it.actionList.any { action -> action.id == AccessibilityNodeInfo.ACTION_CLICK }
+                }
+                if (button != null) continueButton = button
+            }
+            // The staged list and Deck may expose the same filenames.
+            val actionable = node.isEnabled && node.isCheckable && node.isClickable &&
                 node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
-            val inRow = insideCandidate || action
+            val inRow = insideCandidate || actionable
             val name = node.contentDescription?.toString()
             if (inRow && candidate == null && name in names) candidate = name
             for (index in 0 until node.childCount) scan(node.getChild(index), inRow)
         }
         scan(root, false)
-        return ReadyBatch(status ?: return null, candidate ?: return null)
+        return BatchSnapshot(
+            status, candidate, progress?.groupValues?.get(1)?.toInt(),
+            progress?.groupValues?.get(2)?.toInt(), complete, continueButton
+        )
     }
 
     private fun awaitEntryTarget(): Rect? {
@@ -232,25 +279,84 @@ class IntentLargeBatchEntryUiTest {
         error("凑一批（$pass）：$reason，屏幕：${screenTexts()}")
     }
 
-    private fun analyzerDuration(started: Long, readyAt: Long, attempts: Int, hits: Int): Long {
-        val record = Regex("finished=(\\d+) analyzerMs=(\\d+) attempts=(\\d+) hits=(\\d+)")
-        val records = shell("logcat -d --pid=${android.os.Process.myPid()} -s IntentBatchBenchmark:I")
-            .lineSequence()
-            .mapNotNull(record::find)
-            .filter {
-                val (_, _, recordedAttempts, recordedHits) = it.destructured
-                it.groupValues[1].toLong() in started..readyAt &&
-                    recordedAttempts.toInt() == attempts && recordedHits.toInt() == hits
+    private data class AnalysisSegment(
+        val analyzerMs: Long,
+        val attempts: Int,
+        val hits: Int,
+        val decoded: Int,
+        val decodeNanos: Long,
+        val recognitionNanos: Long,
+        val checked: Int?,
+        val total: Int?,
+        val cache: CacheSegment?
+    ) {
+        fun toJson() = JSONObject()
+            .put("checked", checked ?: JSONObject.NULL).put("total", total ?: JSONObject.NULL)
+            .put("analyzerMs", analyzerMs).put("ocrAttempts", attempts).put("cacheHits", hits)
+            .put("decodedCount", decoded).put("decodeNanos", decodeNanos)
+            .put("recognitionNanos", recognitionNanos)
+            .apply {
+                cache?.let {
+                    put("cacheCapacity", it.capacity).put("textAssist", it.assist)
+                        .put("candidateDigest", it.digest)
+                        .put("cachedBefore", it.before).put("cachedAfter", it.after)
+                        .put("cacheAdded", it.added).put("cacheEvicted", it.evicted)
+                }
             }
-            .toList()
-        check(records.size == 1) { "本轮分析完成记录应有一条，实际 ${records.size} 条" }
-        return records.single().groupValues[2].toLong()
     }
 
-    private fun startApp() {
+    private data class CacheSegment(
+        val capacity: Int,
+        val assist: Boolean,
+        val digest: String,
+        val before: Int,
+        val after: Int,
+        val added: Int,
+        val evicted: Int
+    )
+
+    private fun analysisSegments(started: Long, readyAt: Long): List<AnalysisSegment> {
+        val pattern = Regex(
+            "finished=(\\d+) analyzerMs=(\\d+) attempts=(\\d+) hits=(\\d+) " +
+                "decoded=(\\d+) decodeNanos=(\\d+) recognitionNanos=(\\d+)" +
+                "(?: checked=(\\d+) total=(\\d+))?" +
+                "(?: cacheCapacity=(\\d+) assist=(true|false) candidateDigest=([0-9a-f]{64}) " +
+                "cachedBefore=(\\d+) cachedAfter=(\\d+) cacheAdded=(\\d+) cacheEvicted=(\\d+))?"
+        )
+        return shell("logcat -d --pid=${android.os.Process.myPid()} -s IntentBatchBenchmark:I")
+            .lineSequence()
+            .mapNotNull(pattern::find)
+            .filter { it.groupValues[1].toLong() in started..readyAt }
+            .map {
+                val fields = it.groupValues
+                val cache = fields[10].toIntOrNull()?.let { capacity ->
+                    CacheSegment(
+                        capacity, fields[11].toBooleanStrict(), fields[12],
+                        fields[13].toInt(), fields[14].toInt(), fields[15].toInt(), fields[16].toInt()
+                    )
+                }
+                AnalysisSegment(
+                    fields[2].toLong(), fields[3].toInt(), fields[4].toInt(), fields[5].toInt(),
+                    fields[6].toLong(), fields[7].toLong(), fields[8].toIntOrNull(),
+                    fields[9].toIntOrNull(), cache
+                )
+            }
+            .toList()
+    }
+
+    private fun peakResidentKiB(): Long =
+        Regex("(?m)^VmHWM:\\s+(\\d+)\\s+kB$")
+            .find(File("/proc/self/status").readText())
+            ?.groupValues?.get(1)?.toLong()
+            ?: error("VmHWM missing from /proc/self/status")
+
+    private fun launchActivity(): Activity {
         val intent = android.content.Intent(ctx, MainActivity::class.java)
             .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-        ins.startActivitySync(intent)
+        return ins.startActivitySync(intent)
+    }
+
+    private fun awaitAppReady() {
         waitForTextContaining("回收站", timeout = 45000)
         android.os.SystemClock.sleep(2000)
     }
@@ -270,16 +376,20 @@ class IntentLargeBatchEntryUiTest {
         waitForTextContaining("换来源")
     }
 
-    @Test
-    fun measuresFirstUsableBatchOn96Fixtures() {
+    fun measureOriginal96() {
         val manifest = loadManifestNames()
         assertEquals(96, manifest.size)
-        val path = "DCIM/LargeEntry-Bench/"
+        val sample = InstrumentationRegistry.getArguments().getString("intentScanSample") ?: "standalone"
+        require(sample.matches(Regex("[A-Za-z0-9-]+"))) { "Invalid sample id: $sample" }
+        val path = "DCIM/LargeEntry-Bench-$sample/"
         val names = manifest.map { it.file }.toSet()
         // 先清掉上一次运行可能残留的同名夹具
         inserted.forEach { runCatching { ctx.contentResolver.delete(it, null, null) } }
         inserted.clear()
-        val uris = manifest.mapIndexed { index, row -> stageFixture(row, index, path) }
+        val uris = manifest.mapIndexed { index, row ->
+            val old = System.currentTimeMillis() / 1000 - row.savedDaysAgo * 86_400L + index
+            stageFixture(row, row.file, old, path)
+        }
         val uriSet = uris.toSet()
         // 等图库索引齐 96 张（与 12 张版同一 waitIndexed 语义，批量轮询版）
         val indexDeadline = now() + 120_000L
@@ -305,62 +415,323 @@ class IntentLargeBatchEntryUiTest {
             .put("entry", "staged-cleanup -> intent-batch")
         )
 
-        startApp()
+        launchActivity()
+        awaitAppReady()
         openStagedCleanupCandidates()
 
+        val mode = InstrumentationRegistry.getArguments().getString("intentScanMode") ?: "segmented"
+        require(mode == "legacy" || mode == "segmented") { "Invalid scan mode: $mode" }
         for (pass in listOf("cold", "warm")) {
-            val target = awaitEntryTarget() ?: recordInvalidEntry(pass, "entry-target-not-found")
-            if (readyBatch(names) != null) recordInvalidEntry(pass, "result-visible-before-click")
-            val tap = "input tap ${target.centerX()} ${target.centerY()}"
-            val started = SystemClock.elapsedRealtime()
-            // Dispatch once. A late action may have already started a cold analysis.
-            try {
-                shell(tap)
-            } catch (failure: Exception) {
-                recordInvalidEntry(pass, "tap-dispatch-failed: ${failure.javaClass.simpleName}", started)
-            }
-            val deadline = started + 240_000L
-            var ready: ReadyBatch? = null
-            while (SystemClock.elapsedRealtime() < deadline) {
-                ready = readyBatch(names)
-                if (ready != null) break
-                SystemClock.sleep(50)
-            }
-            val readyAt = SystemClock.elapsedRealtime()
-            val pageElapsedMs = readyAt - started
-            val result = ready ?: recordInvalidEntry(pass, "result-not-ready-after-single-tap", started)
-            val ocrStatus = result.status
-            val attempts = checkNotNull(
-                Regex("本地识别 (\\d+) 张").find(ocrStatus)
-            ).groupValues[1].toInt()
-            val hits = Regex("复用缓存 (\\d+) 张").find(ocrStatus)?.groupValues?.get(1)?.toInt() ?: 0
-            val analyzerMs = analyzerDuration(started, readyAt, attempts, hits)
-            assertEquals(96, attempts + hits)
-            if (pass == "cold") assertEquals(0, hits) else assertTrue("暖轮必须复用缓存", hits > 0)
-            println("[ocr-large-ui-benchmark] " + JSONObject()
-                .put("phase", "measure").put("cacheState", pass)
-                .put("candidateCount", 96).put("firstCandidate", result.candidate)
-                .put("textAssist", false)
-                .put("pageElapsedMs", pageElapsedMs)
-                .put("analyzerMs", analyzerMs)
-                .put("ocrAttempts", attempts).put("cacheHits", hits)
-                .put("ocrStatus", ocrStatus))
-            if (pass == "cold") {
-                // 返回凑一批入口（候选页），暖轮重进；退回判据 = 入口行重新可见
-                var back: android.view.accessibility.AccessibilityNodeInfo? = null
-                fun collectBack(n: android.view.accessibility.AccessibilityNodeInfo?) {
-                    if (n == null) return
-                    if (n.contentDescription?.toString() == "返回") back = n
-                    for (i in 0 until n.childCount) collectBack(n.getChild(i))
-                }
-                collectBack(ins.uiAutomation.rootInActiveWindow)
-                var node = back
-                while (node != null && !node.isClickable) node = node.parent
-                assertTrue("前景返回按钮必须响应", node?.performAction(
-                    android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK
-                ) == true)
-                waitForTextContaining("换来源")
-            }
+            printMetric(measurePass(pass, mode, manifest.size, names).row)
+            if (pass == "cold") backToStagedCleanup()
         }
     }
+
+    private data class PairedFixture(
+        val names: Set<String>,
+        val fixtureDigest: String,
+        val expectedCandidateDigest: String
+    )
+
+    private fun MessageDigest.toHex(): String =
+        digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
+
+    private fun stagePairedFixture(candidateCount: Int): PairedFixture {
+        val manifest = loadManifestNames()
+        check(manifest.size == 96 && manifest.map { it.file }.toSet().size == manifest.size)
+        val path = "Pictures/Screenshots/Capacity-${UUID.randomUUID()}/"
+        val source = StagedSourceKey("external_primary", path.trimEnd('/').lowercase(Locale.ROOT))
+        val anchorSeconds = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 12)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis / 1000L
+        val expectedByUri = linkedMapOf<Uri, String>()
+        val fixtureDescriptors = mutableMapOf<String, String>()
+        repeat(candidateCount) { index ->
+            val asset = manifest[index % manifest.size]
+            val name = "bench-%04d-%s".format(Locale.ROOT, index, asset.file)
+            val offset = index - asset.savedDaysAgo * 86_400L
+            val uri = stageFixture(asset, name, anchorSeconds + offset, path, verifyContent = true)
+            check(expectedByUri.put(uri, name) == null) { "Repeated MediaStore URI: $uri" }
+            fixtureDescriptors[name] = "$name|${asset.sha256}|$offset\n"
+        }
+        val repo = LocalImageRepository(ctx)
+        val deadline = now() + 120_000L
+        var selected = emptyList<ImageFile>()
+        while (now() < deadline) {
+            val indexed = runBlocking { repo.loadAllData().allImages }
+            selected = StagedCleanupRules.select(
+                allImages = indexed,
+                sources = listOf(source),
+                nowMillis = System.currentTimeMillis()
+            ).allCandidateImages
+            if (selected.size >= candidateCount) break
+            SystemClock.sleep(1000)
+        }
+        check(
+            selected.size == candidateCount && selected.associate { it.uri to it.displayName } == expectedByUri
+        ) {
+            "Selected staged source does not match the $candidateCount MediaStore fixtures " +
+                "(selected=${selected.size}, unknown=${selected.count { it.uri !in expectedByUri }})"
+        }
+        prefs.hasStagedCleanupSourceChoice = true
+        prefs.stagedCleanupSourceKeys = setOf("${source.volumeName}|${source.relativePath}")
+        val fixtureDigest = MessageDigest.getInstance("SHA-256")
+        val expectedDigest = MessageDigest.getInstance("SHA-256")
+        selected.forEach { image ->
+            fixtureDigest.update(fixtureDescriptors.getValue(image.displayName).toByteArray(Charsets.UTF_8))
+            val fingerprint = IntentVerdictCache.mediaFingerprint(
+                image.volumeName, image.id, image.size, image.dateModified
+            )
+            expectedDigest.update("$fingerprint|${image.dateAdded}\n".toByteArray(Charsets.UTF_8))
+        }
+        return PairedFixture(expectedByUri.values.toSet(), fixtureDigest.toHex(), expectedDigest.toHex())
+    }
+
+    fun measurePaired(order: String?, candidateCount: Int?, setCapacity: (Int?) -> Unit) {
+        val rows = File(ctx.filesDir, "intent-cache-page-rows.jsonl")
+        var sample: Char? = null
+        var capacity: Int? = null
+        var step = "stage"
+        fun writeRow(row: JSONObject) {
+            row.put("sample", sample?.toString() ?: JSONObject.NULL)
+                .put("cacheCapacity", capacity ?: JSONObject.NULL)
+                .put("candidateCount", candidateCount ?: JSONObject.NULL)
+            rows.appendText(row.toString() + "\n", Charsets.UTF_8)
+            val short = JSONObject(row.toString())
+            (short.remove("segments") as? JSONArray)?.let { short.put("segmentCount", it.length()) }
+            printMetric(short)
+        }
+        try {
+            rows.writeText("", Charsets.UTF_8)
+            require(order != null && (order == "AB" || order == "BA")) { "intentCapacityOrder must be AB or BA" }
+            require(candidateCount != null && (candidateCount == 96 || candidateCount == 410 || candidateCount == 1000)) {
+                "intentCapacityCandidates must be 96, 410 or 1000"
+            }
+            val fixture = stagePairedFixture(candidateCount)
+            for (label in order) {
+                sample = label
+                val limit = if (label == 'A') 400 else 1200
+                capacity = limit
+                step = "setup"
+                clearVerdicts()
+                setCapacity(limit)
+                val activity = launchActivity()
+                try {
+                    awaitAppReady()
+                    openStagedCleanupCandidates()
+                    writeRow(JSONObject().put("phase", "setup").put("mode", "segmented")
+                        .put("textAssist", false).put("entry", "staged-cleanup -> intent-batch")
+                        .put("fixtureDigest", fixture.fixtureDigest))
+                    var coldCacheAfter = 0
+                    for (pass in listOf("cold", "warm")) {
+                        step = pass
+                        val measure = measurePass(pass, "segmented", candidateCount, fixture.names, limit)
+                        val cache = checkNotNull(measure.cache)
+                        check(cache.digest == fixture.expectedCandidateDigest) {
+                            "Actual analyzer candidates differ from staged order or metadata: " +
+                                "expected=${fixture.expectedCandidateDigest}, actual=${cache.digest}"
+                        }
+                        if (pass == "cold") {
+                            coldCacheAfter = cache.after
+                        } else {
+                            check(cache.before == coldCacheAfter) {
+                                "Warm reopen began with ${cache.before} entries after cold left $coldCacheAfter"
+                            }
+                        }
+                        writeRow(measure.row.put("fixtureDigest", fixture.fixtureDigest))
+                        if (pass == "cold") backToStagedCleanup()
+                    }
+                } finally {
+                    finishActivity(activity)
+                }
+            }
+        } catch (failure: Throwable) {
+            val invalid = JSONObject()
+                .put("phase", "invalid-entry").put("cacheState", step)
+                .put("reason", (failure.message ?: failure.javaClass.simpleName).take(1600))
+            try {
+                writeRow(invalid)
+            } catch (recordFailure: Exception) {
+                failure.addSuppressed(recordFailure)
+                printMetric(invalid)
+            }
+            throw failure
+        } finally {
+            setCapacity(null)
+        }
+    }
+
+    private fun finishActivity(activity: Activity) {
+        ins.runOnMainSync { activity.finish() }
+        val deadline = now() + 15_000L
+        while (now() < deadline) {
+            var destroyed = false
+            ins.runOnMainSync {
+                destroyed = ActivityLifecycleMonitorRegistry.getInstance()
+                    .getLifecycleStageOf(activity) == Stage.DESTROYED
+            }
+            if (destroyed) return
+            SystemClock.sleep(50)
+        }
+        error("Activity did not reach DESTROYED before changing cache capacity")
+    }
+
+    private data class MeasurementCache(val digest: String, val before: Int, val after: Int)
+
+    private data class Measurement(val row: JSONObject, val cache: MeasurementCache?)
+
+    private fun measurePass(
+        pass: String,
+        mode: String,
+        candidateCount: Int,
+        names: Set<String>,
+        capacity: Int? = null
+    ): Measurement {
+        fun reject(reason: String, started: Long? = null): Nothing {
+            if (capacity == null) recordInvalidEntry(pass, reason, started)
+            val elapsed = started?.let { SystemClock.elapsedRealtime() - it }
+            error("$reason (elapsedMs=$elapsed, screen=${screenTexts()})")
+        }
+        val target = awaitEntryTarget() ?: reject("entry-target-not-found")
+        if (batchSnapshot(names)?.status != null) reject("result-visible-before-click")
+        val tap = "input tap ${target.centerX()} ${target.centerY()}"
+        val peakBefore = peakResidentKiB()
+        val started = SystemClock.elapsedRealtime()
+        // Dispatch once. A late action may have already started a cold analysis.
+        try {
+            shell(tap)
+        } catch (failure: Exception) {
+            reject("tap-dispatch-failed: ${failure.javaClass.simpleName}", started)
+        }
+        val deadline = started + if (capacity == null) 240_000L else 1_200_000L
+        var firstCandidate: String? = null
+        var firstReadyAt = 0L
+        var finalStatus: String? = null
+        var fullReadyAt = 0L
+        val continueClicks = linkedMapOf<Int, Long>()
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val snapshot = batchSnapshot(names)
+            val observedAt = SystemClock.elapsedRealtime()
+            if (snapshot?.status != null) {
+                if (firstCandidate == null && snapshot.candidate != null) {
+                    firstCandidate = snapshot.candidate
+                    firstReadyAt = observedAt
+                }
+                if (mode == "legacy" || snapshot.complete) {
+                    finalStatus = snapshot.status
+                    fullReadyAt = observedAt
+                    break
+                }
+                val checked = snapshot.checked
+                if (snapshot.continueButton != null && checked != null &&
+                    snapshot.total == candidateCount && checked in 1 until candidateCount &&
+                    checked !in continueClicks
+                ) {
+                    continueClicks[checked] = SystemClock.elapsedRealtime() - started
+                    if (!snapshot.continueButton.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                        reject("continue-click-failed-at-$checked", started)
+                    }
+                }
+            }
+            SystemClock.sleep(50)
+        }
+        val result = firstCandidate ?: reject("no-actionable-fixture", started)
+        val ocrStatus = finalStatus ?: reject("scan-not-complete", started)
+        val attempts = Regex("本地识别 (\\d+) 张").find(ocrStatus)
+            ?.groupValues?.get(1)?.toInt() ?: reject("invalid-ocr-status: $ocrStatus", started)
+        val hits = Regex("复用缓存 (\\d+) 张").find(ocrStatus)?.groupValues?.get(1)?.toInt() ?: 0
+        val peakAfter = peakResidentKiB()
+        val segments = analysisSegments(started, fullReadyAt)
+        if (segments.size != continueClicks.size + 1 ||
+            segments.sumOf { it.attempts } != attempts || segments.sumOf { it.hits } != hits
+        ) {
+            reject("analysis-log-disagrees-with-ui: $segments", started)
+        }
+        if (mode == "segmented" &&
+            (segments.map { it.checked } != continueClicks.keys.toList() + candidateCount ||
+                segments.any { it.total != candidateCount })
+        ) {
+            reject("analysis-log-disagrees-with-checked-counts: $segments", started)
+        }
+        assertEquals(candidateCount, attempts + hits)
+        if (pass == "cold") {
+            assertEquals(0, hits)
+            if (mode == "segmented") assertTrue("冷轮必须点击继续扫描", continueClicks.isNotEmpty())
+        } else {
+            assertTrue("暖轮必须复用缓存", hits > 0)
+        }
+        val row = JSONObject()
+            .put("phase", "measure").put("cacheState", pass).put("mode", mode)
+            .put("candidateCount", candidateCount).put("firstCandidate", result)
+            .put("textAssist", false)
+            .put("pageElapsedMs", firstReadyAt - started)
+            .put("fullScanMs", fullReadyAt - started)
+            .put("analyzerMs", segments.sumOf { it.analyzerMs })
+            .put("decodeMs", segments.sumOf { it.decodeNanos } / 1_000_000.0)
+            .put("nativeRecognitionMs", segments.sumOf { it.recognitionNanos } / 1_000_000.0)
+            .put("decodedCount", segments.sumOf { it.decoded })
+            .put("ocrAttempts", attempts).put("cacheHits", hits)
+            .put("processPeakBeforeClickKiB", peakBefore)
+            .put("processPeakAtCompletionKiB", peakAfter)
+            .put("continueClicks", JSONArray(continueClicks.map { (checked, elapsed) ->
+                JSONObject().put("checked", checked).put("elapsedMs", elapsed)
+            }))
+            .put("ocrStatus", ocrStatus)
+        val resultCache = if (capacity != null) {
+            val cache = segments.map { it.cache ?: reject("missing-capacity-diagnostics", started) }
+            val digest = cache.first().digest
+            if (cache.any { it.capacity != capacity || it.assist || it.digest != digest }) {
+                reject("analysis-log-disagrees-with-capacity-assist-or-candidates", started)
+            }
+            if (cache.zipWithNext().any { (previous, next) -> previous.after != next.before } ||
+                cache.any { it.before !in 0..capacity || it.after !in 0..capacity ||
+                    it.before + it.added - it.evicted != it.after }
+            ) {
+                reject("analysis-log-disagrees-with-cache-accounting: $cache", started)
+            }
+            if (pass == "cold" && cache.first().before != 0) {
+                reject("cold-cache-was-not-empty: ${cache.first().before}", started)
+            }
+            if (pass == "warm" && (cache.first().before == 0 || hits > cache.first().before)) {
+                reject("warm-cache-disagrees-with-hits: ${cache.first().before} entries, $hits hits", started)
+            }
+            val previousChecked = listOf(0) + segments.map { checkNotNull(it.checked) }.dropLast(1)
+            if (segments.zip(previousChecked).any { (segment, before) ->
+                    segment.checked != before + segment.attempts + segment.hits
+                }
+            ) {
+                reject("segment-ocr-and-hits-disagree-with-checked-counts", started)
+            }
+            row.put("checkedCount", segments.last().checked)
+                .put("candidateDigest", digest)
+                .put("cachedBefore", cache.first().before).put("cachedAfter", cache.last().after)
+                .put("cacheAdded", cache.sumOf { it.added }).put("cacheEvicted", cache.sumOf { it.evicted })
+                .put("segments", JSONArray(segments.map(AnalysisSegment::toJson)))
+            MeasurementCache(digest, cache.first().before, cache.last().after)
+        } else {
+            null
+        }
+        return Measurement(row, resultCache)
+    }
+
+    private fun backToStagedCleanup() {
+        var back: android.view.accessibility.AccessibilityNodeInfo? = null
+        fun collectBack(n: android.view.accessibility.AccessibilityNodeInfo?) {
+            if (n == null) return
+            if (n.contentDescription?.toString() == "返回") back = n
+            for (i in 0 until n.childCount) collectBack(n.getChild(i))
+        }
+        collectBack(ins.uiAutomation.rootInActiveWindow)
+        var node = back
+        while (node != null && !node.isClickable) node = node.parent
+        assertTrue("前景返回按钮必须响应", node?.performAction(
+            android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK
+        ) == true)
+        waitForTextContaining("换来源")
+    }
+
+    private fun printMetric(row: JSONObject) = println("[ocr-large-ui-benchmark] $row")
 }

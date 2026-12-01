@@ -126,17 +126,17 @@ class EmulatorEvidenceExitSemanticsTest(unittest.TestCase):
             self.assertIn("viewer exit=na", files["viewer_exit"])
 
     def test_accepts_one_completed_viewer_test(self):
-        for summary in ("OK (1 test)", "OK (1 tests)"):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out, files = run(0, 35, Path(tmp), viewer_result="OK (1 test)")
+            self.assertEqual(0, code, out)
+            self.assertIn("viewer exit=0", files["viewer_exit"])
+
+    def test_unexpected_viewer_test_summary_is_incomplete(self):
+        for summary in ("OK (0 tests)", "OK (1 tests)"):
             with self.subTest(summary=summary), tempfile.TemporaryDirectory() as tmp:
                 code, out, files = run(0, 35, Path(tmp), viewer_result=summary)
-                self.assertEqual(0, code, out)
-                self.assertIn("viewer exit=0", files["viewer_exit"])
-
-    def test_zero_viewer_tests_is_incomplete(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            code, out, files = run(0, 35, Path(tmp), viewer_result="OK (0 tests)")
-            self.assertEqual(2, code, out)
-            self.assertIn("viewer exit=2", files["viewer_exit"])
+                self.assertEqual(2, code, out)
+                self.assertIn("viewer exit=2", files["viewer_exit"])
 
     def test_probe_assertion_failure_exits_one(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -158,14 +158,14 @@ class EmulatorEvidenceExitSemanticsTest(unittest.TestCase):
             self.assertIn("result=assertion_failed", out)
             self.assertIn("viewer exit=2", files["viewer_exit"])
 
-    def test_missing_androidtest_apk_is_na_not_interrupted(self):
-        """本分支没有设备测试时写 na：不冒充通过，也不假装环境中断。"""
+    def test_missing_androidtest_apk_is_missing_evidence_for_supported_viewer(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             env = dict(os.environ)
             env.update(
                 {
-                    "API_LEVEL": "33",
+                    "API_LEVEL": "35",
+                    "MODE": "viewer",
                     "OUT_DIR": str(root),
                     "DEVICE_WAIT_SECONDS": "0",
                     "PROBE_CMD": "bash -c 'exit 0'",
@@ -174,6 +174,8 @@ class EmulatorEvidenceExitSemanticsTest(unittest.TestCase):
                     "APK_TEST": str(root / "missing-androidTest.apk"),
                 }
             )
+            stale_log = root / "instrumentation-viewer.txt"
+            stale_log.write_text("OK (1 test)\n", encoding="utf-8")
             proc = subprocess.run(
                 [BASH, str(SCRIPT)], cwd=str(ROOT), env=env, capture_output=True
             )
@@ -181,9 +183,10 @@ class EmulatorEvidenceExitSemanticsTest(unittest.TestCase):
                 "utf-8", errors="replace"
             )
             viewer = (root / "viewer-exit.txt").read_text(encoding="utf-8")
-            self.assertIn("viewer exit=na", viewer)
-            self.assertEqual(0, proc.returncode, out)
-            self.assertIn("result=pass", out)
+            self.assertEqual("viewer exit=2 reason=missing_evidence\n", viewer)
+            self.assertEqual(2, proc.returncode, out)
+            self.assertIn("result=missing_evidence", out)
+            self.assertFalse(stale_log.exists())
 
     def test_api33_without_device_is_incomplete_not_passed(self):
         """没有模拟器（本地跑）时必须报未完成，不能因为探针通过就绿。"""

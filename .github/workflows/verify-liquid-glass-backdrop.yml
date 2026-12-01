@@ -308,10 +308,15 @@ jobs:
           mkdir -p device-results
           mkdir -p app/build/outputs/apk/debug
           mkdir -p app/build/outputs/apk/androidTest/debug
+          TEST_APK=ci-artifacts/artifacts/TabulaV3-liquid-glass-androidTest.apk
+          if [ ! -f "$TEST_APK" ]; then
+            echo 'viewer exit=2 reason=missing_evidence' > device-results/viewer-exit.txt
+            echo "::error::缺少查看器测试 APK（$TEST_APK）"
+            exit 2
+          fi
           cp ci-artifacts/artifacts/TabulaV3-liquid-glass-debug.apk \
              app/build/outputs/apk/debug/app-debug.apk
-          cp ci-artifacts/artifacts/TabulaV3-liquid-glass-androidTest.apk \
-             app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          cp "$TEST_APK" app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           sha256sum app/build/outputs/apk/debug/app-debug.apk \
                     app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 
@@ -329,27 +334,39 @@ jobs:
           disk-size: 8G
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -no-metrics
           disable-animations: true
-          script: API_LEVEL=${{ matrix.api }} MODE=viewer bash tools/run-emulator-evidence.sh
+          script: |
+            grep -E '^Pkg\.Revision=' "$ANDROID_HOME/system-images/android-${{ matrix.api }}/google_apis/x86_64/source.properties" || true
+            timeout -k 1s 5s adb shell getprop ro.build.fingerprint || true
+            API_LEVEL=${{ matrix.api }} MODE=viewer CAPTURE_HOST_KERNEL=1 bash tools/run-emulator-evidence.sh
 
       - name: Summarize viewer outcome
         if: always()
         run: |
           set -uo pipefail
+          mkdir -p device-results
           set +e
           python3 tools/summarize-glass-evidence.py \
             --mode viewer \
             --api "${{ matrix.api }}" \
             --summary "device-results/api${{ matrix.api }}-summary.json" \
+            --viewer-log "device-results/instrumentation-viewer.txt" \
             --viewer-exit "device-results/viewer-exit.txt" | tee device-results/verdict.txt
           CODE=${PIPESTATUS[0]}
           set -e
+          RESULT="$(sed -n 's/^result=//p' device-results/verdict.txt)"
 
           {
             echo "### API ${{ matrix.api }} 真实查看器设备测试"
             case "$CODE" in
               0) echo "✅ 设备测试通过。" ;;
-              1) echo "❌ **断言失败** —— 实现问题，必须修复，不是环境抖动。" ;;
-              *) echo "⚠️ **环境中断，未完成**（**不是通过**）。需重跑，不能据此宣称通过。" ;;
+              1) echo "❌ **断言失败**。" ;;
+              *)
+                case "$RESULT" in
+                  device_offline) echo "⚠️ **设备断连，取证未完成**。" ;;
+                  environment_interrupted) echo "⚠️ **环境中断，取证未完成**。" ;;
+                  *) echo "⚠️ **证据缺失或不完整**。" ;;
+                esac
+                ;;
             esac
             echo ""
             echo '```'
@@ -359,25 +376,16 @@ jobs:
 
           case "$CODE" in
             0) exit 0 ;;
-            1) echo "::error::API ${{ matrix.api }} 设备测试断言失败（实现问题）"; exit 1 ;;
-            *) echo "::error::API ${{ matrix.api }} 设备测试环境中断，未完成（不是通过）"; exit 2 ;;
+            1) echo "::error::API ${{ matrix.api }} 设备测试断言失败"; exit 1 ;;
+            *) echo "::error::API ${{ matrix.api }} 设备测试未完成（$RESULT）"; exit 2 ;;
           esac
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: Tabula-liquid-glass-viewer-API${{ matrix.api }}
+          name: Tabula-liquid-glass-viewer-API${{ matrix.api }}${{ github.run_attempt != '1' && format('-attempt-{0}', github.run_attempt) || '' }}
           path: device-results/
           if-no-files-found: warn
-
-      - name: Flag environment interruption
-        if: always()
-        run: |
-          ERR_FILE=device-results/error-summary.json
-          if [ -f "$ERR_FILE" ] && grep -q 'environment_unavailable' "$ERR_FILE"; then
-            echo "::warning::API ${{ matrix.api }} 设备测试环境中断，本轮未完成——未完成不等于通过"
-            echo "⚠️ API ${{ matrix.api }}：设备测试环境中断，**未完成**（不是通过）" >> "$GITHUB_STEP_SUMMARY"
-          fi
 
   # ===== 模拟器取证：预览页探针（独立 job，独立模拟器会话）=====
   #
@@ -435,12 +443,16 @@ jobs:
           disable-animations: true
           # MODE=probe：只跑预览探针。设备测试在这个 job 里写 na（按设计不跑），
           # 不冒充通过也不假装未完成。
-          script: API_LEVEL=${{ matrix.api }} MODE=probe bash tools/run-emulator-evidence.sh
+          script: |
+            grep -E '^Pkg\.Revision=' "$ANDROID_HOME/system-images/android-${{ matrix.api }}/google_apis/x86_64/source.properties" || true
+            timeout -k 1s 5s adb shell getprop ro.build.fingerprint || true
+            API_LEVEL=${{ matrix.api }} MODE=probe CAPTURE_HOST_KERNEL=1 bash tools/run-emulator-evidence.sh
 
       - name: Summarize probe outcome
         if: always()
         run: |
           set -uo pipefail
+          mkdir -p device-results
           set +e
           python3 tools/summarize-glass-evidence.py \
             --mode probe \
@@ -449,13 +461,20 @@ jobs:
             --viewer-exit "device-results/viewer-exit.txt" | tee device-results/verdict.txt
           CODE=${PIPESTATUS[0]}
           set -e
+          RESULT="$(sed -n 's/^result=//p' device-results/verdict.txt)"
 
           {
             echo "### API ${{ matrix.api }} 预览页探针"
             case "$CODE" in
               0) echo "✅ 探针全部通过。" ;;
-              1) echo "❌ **断言失败** —— 实现问题，必须修复，不是环境抖动。" ;;
-              *) echo "⚠️ **环境中断，未完成**（**不是通过**）。需重跑，不能据此宣称通过。" ;;
+              1) echo "❌ **断言失败**。" ;;
+              *)
+                case "$RESULT" in
+                  device_offline) echo "⚠️ **设备断连，取证未完成**。" ;;
+                  environment_interrupted) echo "⚠️ **环境中断，取证未完成**。" ;;
+                  *) echo "⚠️ **证据缺失或不完整**。" ;;
+                esac
+                ;;
             esac
             echo ""
             echo '```'
@@ -465,22 +484,13 @@ jobs:
 
           case "$CODE" in
             0) exit 0 ;;
-            1) echo "::error::API ${{ matrix.api }} 探针断言失败（实现问题）"; exit 1 ;;
-            *) echo "::error::API ${{ matrix.api }} 探针环境中断，未完成（不是通过）"; exit 2 ;;
+            1) echo "::error::API ${{ matrix.api }} 探针断言失败"; exit 1 ;;
+            *) echo "::error::API ${{ matrix.api }} 探针未完成（$RESULT）"; exit 2 ;;
           esac
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: Tabula-liquid-glass-probe-API${{ matrix.api }}
+          name: Tabula-liquid-glass-probe-API${{ matrix.api }}${{ github.run_attempt != '1' && format('-attempt-{0}', github.run_attempt) || '' }}
           path: device-results/
           if-no-files-found: warn
-
-      - name: Flag environment interruption
-        if: always()
-        run: |
-          ERR_FILE=device-results/error-summary.json
-          if [ -f "$ERR_FILE" ] && grep -q 'environment_unavailable' "$ERR_FILE"; then
-            echo "::warning::API ${{ matrix.api }} 模拟器环境中断，本轮取证未完成——未完成不等于通过"
-            echo "⚠️ API ${{ matrix.api }}：模拟器环境中断，取证**未完成**（不是通过）" >> "$GITHUB_STEP_SUMMARY"
-          fi
