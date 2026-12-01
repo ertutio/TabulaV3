@@ -541,37 +541,48 @@ internal class IntentBatchPageBenchmark {
         val rankedNames = linkedSetOf<String>()
         var tierSummary: String? = null
         var protectedSummary = ""
-        repeat(30) {
+        val observedRows = mutableListOf<List<String>>()
+        repeat(36) {
             val root = checkNotNull(ins.uiAutomation.rootInActiveWindow)
             var viewport: Rect? = null
+            val rowsInViewport = mutableListOf<Pair<Int, String>>()
             fun visit(node: AccessibilityNodeInfo?) {
-                if (node == null || !node.isVisibleToUser) return
+                if (node == null) return
                 val label = node.text?.toString().orEmpty()
-                if (label.startsWith("本轮：推荐")) tierSummary = label
-                if (label.startsWith("已排除 ")) protectedSummary = label
+                if (node.isVisibleToUser) {
+                    if (label.startsWith("本轮：推荐")) tierSummary = label
+                    if (label.startsWith("已排除 ")) protectedSummary = label
+                }
                 val name = node.contentDescription?.toString()
-                if (name in names) {
-                    rankedNames += checkNotNull(name)
-                    // The thumbnail sits inside a candidate row, directly beneath the list.
-                    viewport = node.parent?.parent?.let { Rect().also(it::getBoundsInScreen) }
+                val row = if (name in names) node.parent else null
+                if (row?.isClickable == true && row.isVisibleToUser) {
+                    val rowBounds = Rect().also(row::getBoundsInScreen)
+                    val listBounds = row.parent?.let { Rect().also(it::getBoundsInScreen) }
+                    if (listBounds != null && Rect.intersects(rowBounds, listBounds)) {
+                        viewport = listBounds
+                        rowsInViewport += rowBounds.top to checkNotNull(name)
+                    }
                 }
                 for (index in 0 until node.childCount) visit(node.getChild(index))
             }
             visit(root)
+            val frame = rowsInViewport.sortedBy { it.first }.map { it.second }
+            if (frame.isNotEmpty() && observedRows.lastOrNull() != frame) observedRows += frame
+            rankedNames += frame
             val tiers = tierSummary
             if (tiers != null && protectedSummary.isNotEmpty()) {
                 val count = Regex("\\d+").findAll(tiers).sumOf { it.value.toInt() }
                 assertTrue("The fixture must exercise ranked candidates", count > 0)
-                assertEquals("Every ranked candidate must be read from the list", count, rankedNames.size)
+                assertEquals("Every ranked candidate must be read from the list: $observedRows", count, rankedNames.size)
                 return CompletedResult(rankedNames.toList(), tiers, protectedSummary, classifications)
             }
             val list = checkNotNull(viewport?.takeUnless { it.isEmpty }) {
                 "Missing candidate list bounds after reading ${rankedNames.size} rows: $tiers ($protectedSummary)"
             }
-            val from = list.top + list.height() * 3 / 4
-            val to = list.top + list.height() / 4
-            shell("input swipe ${list.centerX()} $from ${list.centerX()} $to 600")
-            SystemClock.sleep(250)
+            val from = list.top + list.height() * 2 / 3
+            val to = from - list.height() / 4
+            shell("input swipe ${list.centerX()} $from ${list.centerX()} $to 650")
+            SystemClock.sleep(400)
         }
         error("Did not reach the completed candidate footer after reading ${rankedNames.size} rows")
     }

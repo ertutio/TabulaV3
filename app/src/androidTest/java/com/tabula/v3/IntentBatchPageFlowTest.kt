@@ -1614,37 +1614,38 @@ class IntentBatchPageFlowTest {
         android.os.SystemClock.sleep(3000)
     }
 
-    /** 以「同 ID 不同内容」的方式重写一张图，模拟外部编辑。 */
-    private fun overwriteImage(uri: Uri, differentContent: Boolean) {
+    /** 保留媒体 ID，并在 MediaStore 报出不同字节数后结束改写。 */
+    private fun overwriteImage(uri: Uri, previousSize: Long) {
         val bitmap = Bitmap.createBitmap(320, 480, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        canvas.drawColor(if (differentContent) Color.RED else Color.BLUE)
-        ctx.contentResolver.openOutputStream(uri)?.use { out ->
-            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+        try {
+            Canvas(bitmap).drawColor(Color.RED)
+            requireNotNull(ctx.contentResolver.openOutputStream(uri, "wt")).use { out ->
+                check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, out))
+            }
+        } finally {
+            bitmap.recycle()
         }
-        bitmap.recycle()
-        // MediaStore 的 SIZE 不会因为写入流自动刷新，必须显式推一次；
-        // DATE_MODIFIED 也要推进（秒精度），否则「同一 ID 内容已变」可能被判成没变。
-        val actualSize = ctx.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
+        val actualSize = requireNotNull(ctx.contentResolver.openFileDescriptor(uri, "r"))
+            .use { it.statSize }
+        check(actualSize > 0 && actualSize != previousSize) {
+            "Expected different fixture bytes after truncating: previous=$previousSize actual=$actualSize"
+        }
         ctx.contentResolver.update(
             uri,
             ContentValues().apply {
-                if (actualSize > 0) put(MediaStore.MediaColumns.SIZE, actualSize)
+                put(MediaStore.MediaColumns.SIZE, actualSize)
                 put(MediaStore.MediaColumns.DATE_MODIFIED, System.currentTimeMillis() / 1000 + 5)
             },
             null, null
         )
-        // 等索引刷新最多 10 秒；超时由调用方的断言给出真实原因。
-        // loadAllData 是 suspend，这里用 runBlocking 包一层（测试本身就在设备侧跑）。
         val deadline = now() + 10000
+        val repo = com.tabula.v3.data.repository.LocalImageRepository(ctx)
         while (now() < deadline) {
-            val row = runBlocking {
-                com.tabula.v3.data.repository.LocalImageRepository(ctx)
-                    .loadAllData().allImages.firstOrNull { it.uri == uri }
-            }
-            if (row != null && actualSize > 0 && row.size == actualSize) return
+            val row = runBlocking { repo.loadAllData().allImages.firstOrNull { it.uri == uri } }
+            if (row?.size == actualSize) return
             android.os.SystemClock.sleep(300)
         }
+        error("MediaStore did not publish the edited fixture size $actualSize within 10 seconds")
     }
 
     @Test
@@ -1692,7 +1693,7 @@ class IntentBatchPageFlowTest {
             val originalB = readImage(bUri)
             cache.clear()
             backgroundApp()
-            overwriteImage(aUri, differentContent = true)
+            overwriteImage(aUri, previousSize = originalA.size)
             val rewrittenA = readImage(aUri)
             assertEquals(IntentCommitGuard.mediaIdentity(originalA), IntentCommitGuard.mediaIdentity(rewrittenA))
             assertEquals("改写须保留原分段顺序", originalA.dateAdded, rewrittenA.dateAdded)
