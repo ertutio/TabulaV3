@@ -15,6 +15,8 @@ adb shell wm size > "$results/display.txt"
 adb shell wm density >> "$results/display.txt"
 adb install -r "$app" > "$results/install.txt"
 adb install -r "$test_apk" >> "$results/install.txt"
+adb shell pm grant com.tabula.v3.recyclebin.test android.permission.READ_MEDIA_IMAGES >> "$results/install.txt" 2>&1
+adb shell pm grant com.tabula.v3.recyclebin.test android.permission.READ_MEDIA_VISUAL_USER_SELECTED >> "$results/install.txt" 2>&1
 adb shell setprop log.tag.ViewerHdMeasure DEBUG
 
 for mode in pilot full; do
