@@ -48,6 +48,8 @@ class IntentLargeBatchEntryUiTest {
     @After fun cleanUp() = benchmark.cleanUp()
 
     @Test fun measuresFirstUsableBatchOn96Fixtures() = benchmark.measureOriginal96()
+
+    @Test fun comparesScanAllWithManualOn96Fixtures() = benchmark.compareScanAll()
 }
 
 /** Drives the actual page entry and scan actions for both benchmark suites. */
@@ -217,7 +219,8 @@ internal class IntentBatchPageBenchmark {
         val checked: Int?,
         val total: Int?,
         val complete: Boolean,
-        val continueButton: AccessibilityNodeInfo?
+        val continueButton: AccessibilityNodeInfo?,
+        val scanAllButton: AccessibilityNodeInfo?
     )
 
     private fun batchSnapshot(names: Set<String>): BatchSnapshot? {
@@ -228,6 +231,7 @@ internal class IntentBatchPageBenchmark {
         var progress: MatchResult? = null
         var complete = false
         var continueButton: AccessibilityNodeInfo? = null
+        var scanAllButton: AccessibilityNodeInfo? = null
         val progressPattern = Regex("已检查 (\\d+) / (\\d+) 张")
 
         fun scan(node: AccessibilityNodeInfo?, insideCandidate: Boolean) {
@@ -236,12 +240,12 @@ internal class IntentBatchPageBenchmark {
             if (label?.startsWith("本地识别") == true) status = label
             if (label != null) progressPattern.find(label)?.let { progress = it }
             if (label == "全部检查完成") complete = true
-            if (label == "继续扫描") {
+            if (label == "继续扫描" || label == "继续扫完") {
                 val button = generateSequence(node) { it.parent }.take(5).firstOrNull {
                     it.isVisibleToUser && it.isEnabled && it.isClickable &&
                         it.actionList.any { action -> action.id == AccessibilityNodeInfo.ACTION_CLICK }
                 }
-                if (button != null) continueButton = button
+                if (label == "继续扫描") continueButton = button else scanAllButton = button
             }
             // The staged list and Deck may expose the same filenames.
             val actionable = node.isEnabled && node.isCheckable && node.isClickable &&
@@ -254,7 +258,7 @@ internal class IntentBatchPageBenchmark {
         scan(root, false)
         return BatchSnapshot(
             status, candidate, progress?.groupValues?.get(1)?.toInt(),
-            progress?.groupValues?.get(2)?.toInt(), complete, continueButton
+            progress?.groupValues?.get(2)?.toInt(), complete, continueButton, scanAllButton
         )
     }
 
@@ -490,6 +494,94 @@ internal class IntentBatchPageBenchmark {
         return PairedFixture(expectedByUri.values.toSet(), fixtureDigest.toHex(), expectedDigest.toHex())
     }
 
+    fun compareScanAll() {
+        val fixture = stagePairedFixture(96)
+        val order = InstrumentationRegistry.getArguments().getString("intentScanAllOrder") ?: "manual,auto"
+        check(order in setOf("manual,auto", "auto,manual"))
+        val activity = launchActivity()
+        try {
+            awaitAppReady()
+            openStagedCleanupCandidates()
+            val results = order.split(",").associateWith { label ->
+                clearVerdicts()
+                val mode = if (label == "auto") "scan-all" else "segmented"
+                val measure = measurePass("cold", mode, 96, fixture.names, compareScanAll = true)
+                captureScanAllEvidence(ins, ctx, "scan-all-benchmark-$label-complete")
+                val result = completedResult(fixture.names)
+                val row = measure.row.put("path", label)
+                    .put("fixtureDigest", fixture.fixtureDigest)
+                    .put("rankedNames", JSONArray(result.rankedNames))
+                    .put("tierSummary", result.tierSummary)
+                    .put("protectedSummary", result.protectedSummary)
+                println("[intent-scan-all-ui] $row")
+                if (label == order.substringBefore(",")) backToStagedCleanup()
+                result
+            }
+            assertEquals(results.getValue("manual"), results.getValue("auto"))
+        } finally {
+            finishActivity(activity)
+        }
+    }
+
+    private data class CompletedResult(
+        val rankedNames: List<String>,
+        val rankedRows: Map<String, List<String>>,
+        val tierSummary: String,
+        val protectedSummary: String
+    )
+
+    private fun completedResult(names: Set<String>): CompletedResult {
+        val rows = linkedMapOf<String, List<String>>()
+        var tierSummary: String? = null
+        var protectedSummary = ""
+        repeat(100) {
+            val root = checkNotNull(ins.uiAutomation.rootInActiveWindow)
+            var list: AccessibilityNodeInfo? = null
+            fun labels(node: AccessibilityNodeInfo): List<String> =
+                listOfNotNull(node.text?.toString(), node.contentDescription?.toString()) +
+                    (0 until node.childCount).flatMap { node.getChild(it)?.let(::labels).orEmpty() }
+            fun visit(node: AccessibilityNodeInfo?) {
+                if (node == null || !node.isVisibleToUser) return
+                val label = node.text?.toString().orEmpty()
+                if (label.startsWith("本轮：推荐")) tierSummary = label
+                if (label.startsWith("已排除 ")) protectedSummary = label
+                if (node.isCheckable && node.isEnabled && node.isClickable) {
+                    val rowLabels = labels(node)
+                    val name = rowLabels.firstOrNull { it in names }
+                    if (name != null) rows[name] = rowLabels
+                }
+                if (node.isScrollable && batchListContainsResult(node, names)) list = node
+                for (index in 0 until node.childCount) visit(node.getChild(index))
+            }
+            visit(root)
+            if (tierSummary != null && list?.actionList?.none {
+                    it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                } == true
+            ) {
+                val counts = Regex("\\d+").findAll(checkNotNull(tierSummary)).sumOf { it.value.toInt() }
+                assertEquals("Every ranked candidate must be read from the list", counts, rows.size)
+                assertTrue(
+                    "The fixture must exercise ranked candidates and protection",
+                    rows.isNotEmpty() && protectedSummary.isNotEmpty()
+                )
+                return CompletedResult(rows.keys.toList(), rows.toMap(), checkNotNull(tierSummary), protectedSummary)
+            }
+            check(list?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) == true) {
+                "Could not scroll candidate list: $tierSummary ($protectedSummary)"
+            }
+            SystemClock.sleep(300)
+        }
+        error("Did not reach the end of the completed candidate list")
+    }
+
+    private fun batchListContainsResult(node: AccessibilityNodeInfo, names: Set<String>): Boolean {
+        val label = node.text?.toString().orEmpty()
+        if (label.startsWith("本轮：推荐") || node.contentDescription?.toString() in names) return true
+        return (0 until node.childCount).any { index ->
+            node.getChild(index)?.let { batchListContainsResult(it, names) } == true
+        }
+    }
+
     fun measurePaired(order: String?, candidateCount: Int?, setCapacity: (Int?) -> Unit) {
         val rows = File(ctx.filesDir, "intent-cache-page-rows.jsonl")
         var sample: Char? = null
@@ -588,7 +680,8 @@ internal class IntentBatchPageBenchmark {
         mode: String,
         candidateCount: Int,
         names: Set<String>,
-        capacity: Int? = null
+        capacity: Int? = null,
+        compareScanAll: Boolean = false
     ): Measurement {
         fun reject(reason: String, started: Long? = null): Nothing {
             if (capacity == null) recordInvalidEntry(pass, reason, started)
@@ -626,12 +719,18 @@ internal class IntentBatchPageBenchmark {
                     break
                 }
                 val checked = snapshot.checked
-                if (snapshot.continueButton != null && checked != null &&
+                val nextButton = if (mode == "scan-all") snapshot.scanAllButton else snapshot.continueButton
+                if (nextButton != null && checked != null &&
                     snapshot.total == candidateCount && checked in 1 until candidateCount &&
                     checked !in continueClicks
                 ) {
                     continueClicks[checked] = SystemClock.elapsedRealtime() - started
-                    if (!snapshot.continueButton.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    if (compareScanAll) {
+                        check(snapshot.scanAllButton != null && snapshot.continueButton != null) {
+                            "Both continuation actions must be enabled at a checkpoint"
+                        }
+                    }
+                    if (!nextButton.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                         reject("continue-click-failed-at-$checked", started)
                     }
                 }
@@ -645,16 +744,26 @@ internal class IntentBatchPageBenchmark {
         val hits = Regex("复用缓存 (\\d+) 张").find(ocrStatus)?.groupValues?.get(1)?.toInt() ?: 0
         val peakAfter = peakResidentKiB()
         val segments = analysisSegments(started, fullReadyAt)
-        if (segments.size != continueClicks.size + 1 ||
+        if ((!compareScanAll && segments.size != continueClicks.size + 1) ||
             segments.sumOf { it.attempts } != attempts || segments.sumOf { it.hits } != hits
         ) {
             reject("analysis-log-disagrees-with-ui: $segments", started)
         }
-        if (mode == "segmented" &&
+        if (!compareScanAll && mode == "segmented" &&
             (segments.map { it.checked } != continueClicks.keys.toList() + candidateCount ||
                 segments.any { it.total != candidateCount })
         ) {
             reject("analysis-log-disagrees-with-checked-counts: $segments", started)
+        }
+        if (compareScanAll) {
+            assertEquals(listOf(24, 48, 72, 96), segments.map { it.checked })
+            assertTrue(segments.all { it.total == 96 && it.attempts == 24 && it.hits == 0 })
+            assertEquals(
+                if (mode == "scan-all") listOf(24) else listOf(24, 48, 72),
+                continueClicks.keys.toList()
+            )
+            assertTrue("First actionable result must precede completion", firstReadyAt in started until fullReadyAt)
+            assertTrue("Native OCR must run", segments.sumOf { it.recognitionNanos } > 0)
         }
         assertEquals(candidateCount, attempts + hits)
         if (pass == "cold") {
@@ -680,6 +789,7 @@ internal class IntentBatchPageBenchmark {
                 JSONObject().put("checked", checked).put("elapsedMs", elapsed)
             }))
             .put("ocrStatus", ocrStatus)
+        if (compareScanAll) row.put("segments", JSONArray(segments.map(AnalysisSegment::toJson)))
         val resultCache = if (capacity != null) {
             val cache = segments.map { it.cache ?: reject("missing-capacity-diagnostics", started) }
             val digest = cache.first().digest
