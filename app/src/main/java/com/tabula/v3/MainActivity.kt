@@ -6,6 +6,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.util.Log
+import android.os.SystemClock
+import org.json.JSONArray
+import org.json.JSONObject
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -84,9 +87,6 @@ import com.tabula.v3.data.repository.copyImagesResultMessage
 import com.tabula.v3.data.repository.moveImagesResultMessage
 import com.tabula.v3.data.repository.isSameRecycleRecord
 import com.tabula.v3.data.repository.matchesSameMediaIdentity
-import com.tabula.v3.data.repository.mediaIdentityKey
-import com.tabula.v3.data.repository.mediaIdentityKey
-import com.tabula.v3.data.repository.mediaIdentityKey
 import com.tabula.v3.data.repository.partitionByConfirmedIdentity
 import com.tabula.v3.data.repository.projectSnapshot
 import com.tabula.v3.data.repository.RecycleBinManager
@@ -1739,16 +1739,31 @@ private fun TabulaApp(
                 val confirmedSet = confirmedUris.toSet()
                 // 未确认身份的候选不参与核验与裁决：保留在回收站（UNKNOWN 语义）。
                 val verifiable = candidates.filter { it.uri in confirmedSet }
+                val measureUndo = BuildConfig.DEBUG && undo != null
+                val verifyStart = if (measureUndo) SystemClock.elapsedRealtime() else 0L
                 val verification = withContext(Dispatchers.IO) {
                     fileOperationManager.verifyDeletionState(verifiable.map { it.uri })
                 }
+                val verifyEnd = if (measureUndo) SystemClock.elapsedRealtime() else 0L
                 // The deletion probe also sees entries in Android's system trash. For
                 // undo, require the exact photo to be visible in the normal media query.
-                val visibleByIdentity = if (undo != null && verifiable.any {
-                        decideRestoreAction(it.uri, verification) == RestoreDecision.PROCEED_RESTORE
-                    }) {
+                val checkVisibility = undo != null && verifiable.any {
+                    decideRestoreAction(it.uri, verification) == RestoreDecision.PROCEED_RESTORE
+                }
+                val visibilityStart = if (measureUndo && checkVisibility) SystemClock.elapsedRealtime() else 0L
+                val visibleByIdentity = if (checkVisibility) {
                     LocalImageRepository(context).loadAllData().allImages.associateBy { it.mediaIdentityKey() }
                 } else emptyMap()
+                if (measureUndo) {
+                    val end = SystemClock.elapsedRealtime()
+                    Log.i("SubmitUndoBenchmark", JSONObject()
+                        .put("phase", "undo-in-call")
+                        .put("atElapsedMs", end)
+                        .put("verifyDeletionStateMs", verifyEnd - verifyStart)
+                        .put("restoreVisibilityQueryMs", if (checkVisibility) end - visibilityStart else -1L)
+                        .put("verifiableUris", verifiable.size)
+                        .toString())
+                }
                 val restorable = mutableListOf<ImageFile>()
                 val missing = mutableListOf<ImageFile>()
                 var keptUnknown = images.count { it.uri in recovered.unknown } + unconfirmedUris.size
@@ -1769,7 +1784,21 @@ private fun TabulaApp(
                 val dropped: List<ImageFile>
                 val alreadyRestored: Int
                 if (undo != null) {
+                    val removeStart = if (BuildConfig.DEBUG) SystemClock.elapsedRealtime() else 0L
                     val result = recycleBinManager.removeBatchRecords(restorable, missing)
+                    if (BuildConfig.DEBUG) {
+                        val end = SystemClock.elapsedRealtime()
+                        Log.i("SubmitUndoBenchmark", JSONObject()
+                            .put("phase", "undo-record-removal")
+                            .put("atElapsedMs", end)
+                            .put("recordRemovalMs", end - removeStart)
+                            .put("restoredIdentityKeys", JSONArray(result.restored.map { it.mediaIdentityKey() }.sorted()))
+                            .put("missingIdentityKeys", JSONArray(result.missing.map { it.mediaIdentityKey() }.sorted()))
+                            .put("removedIdentityKeys", JSONArray(
+                                (result.restored + result.missing).map { it.mediaIdentityKey() }.sorted()
+                            ))
+                            .toString())
+                    }
                     restored = result.restored
                     dropped = result.missing
                     alreadyRestored = result.alreadyRestored
@@ -3221,8 +3250,22 @@ private fun TabulaApp(
                         // 分析是过去某一刻做的：这期间用户可能滚到别的 App 改了图、
                         // 在别处标了长期保留、或权限被收窄。因此**按当前快照重查一遍**，
                         // 不拿分析那一刻的列表直接写回收站。
+                        val reviewStart = if (BuildConfig.DEBUG) SystemClock.elapsedRealtime() else 0L
                         val latest = LocalImageRepository(context).loadAllData().allImages
+                        val galleryLoaded = if (BuildConfig.DEBUG) SystemClock.elapsedRealtime() else 0L
                         val latestRecycled = recycleBinManager.readRecycleBinForReview()
+                        if (BuildConfig.DEBUG) {
+                            val end = SystemClock.elapsedRealtime()
+                            Log.i("SubmitUndoBenchmark", JSONObject()
+                                .put("phase", "submit-review")
+                                .put("atElapsedMs", end)
+                                .put("libraryRows", latest.size)
+                                .put("loadAllDataMs", galleryLoaded - reviewStart)
+                                .put("loadRecycleBinMs", end - galleryLoaded)
+                                .put("binRows", latestRecycled.size)
+                                .put("selectedIdentityKeys", JSONArray(selected.map { it.image.mediaIdentityKey() }.sorted()))
+                                .toString())
+                        }
                         val retainedNow = preferences.stagedCleanupRetainedIdentityKeys
                         val recycledNow = latestRecycled.map { cleanupIdentityKey(it) }.toSet()
                         val sourceKeysNow = preferences.stagedCleanupSourceKeys
@@ -3259,10 +3302,21 @@ private fun TabulaApp(
                         // A claimed write must publish its accounting even if this composition is disposed.
                         withContext(NonCancellable) {
                             // ---------- 2. 只写通过复核的那些 ----------
+                            val binWriteStart = if (BuildConfig.DEBUG) SystemClock.elapsedRealtime() else 0L
                             val addition = recycleBinManager.addBatchToRecycleBin(report.eligible.toList()) {
                                 synchronized(intentVerdictCache) {
                                     intentBatchGeneration.get() == commitGeneration
                                 }
+                            }
+                            if (BuildConfig.DEBUG) {
+                                val end = SystemClock.elapsedRealtime()
+                                Log.i("SubmitUndoBenchmark", JSONObject()
+                                    .put("phase", "submit-bin-write")
+                                    .put("atElapsedMs", end)
+                                    .put("binWriteMs", end - binWriteStart)
+                                    .put("addedRows", addition.added.size)
+                                    .put("addedIdentityKeys", JSONArray(addition.added.map { it.mediaIdentityKey() }.sorted()))
+                                    .toString())
                             }
                             if (addition.stale) {
                                 Toast.makeText(context, "图库访问范围或批次已变化，本次未提交", Toast.LENGTH_LONG).show()

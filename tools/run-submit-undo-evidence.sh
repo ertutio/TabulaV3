@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+results=device-results
+mkdir -p "$results"
+
+capture() {
+    adb logcat -d -v threadtime > "$results/logcat.txt" 2>&1 || true
+    adb logcat -d -v threadtime -s SubmitUndoBenchmark > "$results/logcat-submit-undo.txt" 2>&1 || true
+    adb logcat -d -v threadtime -s IntentBatchBenchmark > "$results/logcat-intent-batch.txt" 2>&1 || true
+    for file in submit-undo-failure.xml submit-undo-failure.png; do
+        for package in com.tabula.v3.recyclebin.test com.tabula.v3; do
+            if adb shell -T run-as "$package" test -s "files/$file" 2>> "$results/diagnostics-capture.txt" &&
+               adb exec-out run-as "$package" cat "files/$file" > "$results/$file.part" 2>> "$results/diagnostics-capture.txt" &&
+               [[ -s "$results/$file.part" ]]; then
+                mv "$results/$file.part" "$results/$file"
+                break
+            fi
+        done
+        rm -f "$results/$file.part"
+    done
+}
+trap capture EXIT
+
+adb install -r device-apks/app-debug.apk
+adb install -r device-apks/app-debug-androidTest.apk
+adb shell pm grant com.tabula.v3.recyclebin.test android.permission.READ_MEDIA_IMAGES || true
+adb shell pm grant com.tabula.v3.recyclebin.test android.permission.READ_MEDIA_VISUAL_USER_SELECTED || true
+adb shell wm size > "$results/display.txt"
+adb shell wm density >> "$results/display.txt"
+adb logcat -c
+
+case "$SUBMIT_UNDO_SIZE" in
+    100) duration=1800s ;;
+    1000) duration=2400s ;;
+    *) echo "Invalid library size: $SUBMIT_UNDO_SIZE" >&2; exit 1 ;;
+esac
+method="com.tabula.v3.IntentSubmitUndoBenchmarkTest#measuresSubmitAndUndoOn${SUBMIT_UNDO_SIZE}RowLibrary"
+status=0
+timeout -k 30s "$duration" adb shell am instrument -w -r \
+    -e class "$method" -e submitUndoMode "$SUBMIT_UNDO_MODE" \
+    com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner \
+    > "$results/instrumentation.txt" 2>&1 || status=$?
+printf '%s\n' "$status" > "$results/instrumentation-exit-code.txt"
+cat "$results/instrumentation.txt"
+exit "$status"

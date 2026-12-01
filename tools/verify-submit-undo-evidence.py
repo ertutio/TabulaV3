@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""Verify one #117 emulator and preserve the evidence used by its report."""
+
+import argparse
+import json
+from pathlib import Path
+import re
+from statistics import median
+import sys
+
+
+TAG = "SubmitUndoBenchmark: "
+OCR_FIELDS = ("rebuildAfterSubmitMs", "rebuildAfterUndoMs")
+TEST_FIELDS = (
+    "submitUndoReadyMs",
+    "submitBinWriteMs",
+    "undoRecordRemovalMs",
+    "undoGalleryQueryVisibleMs",
+    "undoPageRestoreMs",
+    "postTestSubmitReviewQueryMs",
+    "postTestRestoreGalleryQueryMs",
+    "postTestVerifyDeletionStateMs",
+    *OCR_FIELDS,
+)
+PRODUCTION_FIELDS = {
+    "submit-review": ("loadAllDataMs", "loadRecycleBinMs"),
+    "submit-bin-write": ("binWriteMs",),
+    "undo-in-call": ("verifyDeletionStateMs", "restoreVisibilityQueryMs"),
+    "undo-record-removal": ("recordRemovalMs",),
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def read_events(log):
+    events, problems = [], []
+    if not log.is_file():
+        return events, [f"Missing benchmark log: {log}"]
+    for number, line in enumerate(log.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        _, marker, payload = line.partition(TAG)
+        if marker:
+            try:
+                event = json.loads(payload)
+                require(isinstance(event, dict) and isinstance(event.get("phase"), str),
+                        "expected an object with a phase")
+                events.append(event)
+            except ValueError as error:
+                problems.append(f"Malformed benchmark event on line {number}: {error}")
+    return events, problems
+
+
+def write_jsonl(path, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="\n") as output:
+        for row in rows:
+            print(json.dumps(row, ensure_ascii=False, separators=(",", ":")), file=output)
+
+
+def is_integer(value, minimum=0):
+    return type(value) is int and value >= minimum
+
+
+def identities(row, field):
+    value = row.get(field)
+    require(isinstance(value, list) and all(
+        isinstance(item, str) and re.fullmatch(r"[^|]+\|\d+", item) for item in value
+    ), f"invalid identity array {field}")
+    keys = set(value)
+    require(len(keys) == len(value), f"duplicate identities in {field}")
+    return keys
+
+
+def valid_instrumentation(directory, size):
+    status_file = directory / "instrumentation-exit-code.txt"
+    stream_file = directory / "instrumentation.txt"
+    require(status_file.is_file() and stream_file.is_file(), "missing instrumentation status or stream")
+    status = status_file.read_text(encoding="utf-8").strip()
+    require(status == "0", f"instrumentation exited with status {status!r}")
+    stream = stream_file.read_text(encoding="utf-8", errors="replace")
+    lines = [line.strip() for line in stream.splitlines()]
+    expected_test = f"INSTRUMENTATION_STATUS: test=measuresSubmitAndUndoOn{size}RowLibrary"
+    require(expected_test in lines and "OK (1 test)" in lines,
+            "missing the expected AndroidJUnit test and success summary")
+    require([line for line in lines if line.startswith("INSTRUMENTATION_STATUS_CODE:")] ==
+            ["INSTRUMENTATION_STATUS_CODE: 1", "INSTRUMENTATION_STATUS_CODE: 0"],
+            "unexpected AndroidJUnit test status sequence")
+    require([line for line in lines if line.startswith("INSTRUMENTATION_CODE:")] ==
+            ["INSTRUMENTATION_CODE: -1"], "missing successful AndroidJUnit completion")
+    require(not re.search(r"FAILURES!!!|INSTRUMENTATION_FAILED|shortMsg=|Process crashed", stream),
+            "AndroidJUnit stream reported a failure")
+
+
+def correlate(row, production, selected, added, removed, restored, missing):
+    marks = [row.get(field) for field in (
+        "submitStartElapsedMs", "undoStartElapsedMs", "measurementEndElapsedMs"
+    )]
+    require(all(is_integer(mark) for mark in marks) and marks[0] <= marks[1] <= marks[2],
+            "missing or unordered elapsed-time boundaries")
+    submit_start, undo_start, end = marks
+    matchers = {
+        "submit-review": {"selectedIdentityKeys": selected},
+        "submit-bin-write": {"addedIdentityKeys": added},
+        "undo-in-call": {},
+        "undo-record-removal": {"removedIdentityKeys": removed},
+    }
+    correlated = {}
+    for phase, matcher in matchers.items():
+        start, stop = ((submit_start, undo_start) if phase.startswith("submit-") else (undo_start, end))
+        matches = [
+            event for event in production[phase]
+            if is_integer(event.get("atElapsedMs")) and start <= event["atElapsedMs"] <= stop
+            and all(identities(event, field) == keys for field, keys in matcher.items())
+        ]
+        require(len(matches) == 1, f"expected one correlated {phase}, found {len(matches)}")
+        event = matches[0]
+        for field in PRODUCTION_FIELDS[phase]:
+            require(is_integer(event.get(field), -1 if field == "restoreVisibilityQueryMs" else 0),
+                    f"invalid production timing {field}")
+        correlated[phase] = event
+    removal = correlated["undo-record-removal"]
+    require(identities(removal, "restoredIdentityKeys") == restored and
+            identities(removal, "missingIdentityKeys") == missing,
+            "correlated production restore identities disagree with the test")
+    return correlated
+
+
+def verify_round(row, production, negative):
+    size, count = row["librarySize"], row["select"]
+    selected = identities(row, "selectedIdentityKeys")
+    added = identities(row, "addedToBinIdentityKeys")
+    removed = identities(row, "removedFromBinIdentityKeys")
+    restored = identities(row, "restoredIdentityKeys")
+    visible = identities(row, "galleryVisibleIdentityKeys")
+    require(row.get("libraryRows") == size - int(negative), "indexed library size mismatch")
+    require(len(selected) == count and selected == added == removed,
+            "selected, added and removed identities differ")
+    require([row.get(field) for field in ("binRowsBefore", "binRowsAfterSubmit", "binRowsAfterUndo")]
+            == [0, count, 0], "recycle bin did not return to its original empty state")
+    missing = set()
+    if negative:
+        victim = row.get("negativeVictimIdentityKey")
+        require(row.get("negativeProbe") is True and row.get("valid") is False and
+                row.get("invalidStep") == "undo-gallery-query-visible" and
+                row.get("invalidReason") == "expected 10 restored identities, observed 9",
+                "negative probe did not fail with the exact 10/9 restoration reason")
+        require(isinstance(victim, str) and victim in selected, "negative victim was not submitted")
+        missing.add(victim)
+        require(row.get("undoPageRestoreMs") == -1 and row.get("undoGalleryQueryVisibleMs") == -1,
+                "negative probe reported a complete restoration endpoint")
+    else:
+        require(row.get("valid") is True, "positive round was not valid")
+        for field in TEST_FIELDS:
+            minimum = -1 if field in (*OCR_FIELDS, "undoPageRestoreMs") else 0
+            require(is_integer(row.get(field), minimum), f"invalid test timing {field}")
+        require(row["submitUndoReadyMs"] >= row["submitBinWriteMs"],
+                "undo-ready endpoint precedes submit bin write")
+        require(row["undoGalleryQueryVisibleMs"] >= row["undoRecordRemovalMs"],
+                "gallery query endpoint precedes undo record removal")
+    require(restored == visible == selected - missing and identities(row, "missingIdentityKeys") == missing,
+            "restored/gallery-visible/missing identity sets differ")
+    return correlate(row, production, selected, added, removed, restored, missing)
+
+
+def round_key(row):
+    return row.get("librarySize"), row.get("select"), row.get("round")
+
+
+def verify_undo_input(row, touches):
+    if "undoInput" not in row:  # The original matrix used accessibility only.
+        return
+    first, actual, observed, latest = (row.get(field) for field in (
+        "undoFirstAttemptElapsedMs", "undoStartElapsedMs",
+        "undoProductionObservedElapsedMs", "undoProductionStartLatestElapsedMs",
+    ))
+    require(all(is_integer(mark) for mark in (first, actual, observed, latest)) and
+            first <= actual <= latest <= observed <= row["measurementEndElapsedMs"],
+            "missing or unordered undo input and production timestamps")
+    in_call = row["production"]["undo-in-call"]
+    require(observed == in_call["atElapsedMs"] and latest == observed -
+            in_call["verifyDeletionStateMs"] - max(0, in_call["restoreVisibilityQueryMs"]),
+            "undo timestamps disagree with the correlated production log")
+    matching = [event for event in touches if round_key(event) == round_key(row)]
+    if row["undoInput"] == "accessibility":
+        require(first == actual and row.get("undoActionClickReturned") is True and not matching,
+                "accessibility input must be the single recorded attempt")
+        return
+    require(row["undoInput"] == "touch" and row.get("undoActionClickReturned") is False
+            and row.get("undoTouchElapsedMs") == actual and len(matching) == 1,
+            "expected one diagnostic trace for the supplemental touch")
+    touch = matching[0]
+    require(touch.get("firstAttemptElapsedMs") == first and
+            touch.get("firstActionClickReturned") is False and
+            touch.get("receiptVisible") is True and
+            touch.get("touchElapsedMs") == actual and
+            touch.get("touchDownAccepted") is True and touch.get("touchUpAccepted") is True,
+            "supplemental touch lacks a rejected click, live receipt, or a complete gesture")
+
+
+def show_metrics(rows):
+    print("| Selected | Source | Metric | Raw values (ms) | Median (ms) |")
+    print("|---|---|---|---|---|")
+    for count in sorted({row["select"] for row in rows}):
+        group = [row for row in rows if row["select"] == count]
+        for field in TEST_FIELDS:
+            show_metric(count, "test", field, [row[field] for row in group])
+        for phase, fields in PRODUCTION_FIELDS.items():
+            for field in fields:
+                values = [row["production"][phase][field] for row in group]
+                show_metric(count, phase, field, values)
+
+
+def show_metric(count, source, field, values):
+    observed = [value for value in values if value >= 0]
+    displayed = [str(value) if value >= 0 or field != "undoPageRestoreMs" else "n/a" for value in values]
+    middle = f"{median(observed):g}" if observed else ""
+    print(f"| {count} | {source} | {field} | {', '.join(displayed)} | {middle} |")
+
+
+def verify_probe_scroll(row):
+    events = row.get("selectionScrolls")
+    require(row.get("itemSevenVisible") is True and isinstance(events, list) and len(events) > 0,
+            "probe did not show candidate 07 and a candidate-list scroll")
+    for event in events:
+        require(isinstance(event, dict) and isinstance(event.get("before"), list)
+                and isinstance(event.get("after"), list) and event["before"] and event["after"]
+                and event["before"] != event["after"] and isinstance(event.get("target"), str),
+                "probe did not log distinct filenames before and after moving the candidate list")
+
+
+def verify(mode, size, directory, rounds, events, parse_problems):
+    print(f"## Submit and undo {mode}, {size} indexed rows\n")
+    print("Fresh emulator: API 36, google_apis, x86_64, pixel_6. "
+          "Timings can vary by runner. OCR rebuild -1 means unavailable.\n")
+    problems, verified = [], []
+    try:
+        valid_instrumentation(directory, size)
+    except ValueError as error:
+        problems.append(str(error))
+    candidate_keys = set()
+    try:
+        setups = [event for event in events if event["phase"] == "setup"]
+        require(len(setups) == 1 and setups[0].get("librarySize") == size and
+                setups[0].get("mode") == mode and
+                setups[0].get("initialLibraryRows") == setups[0].get("initialBinRows") == 0,
+                "missing empty emulator inventory at setup")
+        fixtures = [event for event in events if event["phase"] == "fixtures"]
+        require(len(fixtures) == 1 and fixtures[0].get("librarySize") == size and
+                fixtures[0].get("indexedRows") == size and fixtures[0].get("expectedRows") == size and
+                fixtures[0].get("libraryRows") == size and fixtures[0].get("binRows") == 0 and
+                fixtures[0].get("background") == size - 12,
+                "missing fixture proof for the requested library size and twelve candidates")
+        require(fixtures[0].get("candidateNames") == [f"bench-candidate-{i:02}.png" for i in range(1, 13)],
+                "fixture did not produce the expected candidate filenames")
+        candidate_keys = identities(fixtures[0], "candidateIdentityKeys")
+        require(len(candidate_keys) == 12, "fixture did not produce twelve candidate identities")
+    except ValueError as error:
+        problems.append(str(error))
+    production = {phase: [event for event in events if event["phase"] == phase]
+                  for phase in PRODUCTION_FIELDS}
+    expects = ({(size, count, index): False for count in (1, 10) for index in (1, 2, 3)}
+               if mode == "matrix" else {(100, 10, 1): False, (100, 10, 2): True})
+    complete = {}
+    touches = [event for event in events if event["phase"] == "undo-input"]
+    for row in rounds:
+        key = round_key(row)
+        try:
+            require(all(is_integer(part, 1) for part in key) and key in expects, f"unexpected round {key}")
+            require(type(row.get("valid")) is bool, f"missing valid flag for {key}")
+            require((row.get("negativeProbe") is True) == expects[key], f"unexpected negative flag for {key}")
+            if row["valid"] or expects[key]:
+                require(key not in complete, f"duplicate complete round {key}")
+                selected = identities(row, "selectedIdentityKeys")
+                require(selected <= candidate_keys, "round selected identities outside the twelve candidates")
+                if mode == "probe" and not expects[key]:
+                    verify_probe_scroll(row)
+                row["production"] = verify_round(row, production, expects[key])
+                verify_undo_input(row, touches)
+                complete[key] = row
+                if row["valid"]:
+                    verified.append(row)
+        except ValueError as error:
+            problems.append(f"{key}: {error}")
+    for key in sorted(expects.keys() - complete.keys()):
+        problems.append(f"missing proven {'negative' if expects[key] else 'valid'} round {key}")
+    invalid_attempts = [row for row in rounds if row.get("valid") is False]
+    print(f"Valid rounds: {len(verified)}. Invalid attempts retained: {len(invalid_attempts)}.")
+    for attempt in invalid_attempts:
+        print(f"- {round_key(attempt)} attempt {attempt.get('attemptNo', '?')}: "
+              f"{attempt.get('invalidStep') or attempt.get('step', '?')} "
+              f"{attempt.get('invalidReason') or attempt.get('reason', '')}")
+    if not problems and not parse_problems and mode == "matrix":
+        print()
+        show_metrics([row for row in verified if row.get("undoInput") != "touch"])
+    for row in verified:
+        if row.get("undoInput") == "touch":
+            gap = row["undoTouchElapsedMs"] - row["undoFirstAttemptElapsedMs"]
+            print(f"- Supplemental touch {round_key(row)}: first click to touch {gap} ms, "
+                  f"touch to record removal {row['undoRecordRemovalMs']} ms, "
+                  f"touch to gallery query visible {row['undoGalleryQueryVisibleMs']} ms. "
+                  "Excluded from first-attempt medians.")
+    return problems
+
+
+def replay(rounds):
+    print("## Historical benchmark replay (excluded from new medians)\n")
+    keys = set()
+    for row in rounds:
+        row["includedInNewMedians"] = False
+        if "undoPageRestoreMs" in row:
+            row["legacyUndoPageRestoreMs"] = row["undoPageRestoreMs"]
+            row["undoGalleryQueryVisibleMs"] = row["undoPageRestoreMs"]
+            row["undoPageRestoreMs"] = -1
+        if row.get("valid") is True and row.get("negativeCase") is not True:
+            keys.add(round_key(row))
+    print(f"Recovered {len(keys)} historical slots: {sorted(keys)}.")
+    print(f"Retained {len(rounds) - len(keys)} other historical attempt rows.")
+    expected = {(100, 1, 1), (100, 1, 2), (100, 1, 3), (100, 10, 1), (100, 10, 2)}
+    return [] if keys == expected else ["historical replay did not recover the five expected round slots"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("probe", "matrix", "replay"))
+    parser.add_argument("directory", type=Path, help="directory containing raw logcat/instrumentation")
+    parser.add_argument("--size", type=int, choices=(100, 1000))
+    parser.add_argument("--output", type=Path, help="destination for generated JSONL files")
+    args = parser.parse_args()
+    if args.mode != "replay" and (args.size is None or (args.mode == "probe" and args.size != 100)):
+        parser.error("matrix requires a size, and probe requires size 100")
+
+    output = args.output or args.directory
+    events, parse_problems = read_events(args.directory / "logcat-submit-undo.txt")
+    write_jsonl(output / "benchmark-raw.jsonl", events)
+    rounds = [
+        {**event, **{field: event.get(field, -1) for field in OCR_FIELDS}}
+        for event in events if event["phase"] == "round"
+    ]
+    if args.mode == "replay":
+        problems = replay(rounds)
+    else:
+        problems = verify(args.mode, args.size, args.directory, rounds, events, parse_problems)
+        for row in rounds:
+            row["includedInNewMedians"] = (
+                args.mode == "matrix" and not (problems or parse_problems) and
+                row.get("valid") is True and row.get("undoInput") != "touch"
+            )
+    write_jsonl(output / "report-input.jsonl", rounds)
+    for problem in parse_problems + problems:
+        print(f"Error: {problem}", file=sys.stderr)
+    return bool(parse_problems or problems)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

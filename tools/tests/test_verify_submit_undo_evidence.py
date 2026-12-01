@@ -1,0 +1,138 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+VERIFIER = Path(__file__).resolve().parents[1] / "verify-submit-undo-evidence.py"
+KEYS = [f"external_primary|{i}" for i in range(101, 113)]
+
+
+class SubmitUndoEvidenceTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+
+    def events(self, mode, size):
+        yield dict(phase="setup", mode=mode, librarySize=size, initialLibraryRows=0, initialBinRows=0)
+        yield dict(phase="fixtures", librarySize=size, background=size - 12, libraryRows=size,
+                   indexedRows=size, expectedRows=size, binRows=0, candidateIdentityKeys=KEYS,
+                   candidateNames=[f"bench-candidate-{i:02}.png" for i in range(1, 13)])
+        cases = ([(10, 1), (10, 2)] if mode == "probe"
+                 else [(select, index) for select in (1, 10) for index in (1, 2, 3)])
+        for i, (select, index) in enumerate(cases):
+            start = i * 1000 + 100
+            negative = mode == "probe" and index == 2
+            selected = KEYS[:select]
+            restored = selected[:-1] if negative else selected
+            missing = selected[-1:] if negative else []
+            yield dict(phase="submit-review", atElapsedMs=start + 10, selectedIdentityKeys=selected,
+                       loadAllDataMs=2, loadRecycleBinMs=1)
+            yield dict(phase="submit-bin-write", atElapsedMs=start + 20, addedIdentityKeys=selected, binWriteMs=8)
+            yield dict(phase="undo-in-call", atElapsedMs=start + 45, verifyDeletionStateMs=4,
+                       restoreVisibilityQueryMs=6)
+            yield dict(phase="undo-record-removal", atElapsedMs=start + 50, recordRemovalMs=5,
+                       removedIdentityKeys=selected, restoredIdentityKeys=restored, missingIdentityKeys=missing)
+            row = dict(phase="round", librarySize=size, select=select, round=index, valid=not negative,
+                       negativeProbe=negative, libraryRows=size - int(negative), selectedIdentityKeys=selected,
+                       addedToBinIdentityKeys=selected, removedFromBinIdentityKeys=selected,
+                       restoredIdentityKeys=restored, galleryVisibleIdentityKeys=restored, missingIdentityKeys=missing,
+                       binRowsBefore=0, binRowsAfterSubmit=select, binRowsAfterUndo=0, submitBinWriteMs=22,
+                       submitUndoReadyMs=30, undoRecordRemovalMs=29, undoGalleryQueryVisibleMs=37,
+                       undoPageRestoreMs=-1, postTestSubmitReviewQueryMs=11, postTestRestoreGalleryQueryMs=12,
+                       postTestVerifyDeletionStateMs=13, submitStartElapsedMs=start, undoStartElapsedMs=start + 32,
+                       measurementEndElapsedMs=start + 80)
+            if negative:
+                row.update(undoGalleryQueryVisibleMs=-1, negativeVictimIdentityKey=missing[0],
+                           invalidStep="undo-gallery-query-visible",
+                           invalidReason="expected 10 restored identities, observed 9")
+            elif mode == "probe":
+                row.update(itemSevenVisible=True, selectionScrolls=[
+                    dict(before=["bench-candidate-01.png"], after=["bench-candidate-07.png"], target="bench-candidate-07.png")
+                ])
+            yield row
+
+    def run_verifier(self, mode, size, events, status=0, test_status=0):
+        (self.directory / "logcat-submit-undo.txt").write_text(
+            "".join(f"I SubmitUndoBenchmark: {json.dumps(event)}\n" for event in events), encoding="utf-8",
+        )
+        (self.directory / "instrumentation-exit-code.txt").write_text(f"{status}\n", encoding="utf-8")
+        (self.directory / "instrumentation.txt").write_text(
+            f"INSTRUMENTATION_STATUS: test=measuresSubmitAndUndoOn{size}RowLibrary\n"
+            f"INSTRUMENTATION_STATUS_CODE: 1\nINSTRUMENTATION_STATUS_CODE: {test_status}\n"
+            "OK (1 test)\nINSTRUMENTATION_CODE: -1\n", encoding="utf-8",
+        )
+        return subprocess.run([sys.executable, str(VERIFIER), mode, str(self.directory), "--size", str(size)],
+                              capture_output=True, encoding="utf-8", check=False)
+
+    def report_rows(self):
+        return [json.loads(line) for line in (self.directory / "report-input.jsonl").read_text(
+            encoding="utf-8").splitlines()]
+
+    def test_matrix_keeps_attempts_and_correlates_identical_candidates_across_rounds(self):
+        for size in (100, 1000):
+            with self.subTest(size=size):
+                events = list(self.events("matrix", size))
+                events.insert(2, dict(phase="round", librarySize=size, select=1, round=1, valid=False,
+                                      invalidStep="select", attemptNo=1))
+                result = self.run_verifier("matrix", size, events)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                rows = self.report_rows()
+                self.assertEqual(len(rows), 7)
+                self.assertFalse(rows[0]["includedInNewMedians"])
+                self.assertTrue(all(row["includedInNewMedians"] for row in rows[1:]))
+                self.assertEqual(rows[1]["rebuildAfterUndoMs"], -1)
+                self.assertIn("| 10 | test | undoGalleryQueryVisibleMs | 37, 37, 37 | 37 |", result.stdout)
+
+    def test_matrix_keeps_valid_touch_out_of_first_attempt_medians(self):
+        events = list(self.events("matrix", 1000))
+        row = events[-1]
+        actual = row["undoStartElapsedMs"]
+        row.update(undoInput="touch", undoActionClickReturned=False,
+                   undoFirstAttemptElapsedMs=actual - 2, undoTouchElapsedMs=actual,
+                   undoProductionObservedElapsedMs=actual + 13,
+                   undoProductionStartLatestElapsedMs=actual + 3)
+        events.append(dict(phase="undo-input", librarySize=1000, select=10, round=3,
+                           firstAttemptElapsedMs=actual - 2, firstActionClickReturned=False,
+                           receiptVisible=True, touchElapsedMs=actual,
+                           touchDownAccepted=True, touchUpAccepted=True))
+        result = self.run_verifier("matrix", 1000, events)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.report_rows()[-1]["valid"])
+        self.assertFalse(self.report_rows()[-1]["includedInNewMedians"])
+        self.assertIn("Supplemental touch (1000, 10, 3)", result.stdout)
+        self.assertIn("| 10 | test | undoGalleryQueryVisibleMs | 37, 37 | 37 |", result.stdout)
+
+        events[-1]["touchUpAccepted"] = False
+        result = self.run_verifier("matrix", 1000, events)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("complete gesture", result.stderr)
+
+    def test_probe_requires_scroll_and_proves_exact_victim(self):
+        events = list(self.events("probe", 100))
+        result = self.run_verifier("probe", 100, events)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any(row["includedInNewMedians"] for row in self.report_rows()))
+        self.assertEqual(len(self.report_rows()[-1]["restoredIdentityKeys"]), 9)
+        events[-1]["galleryVisibleIdentityKeys"] = events[-1]["selectedIdentityKeys"]
+        result = self.run_verifier("probe", 100, events)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("identity sets differ", result.stderr)
+
+    def test_timeout_and_junit_failure_cannot_become_green(self):
+        events = list(self.events("probe", 100))
+        with self.subTest(failure="timeout"):
+            result = self.run_verifier("probe", 100, events, status=124)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("status '124'", result.stderr)
+        with self.subTest(failure="android-junit"):
+            result = self.run_verifier("probe", 100, events, test_status=-2)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("unexpected AndroidJUnit test status sequence", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -25,23 +25,50 @@ on:
         type: boolean
         default: false
 
+      submit_undo_mode:
+        description: 'Run only #117 submit and undo device evidence'
+        type: choice
+        default: 'off'
+        options: ['off', probe, matrix]
+      submit_undo_size:
+        description: '#117 library size; use one size for an isolated infrastructure rerun'
+        type: choice
+        default: all
+        options: [all, '100', '1000']
+
 env:
   INTENT_SCAN_BASELINE: 50fc818d33612defd89855957a49f77fd31552d4
-  RUN_PAIRED_96: ${{ github.event.inputs.run_recovery_only != 'true' && github.event.inputs.run_paired_96 || 'false' }}
+  RUN_PAIRED_96: ${{ (inputs.submit_undo_mode == '' || inputs.submit_undo_mode == 'off') && github.event.inputs.run_recovery_only != 'true' && github.event.inputs.run_paired_96 || 'false' }}
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: intent-batch-${{ github.ref }}-${{ github.event.inputs.run_large_batch == 'true' && 'large' || 'regular' }}-paired-${{ github.event.inputs.run_paired_96 || 'false' }}-partial-${{ github.event.inputs.run_partial_ocr || 'false' }}-recovery-${{ github.event.inputs.run_recovery_only || 'false' }}
+  group: intent-batch-${{ github.ref }}-${{ github.event.inputs.run_large_batch == 'true' && 'large' || 'regular' }}-paired-${{ github.event.inputs.run_paired_96 || 'false' }}-partial-${{ github.event.inputs.run_partial_ocr || 'false' }}-recovery-${{ github.event.inputs.run_recovery_only || 'false' }}-submit-undo-${{ inputs.submit_undo_mode || 'off' }}-${{ inputs.submit_undo_size || 'all' }}
   cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    outputs:
+      submit_undo_sizes: ${{ steps.submit-undo-plan.outputs.sizes }}
     steps:
+      - name: Choose submit and undo device jobs
+        id: submit-undo-plan
+        if: inputs.submit_undo_mode == 'probe' || inputs.submit_undo_mode == 'matrix'
+        env:
+          SUBMIT_UNDO_MODE: ${{ inputs.submit_undo_mode }}
+          SUBMIT_UNDO_SIZE: ${{ inputs.submit_undo_size }}
+        run: |
+          case "$SUBMIT_UNDO_MODE/$SUBMIT_UNDO_SIZE" in
+            probe/all|probe/100|matrix/100) sizes='[100]' ;;
+            matrix/1000) sizes='[1000]' ;;
+            matrix/all) sizes='[100,1000]' ;;
+            *) echo "::error::Invalid submit and undo mode/size"; exit 1 ;;
+          esac
+          echo "sizes=$sizes" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
@@ -53,7 +80,7 @@ jobs:
       - name: Install build SDK
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
       - name: Pre-fetch Robolectric android-all jars (offline mode)
-        if: github.event.inputs.run_recovery_only != 'true'
+        if: (inputs.submit_undo_mode == '' || inputs.submit_undo_mode == 'off') && github.event.inputs.run_recovery_only != 'true'
         run: |
           # Robolectric 在测试期按 @Config(sdk=...) 需要的 android-all jar 联网下载；
           # Maven Central 对 CI runner 会返回 429，下载失败会表现为**大量无关测试**
@@ -97,7 +124,7 @@ jobs:
           # 记录到 env 供下一步使用
           echo "ROBO_ANDROID_ALL_DIR=$DIR" >> "$GITHUB_ENV"
       - name: Unit regressions, app APK and instrumented APK
-        if: github.event.inputs.run_recovery_only != 'true'
+        if: (inputs.submit_undo_mode == '' || inputs.submit_undo_mode == 'off') && github.event.inputs.run_recovery_only != 'true'
         run: |
           # robolectric.offline + dependency.dir：测试期不联网，避免 429 造成批量假失败。
           # 这两个系统属性由 app/build.gradle.kts 从 ROBO_ANDROID_ALL_DIR 转发到测试 JVM。
@@ -107,11 +134,11 @@ jobs:
           export ROBO_ANDROID_ALL_DIR
           bash tools/run-ci-gradle.sh --no-daemon --stacktrace \
             :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
-      - name: Build recovery APKs
-        if: github.event.inputs.run_recovery_only == 'true'
+      - name: Build APKs for the requested device test
+        if: inputs.submit_undo_mode == 'probe' || inputs.submit_undo_mode == 'matrix' || github.event.inputs.run_recovery_only == 'true'
         run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:assembleDebug :app:assembleDebugAndroidTest
       - name: OCR selection evidence
-        if: github.event.inputs.run_recovery_only != 'true'
+        if: (inputs.submit_undo_mode == '' || inputs.submit_undo_mode == 'off') && github.event.inputs.run_recovery_only != 'true'
         run: |
           mkdir -p artifacts
           python3 - <<'PY' | tee artifacts/intent-unit-counts.txt
@@ -210,6 +237,7 @@ jobs:
           path: device-apks/
 
   device:
+    if: inputs.submit_undo_mode == '' || inputs.submit_undo_mode == 'off'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ github.event.inputs.run_paired_96 == 'true' && github.event.inputs.run_large_batch == 'true' && 100 || 70 }}
@@ -387,7 +415,7 @@ jobs:
           if-no-files-found: warn
 
   partial-ocr:
-    if: github.event.inputs.run_recovery_only != 'true' && github.event.inputs.run_partial_ocr == 'true'
+    if: (inputs.submit_undo_mode == '' || inputs.submit_undo_mode == 'off') && github.event.inputs.run_recovery_only != 'true' && github.event.inputs.run_partial_ocr == 'true'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -444,4 +472,53 @@ jobs:
         with:
           name: IntentBatch-partial-ocr-device-results
           path: device-results/partial-ocr/
+          if-no-files-found: warn
+
+  submit-undo:
+    if: inputs.submit_undo_mode == 'probe' || inputs.submit_undo_mode == 'matrix'
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        size: ${{ fromJSON(needs.build.outputs.submit_undo_sizes) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      SUBMIT_UNDO_MODE: ${{ inputs.submit_undo_mode }}
+      SUBMIT_UNDO_SIZE: ${{ matrix.size }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: IntentBatch-device-apks
+          path: device-apks/
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run submit and undo on a fresh emulator
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 3072M
+          disk-size: 8G
+          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
+          disable-animations: true
+          script: bash tools/run-submit-undo-evidence.sh
+      - name: Verify submit and undo evidence
+        if: always()
+        run: |
+          python3 tools/verify-submit-undo-evidence.py "$SUBMIT_UNDO_MODE" device-results --size "$SUBMIT_UNDO_SIZE" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: IntentBatch-submit-undo-${{ inputs.submit_undo_mode }}-${{ matrix.size }}
+          path: device-results/
           if-no-files-found: warn
