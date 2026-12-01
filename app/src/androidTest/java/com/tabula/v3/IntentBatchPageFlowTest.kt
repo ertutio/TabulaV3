@@ -1487,6 +1487,68 @@ class IntentBatchPageFlowTest {
         }
     }
 
+    @Test
+    fun assistResultReturnsToLocalTierAfterBackgroundResume() {
+        val fixture = UUID.randomUUID().toString().take(8)
+        val images = stageSegmentImages(fixture, count = 25)
+        val calls = AtomicInteger()
+        val ocrCalls = AtomicInteger()
+        val cache = IntentVerdictCache(
+            ctx.getSharedPreferences("tabula_intent_verdicts", android.content.Context.MODE_PRIVATE)
+        )
+        val transport = object : com.tabula.v3.data.intent.AssistTransport {
+            override fun post(url: String, body: String, authHeader: String, timeoutMillis: Int, headers: Map<String, String>): String {
+                calls.incrementAndGet()
+                return """{"choices":[{"message":{"content":"LOWER"}}]}"""
+            }
+        }
+        IntentTesseractFactory.override(segmentRecognizer(fixture) {
+            when (ocrCalls.incrementAndGet()) {
+                // First local scan stops at 24. The assisted scan and cold local rebuild each see all 25.
+                49, 74 -> OcrResult.Success(listOf("某视频平台", "复制链接", "扫码观看"), 0.95f)
+                else -> protectedOrder
+            }
+        })
+        com.tabula.v3.data.intent.DeepSeekTextAssist.overrideTransportForDebugTest(transport)
+        try {
+            assertTrue(IntentAssistKeyStore(ctx).write("sk-synthetic-pageflow-0001"))
+            startApp()
+            openStagedCleanupCandidates(hasSelectedSource = true)
+            openIntentBatch()
+            waitForTextContaining("已检查 24 / 25 张")
+            assertEquals(24, ocrCalls.get())
+            assertTrue(tapAssistSwitch())
+            if (screenTexts().any { it.contains("开启前请确认") }) {
+                assertTrue(tapByBounds("明白，本批次开启", timeout = 10000))
+            }
+            waitForTextContaining("本批次已启用", timeout = 60000)
+            waitForTextContaining("低优先级 · 文字辅助", timeout = 60000)
+            assertEquals("辅助结果须由一次请求产生", 1, calls.get())
+            val name = images.keys.single { intentListThumbNodes(it).isNotEmpty() }
+            assertTrue("辅助结果照片可勾选", tapIntentThumb(name, expectedSelected = 1))
+            // Force the original pick to wait for a later local segment.
+            cache.clear()
+            backgroundAndResumeApp()
+            waitForTextContaining("已检查 24 / 25 张")
+            assertEquals(73, ocrCalls.get())
+            assertFalse("未经本地复核的原勾选不可提交", hasSelectedItems())
+            assertFalse(screenTexts().any { it.contains("低优先级 · 文字辅助") })
+            assertEquals(1, calls.get())
+            tap("继续扫描")
+            waitForTextContaining("全部检查完成")
+            waitForTextContaining("待定 · 需自行确认")
+            assertTrue("照片回到本地待定档", intentListThumbNodes(name).isNotEmpty())
+            assertTrue("按本地结果复核后仍可保留原勾选", waitForSelectedCount(1))
+            assertTrue("恢复后辅助关闭", screenTexts().any { it.contains("默认关闭") })
+            assertFalse(screenTexts().any { it.contains("本批次已启用") })
+            assertEquals("恢复不得发出额外请求", 1, calls.get())
+            println("[intent-assist-resume] local=uncertain deferredSelection=1 transportBefore=1 transportAfter=1")
+        } finally {
+            com.tabula.v3.data.intent.DeepSeekTextAssist.overrideTransportForDebugTest(null)
+            IntentTesseractFactory.override(null)
+        }
+    }
+
     /**
      * 授权只对当前批有效（#95 第 3 轮审计，第 2 条）——**页面级**证明。
      *
