@@ -19,7 +19,7 @@ import android.content.SharedPreferences
  */
 class IntentVerdictCache(
     private val prefs: SharedPreferences,
-    private val maxEntries: Int = MAX_ENTRIES
+    internal val maxEntries: Int = MAX_ENTRIES
 ) {
 
     internal data class Write(
