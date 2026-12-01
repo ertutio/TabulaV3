@@ -1,8 +1,8 @@
 # 构建工具链升级候选（关联 #105）
 
-盘点基线：`origin/master` = `759277b9`（2026-12-01）。核对此文档时远端已到 `beadc1f9`（#127 只新增
-`benchmark/results/offline-ocr-124/**`），`gradle/`、`build.gradle.kts`、`app/build.gradle.kts`、
-`settings.gradle.kts`、`gradle.properties` 在 `759277b9..beadc1f9` 区间**无任何变化**，版本事实不受影响。
+盘点基线：`origin/master` = `759277b9`（2026-12-01）。核对此文档时远端已到 `92f5ec84`
+（#117、#127 等），但所有工具链相关文件在 `759277b9..92f5ec84` 区间逐字节无变化，
+版本事实不受影响——完整清单与核对命令见 1.0。
 
 本文件只做**盘点与选型**，不改任何版本文件。
 
@@ -22,6 +22,38 @@ Gradle / AGP / Kotlin 升级 PR。
 ---
 
 ## 1. 实际生效的版本，以及它是谁决定的
+
+### 1.0 固定 BASE 与 CAND
+
+**全文所有"现行组合"的事实都锚在 BASE 上，所有"候选组合"的验收都锚在 CAND 上。**
+
+| 角色 | 提交 | 含义 |
+| --- | --- | --- |
+| **BASE** | `759277b9` | 升级开始前、`origin/master` 上不含任何工具链改动的点 |
+| **CAND** | 升级分支 HEAD | 含完整升级改动（本计划落地后由实施 PR 填写完整 40 位 SHA） |
+
+两点必须满足，否则测的不是"同一条线上改之前 vs 改之后"：
+
+```bash
+set -euo pipefail
+BASE=759277b91364ce4c3bad01ce8714cc76fee746ff
+CAND=${CAND:?请先 export CAND=<升级分支 HEAD 的完整 40 位 SHA>}
+
+git merge-base --is-ancestor "$BASE" "$CAND"          # BASE 必须是 CAND 的祖先
+git diff --name-status "$BASE" "$CAND"                # 只应是构建配置
+git diff --name-only "$BASE" "$CAND" | grep -q '^app/src/' && exit 1   # 不许碰 app/src
+```
+
+核对此文档时 `origin/master` 已到 `92f5ec84`，但下列文件在 `759277b9..92f5ec84` 区间**逐字节无变化**
+（核对命令：`git diff --stat 759277b9 92f5ec84 -- <这些路径>` 无输出）：
+
+```
+gradle/ build.gradle.kts app/build.gradle.kts settings.gradle.kts gradle.properties
+gradlew gradlew.bat benchmark/macrobenchmark/build.gradle.kts
+```
+
+所以 BASE 取 `759277b9` 与取当前 master，对版本事实没有区别；但**取当前 master 会破坏祖先关系**
+（分支落后 master 时），这正是 6.3.1 要拦的情况。
 
 ### 1.1 仓库声明（改这些文件才叫"升版本"）
 
@@ -184,16 +216,20 @@ might encounter deprecation warnings or some new features might not work."
 | 仓库构建成功 | run [46675848242](https://github.com/ertutio/TabulaV3/actions/runs/46675848242)（`541694b`，2026-12-01）：两次 `:app:assembleRelease`（通用 + `-Ptabula.abiFilters=arm64-v8a`）均 success，R8 任务 `FROM-CACHE` / `UP-TO-DATE`；`device-smoke` job 也 success | 覆盖行在当前 AGP 上稳定生效 | 同上；且 `FROM-CACHE` 不算"R8 真的跑过"，见 6.2 |
 | 仓库构建成功 | run [46675885113](https://github.com/ertutio/TabulaV3/actions/runs/46675885113)（`0704ecd`）：`:app:assembleDebug :app:assembleRelease :app:assembleDebugAndroidTest :app:compileDebugUnitTestKotlin :app:compileReleaseUnitTestKotlin` 全绿 | 四条构建入口都在现组合下可用 | 不含设备测试与性能基线 |
 
-### 2.6 既有红灯：35 MB 体积门（与工具链无关，但会污染升级信号）
+### 2.6 历史 35 MB 体积门：统一处理口径
 
-run 46453471739 的 `Verify release identity and shrinking` 步骤失败。按该 run 的日志，badging 已经打出
+**这一节是全文对 35 MB 门的唯一定义，其余小节只引用、不另立说法。**
+
+事实：run 46453471739 的 `Verify release identity and shrinking` 步骤失败。按该 run 的日志，badging 已经打出
 `package: name='com.tabula.v3' versionCode='6' versionName='3.4'`，之后才报 exit 1；仓库自己在
 `737035bf`（2026-11-27）的提交说明里把这一步的失败点写清楚了：
 `test -s app/build/outputs/mapping/release/mapping.txt` 是**通过**的（213,509,068 B），
-挂在 `test "$(stat -c %s "$APK")" -lt 35000000`——**35 MB 是 OCR native 落地之前的旧基线**。
+挂在 `test "$(stat -c %s "$APK")" -lt 35000000`——**35 MB 是 OCR native 落地之前的旧基线**，
+含 OCR native 的 Release APK 实测约 56.6–59.6 MB，任何基于当前 master 的提交都会红。
 
-`737035bf` 只修了 `verify-liquid-glass-backdrop.yml` 一个文件，把体积门换成"native 库集合 + 4 ABI + 70 MB 粗上限"。
-另外四个工作流仍留着裸的 35 MB 断言：
+`737035bf` 只修了 `verify-liquid-glass-backdrop.yml`，把这条断言换成
+"native 库集合逐项比对 + ABI 数量 = 4 + 70 MB 粗上限"。另四个工作流仍留着裸的 35 MB 断言
+（本轮在 `92f5ec84` 上复核，行号未变）：
 
 | 工作流 | 行 | 现状 |
 | --- | --- | --- |
@@ -202,8 +238,18 @@ run 46453471739 的 `Verify release identity and shrinking` 步骤失败。按�
 | `build-volume-confirmation.yml` | 39 | 未修（就是 46453471739 那次） |
 | `publish-release.yml` | 105 | 未修（正式发布门禁） |
 
-**这四条与工具链无关，但在升级 PR 之前必须先处理**：否则升级 PR 的 R8 Release 门禁红，
-你无法区分是 AGP 变了还是旧断言在响。这条不在本 PR 范围内，只是必须让下一位执行者知道。
+**统一口径（一条规则，三个后果）**：
+
+1. **升级 PR 不改这四个工作流。** 它们属于 CI 断言维护，混进工具链 PR 会让
+   "AGP 变了"和"断言变了"两种变量同时出现，diff 说不清。
+2. **升级 PR 的 R8 Release 验收不引用这四个工作流中的任何一个**，改用 6.1/6.2 自建的判据
+   （`minifyReleaseWithR8` 任务行 + `mapping.txt` 头 + 非 debuggable + 有签名时 `apksigner verify`），
+   这些判据与 APK 体积无关，因此不会被旧断言污染。7.3 的下游工作流选择表也按这条排除。
+3. **如果确实要拿这四个工作流之一当门禁**（例如 `publish-release.yml`），必须在同一 PR 里
+   先按 `737035bf` 的口径改掉那条断言，并在报告中写明"先修断言、再看结果"。
+   不修就引用，等于把一条已知必红的检查记成升级回归。
+
+一句话：**门禁不用它们就不用修它们；要用就必须先修。** 不存在"先跑跑看红了再说"的中间态。
 
 ---
 
@@ -260,7 +306,8 @@ run 46453471739 的 `Verify release identity and shrinking` 步骤失败。按�
 
 **不需要改**：任何 `.github/workflows/*`。没有工作流固定 Gradle 版本，也没有固定 AGP 或 Kotlin；
 `warm-gradle-cache.yml` 的 `push` paths 已包含 `**/*.gradle*` 与 `gradle/*.versions.toml`，
-合入 master 后会自己重新预热缓存（PR 阶段不会，见第 7 节）。
+合入 master 后会自己重新预热缓存。**PR 阶段不会触发任何工作流**（含预热），
+手动顺序见 7.1–7.3。
 
 ### 3.5 回退
 
@@ -268,14 +315,17 @@ run 46453471739 的 `Verify release identity and shrinking` 步骤失败。按�
 可能引入与升级无关的差异（例如再换一次 `gradlew` 的注释块），让 revert 的 diff 说不清。
 
 ```bash
-# 已合入：先 revert 升级提交，再按升级前的提交恢复四个 wrapper 文件与两个 catalog 行
-git revert --no-edit <upgrade-commit>
-git checkout <upgrade-commit>^ -- \
+set -euo pipefail
+UPG=${UPG:?请先 export UPG=<升级提交的完整 SHA>}
+
+# 已合入：先 revert 升级提交，再按升级前的提交恢复 wrapper 文件与版本文件
+git revert --no-edit "$UPG"
+git checkout "$UPG^" -- \
   gradle/wrapper/gradle-wrapper.properties \
   gradle/wrapper/gradle-wrapper.jar \
   gradlew gradlew.bat \
   gradle/libs.versions.toml build.gradle.kts
-git diff --stat <upgrade-commit>^ -- gradle/ gradlew gradlew.bat build.gradle.kts
+git diff --stat "$UPG^" -- gradle/ gradlew gradlew.bat build.gradle.kts
 # 期望：无输出（文件与升级前逐字节一致）
 ```
 
@@ -428,7 +478,7 @@ R8 的三项硬判据不放在这里，单独见 6.2——那一段的每条命�
 | 入口 | 命令 / 工作流 | 产物 | 判据 |
 | --- | --- | --- | --- |
 | **Debug** | `:app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest`（`verify-*.yml` 的通用形态） | `app/build/outputs/apk/debug/app-debug.apk`、`…/androidTest/debug/app-debug-androidTest.apk` | 单测 failures=0、errors=0；两个 APK 均产出 |
-| **R8 Release** | `:app:testReleaseUnitTest :app:assembleRelease` | `app-release-unsigned.apk`（无签名 env）/ `app-release.apk`（注入 `TABULA_KEYSTORE_FILE`）；`app/build/outputs/mapping/release/mapping.txt` | mapping 非空、`# compiler_version:` 为 8.13.19、非 debuggable、有签名时 `apksigner verify` 通过；`minifyReleaseWithR8` 实际执行过一次（6.2）。**体积按 2.6 处理，不要用裸 35 MB 断言** |
+| **R8 Release** | `:app:testReleaseUnitTest :app:assembleRelease` | `app-release-unsigned.apk`（无签名 env）/ `app-release.apk`（注入 `TABULA_KEYSTORE_FILE`）；`app/build/outputs/mapping/release/mapping.txt` | mapping 非空、`# compiler_version:` 为 8.13.19、非 debuggable、有签名时 `apksigner verify` 通过；`minifyReleaseWithR8` 实际执行过一次（6.2）。**不引用任何 35 MB 门禁**，口径见 2.6 |
 | **设备测试 APK** | `:app:assembleDebugAndroidTest` → `adb install -r`（`verify-burst-selection.yml` 的形态） | `app-debug.apk` + `app-debug-androidTest.apk` | API 36 / google_apis / x86_64，pixel_6 与 pixel_4 两个 profile 均安装成功、用例通过 |
 | **性能基线** | `performance-baseline.yml` 的 `workflow_dispatch`（输入见 6.3） | `build-artifacts/{baseline,candidate}/{app.apk,test.apk,build.json}`、`report/baseline.json` | 候选 `build.json.sourceCommit` 等于候选 SHA；两会话均 `OK (7 tests)`；报告 `valid: true` |
 
@@ -470,44 +520,69 @@ grep -E 'com\.android\.tools\.build:(gradle|builder):8\.13\.2' /tmp/be.txt
 
 R8 会把自身版本写进 mapping 文件的头部（本轮在 `com/android/tools/r8/naming/x1.class` 里
 读到了 `# compiler: `、`# compiler_version: 8.13.19` 这两个格式串）。所以 mapping 头是
-**"到底哪个 R8 跑了"的权威证据**，比 classpath 推断可靠：
+**"到底哪个 R8 跑了"的权威证据**，比 classpath 推断可靠。
+
+**原始日志必须留档，判据跑在"去掉行末 `\r`"的副本上。** Gradle 在 Windows 与部分 CI 输出里
+行尾是 CRLF，`grep -Fx` 会因为看不见的 `\r` 匹配失败；反过来 `grep -E ...$` 又可能因 `\r`
+导致 `$` 不成立而假绿。所以固定成两步：原文件不动，副本做规范化，判据只看副本。
 
 ```bash
 set -euo pipefail
 
-# 强制真正执行，避免 FROM-CACHE / UP-TO-DATE 冒充验收
-bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:minifyReleaseWithR8 --rerun 2>&1 | tee /tmp/r8.log
-# 注意：这里不用 `|| true`；run-ci-gradle.sh 内部 set -euo pipefail + PIPESTATUS，
-# Gradle 失败会以非零码传出，tee 不会掩盖它。
-# 若单独跑该任务因缺少上游输入而失败，退回整条链：把 `:app:minifyReleaseWithR8 --rerun`
-# 换成 `:app:assembleRelease --rerun-tasks`，其余判据不变。
+LOG_RAW=/tmp/r8-raw.log      # 原始日志：留档，不加工
+LOG=/tmp/r8.log              # 判据用的副本
 
-LOG=/tmp/r8.log
+# 强制真正执行，避免 FROM-CACHE / UP-TO-DATE 冒充验收
+bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:minifyReleaseWithR8 --rerun 2>&1 | tee "$LOG_RAW"
+# 不用 `|| true`：run-ci-gradle.sh 内部 set -euo pipefail + PIPESTATUS，Gradle 非零码会传出。
+# 若单跑该任务因缺上游输入而失败，把 `:app:minifyReleaseWithR8 --rerun` 换成
+# `:app:assembleRelease --rerun-tasks`，其余判据不变。
+
+# 副本：去 ANSI 颜色码与行末 \r（$'\033' 是 bash 的 ANSI-C 引用，sed 才认）
+sed -e $'s/\033\\[[0-9;]*m//g' -e 's/\r$//' "$LOG_RAW" > "$LOG"
+
 MAP=app/build/outputs/mapping/release/mapping.txt
 
-# c1. 任务行必须出现，且必须是"实际执行"形态
-grep -E '^> Task :app:minifyReleaseWithR8' "$LOG"
-
-# c2. 不得是被缓存/跳过形态（不用 `$` 锚定行尾，避免 CRLF 输出让判据假绿/假红）
-if grep -qE '^> Task :app:minifyReleaseWithR8 (FROM-CACHE|UP-TO-DATE|NO-SOURCE)' "$LOG"; then
-  echo 'FAIL: R8 did not actually execute (cached or up to date)' >&2
+# c1. 完整任务行必须精确存在（-Fx = 整行、字面量）。
+#     只匹配这一行，不匹配 :app:minifyReleaseWithR8AndroidTest 之类的前缀相同的任务。
+if ! grep -Fxq '> Task :app:minifyReleaseWithR8' "$LOG"; then
+  echo "FAIL: R8 未实际执行；该任务行为: $(grep -F '> Task :app:minifyReleaseWithR8' "$LOG" | head -1 || echo '<缺失>')" >&2
   exit 1
 fi
 
-# c3. 实际加载的 R8 版本（来自 R8 自己写的 mapping 头）
-grep -E '^# compiler_version: ' "$MAP"
-grep -qE '^# compiler_version: 8\.13\.19' "$MAP"
+# c2. mapping 头的版本必须精确等于 8.13.19（同样整行匹配）
+VER=$(sed -e 's/\r$//' "$MAP" | grep -F '# compiler_version:' | head -1 || true)
+[ "$VER" = '# compiler_version: 8.13.19' ] || {
+  echo "FAIL: mapping 版本不符: ${VER:-<缺失>}" >&2
+  exit 1
+}
 
-# c4. 覆盖行删除后仍要有 R8 产物
+# c3. 覆盖行删除后仍要有 R8 产物
 test -s "$MAP"
+echo "OK: R8 实际执行且版本为 8.13.19"
 ```
 
-**如何从原始日志区分三种状态**（这是 c2 那条判据的依据）：
+**五种日志样例必须验证判据能区分**（本轮全部实跑过，样例都带 CRLF）：
+
+| 样例 | 该任务行 | 期望 | 实测 |
+| --- | --- | --- | --- |
+| 正常执行 | `> Task :app:minifyReleaseWithR8` | PASS | ✅ PASS |
+| 跳过 | `> Task :app:minifyReleaseWithR8 SKIPPED` | FAIL | ✅ FAIL（回显该行） |
+| 缓存命中 | `> Task :app:minifyReleaseWithR8 FROM-CACHE` | FAIL | ✅ FAIL |
+| 输入未变 | `> Task :app:minifyReleaseWithR8 UP-TO-DATE` | FAIL | ✅ FAIL |
+| 无输入 | `> Task :app:minifyReleaseWithR8 NO-SOURCE` | FAIL | ✅ FAIL |
+
+边界样例也验过：同名不同任务 `…R8AndroidTest` → FAIL（`-Fx` 挡住了前缀误配）；
+带 ANSI 颜色码的同一行 → PASS（副本已剥色）；同一日志里既有 `UP-TO-DATE` 又有真执行 → PASS
+（`-Fx` 找的是"存在一行完全等于该串"）。mapping 侧：`8.9.32` → FAIL，缺失 → FAIL。
+
+**如何从原始日志区分状态**（c1/c2 的语义依据）：
 
 | 日志行 | 含义 | 能不能算"R8 跑过" |
 | --- | --- | --- |
 | `> Task :app:minifyReleaseWithR8` | 本次真实执行 | ✅ |
-| `> Task :app:minifyReleaseWithR8 FROM-CACHE` | 从 build cache 恢复产物（`gradle.properties:4` 开了 `org.gradle.caching=true`） | ❌ 只能说明缓存里有产物 |
+| `> Task :app:minifyReleaseWithR8 SKIPPED` | 被跳过（`onlyIf` 或命令行排除） | ❌ |
+| `> Task :app:minifyReleaseWithR8 FROM-CACHE` | 从 build cache 恢复（`gradle.properties:4` 开了 `org.gradle.caching=true`） | ❌ 只能说明缓存里有产物 |
 | `> Task :app:minifyReleaseWithR8 UP-TO-DATE` | 输入未变，跳过 | ❌ |
 | `> Task :app:minifyReleaseWithR8 NO-SOURCE` | 无输入（`isMinifyEnabled = true` 时不该出现） | ❌ 异常 |
 
@@ -521,61 +596,236 @@ test -s "$MAP"
 
 ### 6.3 性能验收绑定到候选提交
 
+#### 6.3.1 先钉死 BASE 与 CAND
+
+两个 SHA 都要是**完整 40 位**，且**必须满足祖先关系**——`BASE` 是 `CAND` 的祖先，
+否则测的不是"同一条线上改之前 vs 改之后"。分支落后 master 时最容易踩这个坑：
+直接拿 `origin/master` 当 BASE、拿分支 HEAD 当 CAND，两者没有祖先关系，
+`git diff` 会把 master 上别人的改动也列进来。
+
+```bash
+set -euo pipefail
+
+# BASE：升级开始前的提交。优先用 1.0 里钉死的那个；若分支已 rebase 到更新的 master，
+#       用 fork point（git merge-base）才是"这条线上升级前"的那个点。
+PINNED_BASE=759277b91364ce4c3bad01ce8714cc76fee746ff   # 完整 40 位，来自 1.0
+CAND=$(git rev-parse --verify 'HEAD^{commit}')
+
+if git merge-base --is-ancestor "$PINNED_BASE" "$CAND" 2>/dev/null; then
+  BASE=$(git rev-parse --verify "$PINNED_BASE^{commit}")
+else
+  BASE=$(git merge-base origin/master "$CAND")   # 分支落后/已 rebase 时的 fork point
+fi
+echo "BASE=$BASE"; echo "CAND=$CAND"
+
+# 1) 祖先关系：BASE 必须是 CAND 的祖先
+if ! git merge-base --is-ancestor "$BASE" "$CAND"; then
+  echo "FAIL: $BASE 不是 $CAND 的祖先" >&2
+  exit 1
+fi
+
+# 2) 变更文件清单：只应是构建配置，不含 app/src
+git diff --name-status "$BASE" "$CAND"
+if git diff --name-only "$BASE" "$CAND" | grep -q '^app/src/'; then
+  echo "FAIL: 升级改动触及 app/src，性能差异无法归因到工具链" >&2
+  exit 1
+fi
+```
+
+本轮在真实提交上验证过这条检查的两种结果：`759277b9 → fabad5c2` 通过、变更文件仅
+`docs/toolchain-upgrade-105.md`；换成当前的 `92f5ec84 → fabad5c2` 直接失败（不是祖先），
+且 `git diff` 会多列出 9 个别人的文件。
+
+#### 6.3.2 从同一个 run 下载四份产物
+
 `performance-baseline.yml` 的 dispatch 输入名是 `baseline_commit` / `candidate_commit` / `emulator_build`
 （都是可选字符串，默认空）。`build_targets.py` 读 `BASE_COMMIT` / `CANDIDATE_COMMIT`，
-要求 **40 位小写十六进制**，本地没有该对象时自动 `git fetch origin <sha>`，
+要求 40 位小写十六进制，本地没有该对象时自动 `git fetch origin <sha>`，
 然后 `git worktree add --detach` 到该提交构建。
 
 ```bash
-# 升级前 master（不含升级改动）与升级分支 HEAD（含升级改动），都必须是完整 40 位 SHA
-BASE=$(git rev-parse origin/master)                 # 例：beadc1f9...
-CAND=$(git rev-parse HEAD)                          # 例：<upgrade-commit>
-
 gh workflow run performance-baseline.yml \
   --repo ertutio/TabulaV3 \
-  --ref <升级分支名或 master> \
+  --ref "$BR" \
   -f baseline_commit="$BASE" \
   -f candidate_commit="$CAND" \
   -f emulator_build=16740729
 ```
 
-`emulator_build=16740729` 是冻结基线用的模拟器 build（见 `benchmark/results/aa-2026-11-13/README.md`），
-写死它才能与既有数字同机比较。注意 `push` 触发只匹配 `perf/emulator-baseline-v1` 分支 + `benchmark/**` 路径，
-**升级分支只能用 `workflow_dispatch`**；同一 ref 的两次 dispatch 会被 `concurrency` 的
-`cancel-in-progress` 互相取消。
+`$BR` 是升级分支名（或 `master`），与 7.3 的预热同 ref。
 
-**验收时必须核对的东西**（缺一条都不能记通过）：
+`emulator_build=16740729` 是冻结基线用的模拟器 build（见 `benchmark/results/aa-2026-11-13/README.md`）。
+`push` 触发只匹配 `perf/emulator-baseline-v1` 分支 + `benchmark/**` 路径，**升级分支只能 dispatch**；
+同一 ref 的两次 dispatch 会被 `concurrency` 的 `cancel-in-progress` 互相取消。
 
-| 检查 | 怎么查 | 通过条件 |
+**四份产物必须来自同一个 run**，各自下到新建目录（不要覆盖、不要混 run）：
+
+```bash
+set -euo pipefail
+RUN=${RUN:?请先 export RUN=<performance-baseline.yml 的 run id>}
+DIR="perf-accept/$RUN"
+mkdir -p "$DIR"
+
+gh run download "$RUN" --repo ertutio/TabulaV3 -n TabulaPerf-v1-build     -D "$DIR/build"
+gh run download "$RUN" --repo ertutio/TabulaV3 -n TabulaPerf-v1-session-a -D "$DIR/session-a"
+gh run download "$RUN" --repo ertutio/TabulaV3 -n TabulaPerf-v1-session-b -D "$DIR/session-b"
+gh run download "$RUN" --repo ertutio/TabulaV3 -n TabulaPerf-v1-reference -D "$DIR/reference"
+
+# 实际落盘结构（本轮用真实 A/A run 43387329019 核对过）：
+#   $DIR/build/{baseline,candidate,fixtures,protocol.json}
+#   $DIR/session-a/session-a/{baseline,candidate}/*.txt|*.json|*.perfetto-trace
+#   $DIR/session-b/session-b/{baseline,candidate}/...
+#   $DIR/reference/{baseline.json,metrics.csv,README.md}
+find "$DIR" \( -name build.json -o -name instrumentation.txt -o -name baseline.json \) -maxdepth 4
+```
+
+注意两个易错点：`-n` 后面是**产物名**，`-D` 后面是**目录**（`-d` 是废弃写法）；
+`session-a` 产物内部自带一层 `session-a/`，所以实际路径是 `$DIR/session-a/session-a/...`。
+
+#### 6.3.3 一条命令验收（脚本随文档交付，干净 checkout 可直接跑）
+
+```bash
+set -euo pipefail
+cat > "$DIR/verify_perf.py" <<'PY'
+#!/usr/bin/env python3
+"""性能候选验收：一个 run 的 build / session-a / session-b / reference。
+
+用法: python3 verify_perf.py --run-dir DIR --base BASE_SHA --cand CAND_SHA
+退出码 0 = 通过；非 0 = 不通过，并列出全部失败原因。
+"""
+import argparse, json, sys
+from pathlib import Path
+
+try:  # Windows 控制台默认 GBK，中文报错会乱码
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+fails = []
+
+def check(cond, msg):
+    if not cond:
+        fails.append(msg)
+    return cond
+
+def find(root, pattern):
+    hits = sorted(Path(root).rglob(pattern))
+    return hits[0] if hits else None
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--run-dir", required=True)
+    ap.add_argument("--base", required=True)
+    ap.add_argument("--cand", required=True)
+    a = ap.parse_args()
+    root = Path(a.run_dir)
+
+    # 1) 候选与基线产物都必须存在
+    cb = find(root, "candidate/build.json")
+    bb = find(root, "baseline/build.json")
+    if not check(cb is not None, "缺少候选产物 build-artifacts/candidate/build.json"):
+        return report()
+    if not check(bb is not None, "缺少基线产物 build-artifacts/baseline/build.json"):
+        return report()
+    cj, bj = json.loads(cb.read_text()), json.loads(bb.read_text())
+
+    # 2) 两个源码 SHA
+    check(cj.get("label") == "candidate", f"候选 build.json 的 label 不是 candidate: {cj.get('label')}")
+    check(bj.get("label") == "baseline", f"基线 build.json 的 label 不是 baseline: {bj.get('label')}")
+    check(cj.get("sourceCommit") == a.cand, f"候选 sourceCommit 不符: {cj.get('sourceCommit')} != {a.cand}")
+    check(bj.get("sourceCommit") == a.base, f"基线 sourceCommit 不符: {bj.get('sourceCommit')} != {a.base}")
+    check(bj.get("appSHA256") != cj.get("appSHA256"), "基线与候选 appSHA256 相同：候选没有换包")
+
+    # 3) A/B 两场候选的 instrumentation
+    for s in ("a", "b"):
+        f = find(root, f"session-{s}/{s}/candidate/instrumentation.txt") or \
+            find(root, f"session-{s}/candidate/instrumentation.txt")
+        if not check(f is not None, f"缺少 session-{s} 的候选 instrumentation.txt"):
+            continue
+        txt = f.read_text(errors="replace")
+        check("OK (7 tests)" in txt, f"session-{s} 候选未通过 7 条用例")
+        check("FAILURES!!!" not in txt, f"session-{s} 候选出现 FAILURES!!!")
+        check("INSTRUMENTATION_FAILED" not in txt, f"session-{s} 候选出现 INSTRUMENTATION_FAILED")
+
+    # 4) 最终报告必须真的采纳了候选
+    rb = find(root, "reference/baseline.json")
+    if check(rb is not None, "缺少 reference/baseline.json"):
+        rj = json.loads(rb.read_text())
+        check(rj.get("valid") is True, "报告 valid 不是 true")
+        src = rj.get("sources") or {}
+        if check("candidate" in src, "报告 sources 里没有 candidate（只跑了 A/A，或候选未纳入）"):
+            check(src["candidate"]["build"]["sourceCommit"] == a.cand,
+                  f"报告候选 SHA 不符: {src['candidate']['build']['sourceCommit']} != {a.cand}")
+        if "baseline" in src:
+            check(src["baseline"]["build"]["sourceCommit"] == a.base,
+                  f"报告基线 SHA 不符: {src['baseline']['build']['sourceCommit']} != {a.base}")
+    return report()
+
+def report():
+    if fails:
+        print(f"FAIL ({len(fails)} 项)")
+        for m in fails:
+            print("  -", m)
+        return 1
+    print("PASS")
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())
+PY
+
+python3 "$DIR/verify_perf.py" --run-dir "$DIR" --base "$BASE" --cand "$CAND"
+```
+
+验收要点与脚本一一对应：**两个源码 SHA**（候选/基线的 `sourceCommit` 与 `label`）、
+**A/B 两场候选的 instrumentation**（两份都要 `OK (7 tests)`，且无 `FAILURES!!!` /
+`INSTRUMENTATION_FAILED`）、**最终报告中的候选 SHA**（`sources.candidate.build.sourceCommit`，
+且 `valid` 为 true）。缺产物、SHA 不符、只完成编译安装，都会被判失败。
+
+#### 6.3.4 用"只有 baseline 但 valid=true"的样例证明验收会失败
+
+这条必须验证，否则脚本可能"永远 PASS"。两种等价做法：
+
+```bash
+# (a) 拿真实的 A/A run（candidate_commit 留空，报告 valid=true 但只有 baseline）
+#     本轮用 run 43387329019 实测，参考产物 reference/baseline.json 的 sources 只有 baseline
+python3 "$DIR/verify_perf.py" --run-dir real-aa-dir --base 474129ed4d5262befc8bdab0fbd60e4df81411f2 --cand "$CAND"
+# 期望：FAIL，第一条是「缺少候选产物 build-artifacts/candidate/build.json」
+
+# (b) 手工构造最小样例：产物齐全、报告 valid=true 但 sources 只有 baseline
+mkdir -p fake/{build/build-artifacts/{baseline,candidate},session-a/session-a/candidate,session-b/session-b/candidate,reference}
+# …（按 6.3.2 的结构写入 build.json 与 instrumentation.txt）
+python3 "$DIR/verify_perf.py" --run-dir fake --base "$BASE" --cand "$CAND"
+# 期望：FAIL，报「报告 sources 里没有 candidate（只跑了 A/A，或候选未纳入）」
+```
+
+本轮实测结论（样例都跑过）：
+
+| 样例 | 期望 | 实测 |
 | --- | --- | --- |
-| 候选产物存在 | `gh run download <run-id> -n TabulaPerf-v1-build` | `build-artifacts/candidate/build.json` 存在 |
-| 候选 SHA 对得上 | `python -c "import json;print(json.load(open('build-artifacts/candidate/build.json'))['sourceCommit'])"` | 等于 `$CAND` |
-| 候选源码树对得上 | 同一文件里的 `sourceTree` | 等于 `git rev-parse "$CAND^{tree}"` |
-| 基线 SHA 对得上 | `build-artifacts/baseline/build.json` 的 `sourceCommit` | 等于 `$BASE` |
-| APK 摘要自洽 | `run_session.py` 会断言 `appSHA256` / `testSHA256` | 不匹配时脚本直接抛错 |
-| 设备测试真的跑了 | 单会话产物 `TabulaPerf-v1-session-a` 解包后是 `session-a/candidate/instrumentation.txt`（`report` job 用 `merge-multiple` 落到 `out/session-a/...`） | 含 `OK (7 tests)`，且不含 `FAILURES!!!` / `INSTRUMENTATION_FAILED` |
-| 报告采纳了候选 | `report/baseline.json` 的 `sources.candidate.build.sourceCommit` | 等于 `$CAND`，且 `valid: true` |
-| run 链接 | 报告或 PR 评论 | 贴 build / measure A / measure B / report 四个 job 的 run |
+| 真实 A/A run 43387329019（`valid=true`，只有 baseline） | FAIL | ✅ FAIL：缺少候选产物 |
+| 产物齐全 + 报告 `valid=true` 但 `sources` 只有 baseline | FAIL | ✅ FAIL：报告 sources 里没有 candidate |
+| 完整样例（候选产物 + 两场 `OK (7 tests)` + 报告含 candidate） | PASS | ✅ PASS |
+| 候选 SHA 传错 | FAIL | ✅ FAIL：2 项（产物与报告各一条） |
+| 缺 `session-b` 候选 instrumentation | FAIL | ✅ FAIL |
+| 候选 instrumentation 含 `FAILURES!!!` | FAIL | ✅ FAIL：2 项 |
+| 缺候选 `build.json` | FAIL | ✅ FAIL |
 
-**不能算通过的情形**（要写进实施 PR 的报告，别含糊）：
+#### 6.3.5 与 4.0.1 预览版基线的关系
 
-- 只完成"编译 + 安装"：`run_session.py` 对 `OK (7 tests)` 是硬断言，7 条用例少一条就抛
-  `RuntimeError: Benchmark instrumentation did not pass all 7 cases`；
-- 只有 `build-artifacts/` 没有 `out/`：`report.py` 要求两个会话都有 `baseline`，
-  且 `set(rounds['a']) == set(rounds['b'])`，缺候选会被拒；
-- `sourceCommit` 与 `$CAND` 不符（例如拿 master 的 HEAD 顶替）；
-- 两次会话用了不同 APK（`report.py` 会抛 "Both sessions must use the exact same APKs"）。
-
-**与 4.0.1 预览版基线的关系**：`9904af78905a10e857cf286e3d3cca9aadccc081`（tag `V4.0.1-preview`，
-在 `release/v4.0.1-preview` 上，**不是 master 的祖先**）是产品版本口径的预览基线；
-`benchmark/protocol-v1.json` 里冻结的 `baselineCommit` 是 `474129ed…`（协议口径的固定基线）。
-本轮的候选验收是**"升级前 master SHA ↔ 升级后 SHA"的配对测量**，既不替换 4.0.1 预览基线，
-也不改写 `protocol-v1.json` 的 `baselineCommit`。
+`9904af78905a10e857cf286e3d3cca9aadccc081`（tag `V4.0.1-preview`，在 `release/v4.0.1-preview` 上，
+**不是 master 的祖先**）是产品版本口径的预览基线；`benchmark/protocol-v1.json` 里冻结的
+`baselineCommit` 是 `474129ed…`（协议口径的固定基线）。本轮的候选验收是
+**"升级前 BASE ↔ 升级后 CAND"的配对测量**，既不替换 4.0.1 预览基线，
+也不改写 `protocol-v1.json` 的 `baselineCommit`。A/A run 43387329019 只用于验证
+"只有 baseline 的报告会被拒"，**不是**本轮候选验收的证据。
 
 ### 6.4 已知坑（都是实测到的，不是推测）
 
 1. **R8 Release 门禁有四个工作流还是红的，原因与工具链无关**（见 2.6）。
-   升级 PR 要么先单独修这四处，要么在报告里明确区分"旧断言红"与"升级引入的红"。
+   本计划的做法是**不引用它们**（6.1 的 R8 判据自建、与体积无关），所以升级 PR 不需要先改那四处；
+   若某个验收确实要用其中之一，按 2.6 的第 3 条先修断言再引用。
 2. **`build_targets.py` 依赖一个字符串锚点。** 它在 `app/build.gradle.kts` 里找唯一一处
    `    compileOptions {` 并插入 benchmark buildType；当前全文只有 1 处（`app/build.gradle.kts:87`）。
    升级 PR **不要顺手改这个文件的结构**，否则性能基线构建会直接 `RuntimeError: App build structure changed`。
@@ -593,45 +843,114 @@ gh workflow run performance-baseline.yml \
 ### 6.5 实施 PR 的完成定义
 
 - 6.1 四个入口全绿，且 6.2 的三条 R8 判据全部通过（含 `# compiler_version: 8.13.19`）；
-- 6.3 的候选绑定检查全部通过，PR 里贴出 run 链接与 `sourceCommit`；
-- `git diff --stat` 只含 7 个文件：`gradle/wrapper/gradle-wrapper.properties`、
+- 6.3 的候选绑定检查全部通过（6.3.1 的 BASE/CAND 祖先关系 + 6.3.3 的验收脚本 PASS），
+  PR 里贴出 run 链接与两个 `sourceCommit`；
+- 7.3 的预热 run 与下游构建 run 都已 dispatch 到同一分支并成功，报告里写明两个 run id；
+- `git diff --stat "$BASE" "$CAND"` 只含 7 个文件：`gradle/wrapper/gradle-wrapper.properties`、
   `gradle/wrapper/gradle-wrapper.jar`、`gradlew`、`gradlew.bat`、`gradle/libs.versions.toml`、
   `build.gradle.kts`，可选加 `gradle.properties`；
-- `git diff origin/master -- app/src` 为空；
-- Release APK 体积相对升级前的同一 `-P` 组合变化在 1% 内（超出则说明 R8 行为变了，要单独查）。
+- `git diff --name-only "$BASE" "$CAND" -- app/src` 为空（6.3.1 已自动拦）；
+- **体积只作记录、不作门禁**（口径见 2.6）：记录升级前后同一 `-P` 组合的 APK 字节数，
+  若变化超过 1% 在报告里说明原因；不设绝对上限，也不引用任何 35 MB 断言。
 
 ---
 
-## 7. PR 阶段的 Maven 429 处理路径
+## 7. 云端构建：缓存预热、429 与 PR 阶段可用入口
 
-### 7.1 `warm-gradle-cache.yml` 到底什么时候跑
+### 7.1 先看清一件事：这个升级 PR 不会自动触发任何 CI
 
-| 触发 | 条件 | 对本升级 PR 是否生效 |
+仓库里 26 个工作流中，只有 3 个带 `pull_request` 触发（逐个核对 `.github/workflows/*.yml`）：
+
+| 工作流 | PR 触发的 paths | 升级 PR 改的文件命中吗 |
 | --- | --- | --- |
-| `push` → `master` | paths 含 `**/*.gradle*`、`**/gradle-wrapper.properties`、`gradle/*.versions.toml`、`**/versions.properties`、`.github/workflows/warm-gradle-cache.yml`、`tools/run-ci-gradle.sh`、`tools/tests/test_run_ci_gradle.sh`、`buildSrc/**` | **合入 master 后**才触发 |
-| `pull_request` → `master` | paths **只有** `.github/workflows/warm-gradle-cache.yml`、`tools/run-ci-gradle.sh`、`tools/tests/test_run_ci_gradle.sh` | **不触发**：升级 PR 改的是 `gradle/libs.versions.toml` 与 `gradle/wrapper/gradle-wrapper.properties`，不在 PR 的 paths 里 |
-| `workflow_dispatch` | 任意分支 | ✅ 这是 PR 阶段唯一可用的预热入口 |
+| `verify-intent-cache-reopen.yml` | `app/src/main/java/com/tabula/v3/data/intent/**`、`app/src/test/.../data/intent/**`、`docs/evidence-2026-12-01/**`、工作流自身 | ❌ |
+| `verify-liquid-glass-backdrop.yml` | `app/src/main/java/com/tabula/v3/ui/components/PhysicalLiquidGlass.kt`、`ui/components/liquidglass/**`、`app/src/debug/**`、`app/src/test/.../liquidglass/**`、工作流自身 | ❌ |
+| `warm-gradle-cache.yml` | 工作流自身、`tools/run-ci-gradle.sh`、`tools/tests/test_run_ci_gradle.sh` | ❌ |
 
-结论：**PR 阶段不会自动预热缓存**；`gradle/*.versions.toml` 只在合入 master 后命中 `push` paths。
-所以 PR 执行者遇到冷缓存是正常的，要自己动手。
+升级 PR 改的是 `gradle/libs.versions.toml`、`gradle/wrapper/*`、`build.gradle.kts`、`gradlew`、`gradlew.bat`、
+（可选）`gradle.properties`，**三个 PR 触发的 paths 一个都不含这些文件**。结论：
+**PR 打开后不会自动跑任何构建**，所有验证必须手动 dispatch。
 
-### 7.2 PR 阶段可以直接照做的三步
+### 7.2 缓存作用域：预热写在哪、谁能读到
+
+GitHub 的缓存按 ref 隔离（[Dependency caching 参考](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching)）：
+
+> Workflow runs can restore caches created in either the current branch or the default branch.
+> If a workflow run is triggered for a pull request, it can also restore caches created in the base branch…
+> When a cache is created by a workflow run triggered on a pull request, the cache is created for the merge ref
+> (`refs/pull/.../merge`)… It cannot be restored by the base branch or other pull requests.
+
+翻译成这次升级的实际含义：
+
+| 预热发生在 | 缓存写入的 ref | 谁能读到 |
+| --- | --- | --- |
+| `gh workflow run warm-gradle-cache.yml --ref <升级分支>` | `refs/heads/<升级分支>` | **同一分支上的 run**（再次 dispatch 该分支、或 push 到该分支触发的 run） |
+| PR 页面上的 run | `refs/pull/N/merge` | 只有这个 PR 的重跑 |
+| 合入 master 后的自动预热 | `refs/heads/master` | master 及其所有 PR |
+
+**所以"在分支上手动预热、再跑 PR 检查"这条链是不成立的**——PR run 的 ref 是 merge ref，
+读不到 head 分支的缓存。正确顺序是：**预热和依赖它的构建，都必须 dispatch 到同一个分支 ref 上**。
+
+### 7.3 升级分支的正确顺序：先预热成功，再启动依赖它的构建
+
+`warm-gradle-cache.yml` 的实际内容（逐行核对）：`setup-java` 用 `cache: gradle`，
+然后跑 `:app:assembleDebug :app:assembleRelease :app:assembleDebugAndroidTest
+:app:compileDebugUnitTestKotlin :app:compileReleaseUnitTestKotlin`，全程走 `tools/run-ci-gradle.sh`。
+它没有 `workflow_dispatch` 的输入参数，只有 `--ref` 可选。
 
 ```bash
 set -euo pipefail
+BR=${BR:?请先 export BR=<升级分支名>}
 
-# 1) 先自检重试逻辑本身（秒级，不联网）。期望 exit 0
+# 0) 重试逻辑自检（秒级、不联网），期望 exit 0
 bash tools/tests/test_run_ci_gradle.sh
 
-# 2) 手动预热：在该分支上跑一次与 master 相同的五条任务，把依赖灌进 setup-java 的 gradle 缓存
-gh workflow run warm-gradle-cache.yml --repo ertutio/TabulaV3 --ref <升级分支名>
+# 1) 在该分支上预热（写入 refs/heads/$BR 的缓存）
+gh workflow run warm-gradle-cache.yml --repo ertutio/TabulaV3 --ref "$BR"
 
-# 3) 之后再跑构建入口，全部走重试包装脚本
-bash tools/run-ci-gradle.sh --no-daemon --stacktrace \
-  :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
+# 2) 等它真的成功，再启动依赖缓存的构建（不要并行）
+RUN=$(gh run list --repo ertutio/TabulaV3 --workflow warm-gradle-cache.yml \
+        --branch "$BR" --limit 1 --json databaseId -q '.[0].databaseId')
+gh run watch "$RUN" --repo ertutio/TabulaV3 --exit-status
+# 退出码非 0 就停下：预热失败时下游只会拿到冷缓存，红的原因会归错
+
+# 3) 同分支上跑下游构建（与预热同 ref，才能读到缓存）
+#    verify-intent-cache-reopen.yml：无模拟器、无体积门、走 run-ci-gradle.sh
+gh workflow run verify-intent-cache-reopen.yml --repo ertutio/TabulaV3 --ref "$BR"
 ```
 
-### 7.3 重试脚本覆盖什么、不覆盖什么
+**下游选谁、不选谁**（这一步很容易选错，逐条核对过）：
+
+| 工作流 | 可 dispatch | 用模拟器 | 含 35 MB 门 | 走 `run-ci-gradle.sh` | 本轮用它吗 |
+| --- | --- | --- | --- | --- | --- |
+| `warm-gradle-cache.yml` | ✅ | ❌ | ❌ | ✅ | **✅ 预热本身即四条构建入口** |
+| `verify-intent-cache-reopen.yml` | ✅ | ❌ | ❌ | ✅ | **✅ 下游构建** |
+| `build-test-apk.yml` | ✅ | ❌ | ❌ | ❌（`bash ./gradlew`） | ⚠️ 可用但不建议：绕过了 429 重试 |
+| `verify-burst-selection.yml` | ✅ | ✅ | ❌ | ✅ | ❌ 要模拟器，本轮不用 |
+| `build-volume-confirmation.yml` | ✅ | ✅ | **✅（第 39 行）** | ✅ | ❌ 见 2.6，不引用 |
+
+`warm-gradle-cache.yml` 的 `warm` job 跑的是
+`:app:assembleDebug :app:assembleRelease :app:assembleDebugAndroidTest
+:app:compileDebugUnitTestKotlin :app:compileReleaseUnitTestKotlin`——**它本身就是一次完整的
+云端构建**（三种 APK + 两侧单测源码编译），所以"预热成功"已经同时证明了"升级后的构建链能跑通"。
+它**不跑单测**，所以 6.1 的 Debug 入口里"单测 failures=0"这一条要靠下游补：
+`verify-intent-cache-reopen.yml` 正好跑 `:app:testDebugUnitTest`，且无模拟器、无体积门。
+两步合起来才覆盖 6.1 的 Debug 入口。
+
+三个必须注意的点：
+
+1. **`concurrency` 会互相取消。** `warm-gradle-cache.yml` 的组是 `warm-gradle-cache-${{ github.ref }}`、
+   `cancel-in-progress: true`；同一分支连开两次预热，后一次会掐掉前一次。所以第 2 步的等待不是可选的。
+2. **`setup-java` 没有 `restore-keys`。** 源码里写死了
+   `// No "restoreKeys" is set, to start with a clear cache after dependency update`，
+   缓存键是 `setup-java-<os>-<arch>-gradle-<gradle 文件哈希>`。升级改了
+   `gradle/libs.versions.toml` 与 `gradle/wrapper/gradle-wrapper.properties`，
+   **哈希必然变**，所以升级后的第一次构建一定是冷缓存——这是设计如此，不是预热失败。
+   预热的价值在于"同一升级分支的后续 run 命中"，而不是"升级后的第一次就命中"。
+3. **Gradle 发行包走独立的缓存条目**，只按 `**/gradle-wrapper.properties` 哈希
+   （`setup-java` 的 `additionalCaches`）。改 wrapper 之后它也会重建一次。
+
+### 7.4 429 时的重试边界
 
 `tools/run-ci-gradle.sh` 的规则（读源码逐条核对）：
 
@@ -645,18 +964,19 @@ bash tools/run-ci-gradle.sh --no-daemon --stacktrace \
 
 | 主机 | 何时出现 | 脚本会重试吗 | 怎么办 |
 | --- | --- | --- | --- |
-| `dl.google.com` | 解析 AGP 8.13.2、`builder`、`aapt2` 等 Google Maven 构件 | ❌ | 重跑 job；或先 dispatch `warm-gradle-cache.yml` 把 Google 依赖预热进缓存 |
-| `services.gradle.org` | 第 5.1 节 `bash gradlew wrapper` 之后，第一次下载 8.13 发行包 | ❌（且这一步不经过 `run-ci-gradle.sh`） | 重跑该步；`networkTimeout=10000`（10 秒）偏短，网络慢时会先失败 |
+| `dl.google.com` | 解析 AGP 8.13.2、`builder`、`aapt2` 等 Google Maven 构件 | ❌ | 重跑该 job；或重跑 7.3 的预热（预热本身也走同一个脚本，同样不重试 Google 主机） |
+| `services.gradle.org` | 5.1 节 `bash gradlew wrapper` 之后第一次下载 8.13 发行包 | ❌（这一步不经过 `run-ci-gradle.sh`） | 重跑该步；`networkTimeout=10000`（10 秒）偏短，网络慢时会先失败 |
 
 Robolectric 的 `android-all` 走 `bash tools/prefetch-robolectric-jar.sh`，脚本自带
-"失败只 warning、以 Gradle 结果为准"的契约，不要改成硬断言（仓库里
-`verify-ci-prefetch.yml` 专门守这条）。
+"失败只 warning、以 Gradle 结果为准"的契约，不要改成硬断言（`verify-ci-prefetch.yml` 专门守这条）。
 
-### 7.4 报告里要写的东西
+### 7.5 报告里要写的东西
 
 按 `AGENTS.md` 的要求，限流相关的执行报告需要包含：Actions run 链接、失败的 job 与 step、
-首次 429 的主机与依赖、实际 Gradle 命令、日志中出现的重试次数。多条分支同时冷缓存时，
-先看默认分支的预热记录，必要时在 `master` 手动 dispatch 一次再重跑。
+首次 429 的主机与依赖、实际 Gradle 命令、日志中出现的重试次数。另外，本轮新增两条必须写：
+
+- 预热 run 的 id 与结论（证明下游用的是暖缓存而不是冷缓存）；
+- 下游构建 run 的 `--ref`，与预热一致（否则缓存读不到，红的归因就错了）。
 
 ---
 
@@ -719,7 +1039,7 @@ git ls-files -s gradlew gradlew.bat
 | Tesseract4Android `4.8.0` / tessdata | OCR 引擎任务 |
 | Kotlin 2.3.10 → 2.3.20+ | 独立任务；本轮只到 2.3.10（2.4 节） |
 | `compileSdk` 36 → 36.1 / 37 | 本轮只换余量，不消费余量 |
-| 2.6 节的四个 35 MB 体积门 | 建议先单独修；不在本计划范围内 |
+| 2.6 节的历史 35 MB 门禁 | 按 2.6 的统一口径：本计划不引用它们，因此不在本轮修改范围 |
 
 ---
 
@@ -728,6 +1048,5 @@ git ls-files -s gradlew gradlew.bat
 1. **第 2.2 节的解读**：把 "AGP 8.9 最大 API 35" 与 "API 36 最低 AGP 8.9.1" 读成"补丁级 backport"，
    据此判定现行组合合规但零余量。如果复审认为该按字面取交集（即 8.9 系列对 36 不予支持），
    那现行组合就是**不合规**，本候选从"卫生性升级"变成"必要修复"，优先级要上调。
-2. **第 2.6 节的既有红灯**：四个工作流里的裸 35 MB 体积断言要不要在升级前先单独修掉。
-   若同意先修，升级 PR 的 R8 Release 门禁才有区分度；若留到后面，实施 PR 的报告必须显式标注
-   "本次红是旧断言，不是升级引入"。
+2. **第 2.6 节的历史 35 MB 门禁**：按该节的统一口径，升级 PR 既不引用也不修改这四个工作流；
+   只有当某次验收确实要拿它们之一当门禁时，才需要在同一 PR 里先按 `737035bf` 的口径改掉那条断言。
