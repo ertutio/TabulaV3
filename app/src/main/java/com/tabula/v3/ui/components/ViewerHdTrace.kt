@@ -64,7 +64,7 @@ internal class ViewerHdTrace(private val photo: String) {
         fun enabled(): Boolean = BuildConfig.DEBUG && Log.isLoggable(TAG, Log.DEBUG)
 
         private fun label(request: ImageRequest): String =
-            "id=${System.identityHashCode(request)} key=${request.memoryCacheKey}"
+            "id=${System.identityHashCode(request)} key=${request.memoryCacheKey?.key}"
 
         private fun pixels(drawable: Drawable): String =
             if (drawable is BitmapDrawable) "${drawable.bitmap.width}x${drawable.bitmap.height}"
@@ -75,7 +75,7 @@ internal class ViewerHdTrace(private val photo: String) {
         }
 
         val eventListeners = EventListener.Factory { request ->
-            if (enabled() && request.memoryCacheKey?.startsWith("viewer_hd_") == true) {
+            if (enabled() && request.memoryCacheKey?.key?.startsWith("viewer_hd_") == true) {
                 object : EventListener {
                     override fun onStart(request: ImageRequest) = record("request_start", request)
 
