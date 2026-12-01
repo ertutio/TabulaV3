@@ -1511,7 +1511,7 @@ class IntentBatchPageFlowTest {
         IntentTesseractFactory.override(segmentRecognizer(fixture) {
             when (ocrCalls.incrementAndGet()) {
                 24, 48 -> expiredCoupon
-                25, 49 -> OcrResult.Success(listOf("某视频平台", "复制链接", "扫码观看"), 0.95f)
+                49 -> OcrResult.Success(listOf("某视频平台", "复制链接", "扫码观看"), 0.95f)
                 else -> protectedOrder
             }
         })
@@ -1546,13 +1546,14 @@ class IntentBatchPageFlowTest {
             assertEquals("改写须保留原分段顺序", originalA.dateAdded, rewrittenA.dateAdded)
             assertTrue("改写必须改变产品使用的内容版本",
                 IntentCommitGuard.contentDigest(originalA) != IntentCommitGuard.contentDigest(rewrittenA))
-            ocrCalls.set(0)
+            // Match the assisted pass offsets so both local segments return the same tiers.
+            ocrCalls.set(24)
             resumeApp()
             waitForTextContaining("已检查 24 / 25 张")
             assertTrue("首段只恢复 B", waitForSelectedCount(1))
             assertTrue(intentListThumbNodes(b).isNotEmpty())
             assertTrue("A 必须留到第二段", intentListThumbNodes(a).isEmpty())
-            assertEquals(24, ocrCalls.get())
+            assertEquals(48, ocrCalls.get())
             // Interrupt while A's saved selection is still awaiting its second segment.
             backgroundAndResumeApp()
             waitForTextContaining("已检查 24 / 25 张")
@@ -1560,7 +1561,7 @@ class IntentBatchPageFlowTest {
             assertTrue(intentListThumbNodes(a).isEmpty())
             tap("继续扫描")
             waitForTextContaining("全部检查完成")
-            assertEquals(25, ocrCalls.get())
+            assertEquals(49, ocrCalls.get())
             assertTrue("A 和 B 均须仍可勾选",
                 intentListThumbNodes(a).isNotEmpty() && intentListThumbNodes(b).isNotEmpty())
             assertTrue("改写的 A 不得恢复勾选", waitForSelectedCount(1))
