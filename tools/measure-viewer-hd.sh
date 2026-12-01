@@ -21,6 +21,10 @@ device shell getprop > "$results/device-properties.txt"
 [[ $(device shell getprop ro.build.version.sdk | tr -d '\r') == 36 ]]
 device shell wm size > "$results/display.txt"
 device shell wm density >> "$results/display.txt"
+animation_scale=$(device shell settings get global animator_duration_scale | tr -d '\r')
+printf 'animator_duration_scale=%s\n' "$animation_scale" >> "$results/display.txt"
+# An unset Android setting uses 1x. Zero would skip the zoom animation under test.
+[[ "$animation_scale" == null || "$animation_scale" =~ ^1(\.0+)?$ ]]
 device install -r "$app" > "$results/install.txt"
 device install -r "$test_apk" >> "$results/install.txt"
 device shell pm grant com.tabula.v3.recyclebin.test android.permission.READ_MEDIA_IMAGES >> "$results/install.txt" 2>&1

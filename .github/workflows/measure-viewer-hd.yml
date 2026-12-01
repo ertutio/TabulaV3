@@ -60,6 +60,7 @@ jobs:
           cores: 2
           ram-size: 3072M
           disk-size: 8G
+          disable-animations: false
           emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
           script: bash tools/measure-viewer-hd.sh "$VIEWER_MEASURE_MODE"
       - name: Record host state after emulator step
