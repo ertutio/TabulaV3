@@ -719,6 +719,7 @@ class IntentSubmitUndoBenchmarkTest {
         val undoWaitDeadlineMono = mono() + 60_000L
         var undoRecordRemovalMs = -1L
         var undoPageRestoreMs = -1L
+        var restoreQueryMs = -1L
         var restoreVisible = false
         // 提示存活窗口：snackbar 挂起 3s 后自动消失；点击尝试只在此窗口内进行
         val undoTapDeadlineMono = mono() + 30_000L
