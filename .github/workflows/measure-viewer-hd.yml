@@ -57,8 +57,11 @@ jobs:
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
           image='system-images;android-36;google_apis;x86_64'
           timeout -k 5s 180s "$sdk/sdkmanager" --install --channel=0 emulator platform-tools "$image"
-          printf 'no\n' | "$sdk/avdmanager" create avd --force -n test --package "$image" --device pixel_6
-          printf 'hw.cpu.ncore=2\nhw.ramSize=3072M\ndisk.dataPartition.size=8G\n' >> "$ANDROID_AVD_HOME/test.avd/config.ini"
+          mkdir -p "$ANDROID_AVD_HOME"
+          avd="$ANDROID_AVD_HOME/test.avd"
+          printf 'no\n' | "$sdk/avdmanager" create avd --force -n test --path "$avd" --package "$image" --device pixel_6
+          test -s "$avd/config.ini"
+          printf 'hw.cpu.ncore=2\nhw.ramSize=3072M\ndisk.dataPartition.size=8G\n' >> "$avd/config.ini"
           timeout -k 3s 15s adb start-server
           python3 - <<'PY'
           import datetime
