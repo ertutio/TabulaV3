@@ -322,7 +322,7 @@ jobs:
               problems.append("negative case missing: no negativeCase=true round row")
           else:
               neg = negative_rows[-1]
-              if neg.get("valid") is True or neg.get("step") != "undo-page-restore":
+              if neg.get("valid") is True or neg.get("step") != "restore-incomplete":
                   problems.append(
                       f"negative case did not fail as expected: valid={neg.get('valid')} step={neg.get('step')}"
                   )

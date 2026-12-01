@@ -530,8 +530,8 @@ class IntentSubmitUndoBenchmarkTest {
         check(!negativeResult.optBoolean("valid", true)) {
             "负例失败：10 张只恢复 9 张时完整性核对没有把该轮标为无效"
         }
-        check(negativeResult.optString("step") == "undo-page-restore") {
-            "负例失败：预期失败步为 undo-page-restore，实际 ${negativeResult.optString("step")}"
+        check(negativeResult.optString("step") == "restore-incomplete") {
+            "负例失败：预期失败步为 restore-incomplete，实际 ${negativeResult.optString("step")}"
         }
 
     }
@@ -791,12 +791,12 @@ class IntentSubmitUndoBenchmarkTest {
             }
         }
         val undoElapsedMs = undoRecordRemovalMs.coerceAtLeast(0)
-        if (!restoreVisible || undoPageRestoreMs < 0) {
+        if (!restoreVisible || undoPageRestoreMs < 0 || !restoreCompleteness) {
             // 失败现场：屏幕快照 + 回收站状态，供诊断（原始日志保留在产物里）
             return JSONObject().put("phase", "round").put("librarySize", librarySize)
                 .put("select", selectCount).put("round", round)
                 .put("valid", false).put("reason", "ui-click")
-                .put("step", if (restoreVisible) "undo-page-restore" else "undo-restore")
+                .put("step", if (!restoreCompleteness) "restore-incomplete" else if (restoreVisible) "undo-page-restore" else "undo-restore")
                 .put("undoClickCount", undoClickCount)
                 .put("undoLastClickFailed", undoLastClickFailed)
                 .put("screenAtFailure", org.json.JSONArray(screenTexts().sorted().take(30)))
@@ -843,6 +843,9 @@ class IntentSubmitUndoBenchmarkTest {
         } else {
             "added(${addedToBinIdentityKeys.sorted()})!=selected(${selectedIdentityKeys.values.sorted()})"
         }
+        // 负例门槛：提交后新增集合与勾选集合不一致 = 恢复不完整（10 张只恢复 9 张），
+        // 该轮必须无效（restoreCompleteness=false），不允许计为有效样本。
+        val restoreCompleteness = addedToBinIdentityKeys == selectedIdentityKeys.values.toSet()
 
         return JSONObject()
             .put("phase", "round")
