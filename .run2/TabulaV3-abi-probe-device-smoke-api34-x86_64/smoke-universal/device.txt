@@ -1,0 +1,14 @@
+device_serial=emulator-5554
+abi_list=x86_64,arm64-v8a
+abi=x86_64
+abi64=
+abi32=
+sdk=34
+release=14
+model=sdk_gphone64_x86_64
+is_emulator=1
+installable_on_this_device=yes
+status=install_and_launch_ok
+pid=2713
+ocr_smoke=not_run_here
+upgrade_over_data=not_tested (安装前已卸载)

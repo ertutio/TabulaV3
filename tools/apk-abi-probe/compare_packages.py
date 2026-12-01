@@ -45,8 +45,8 @@ w = out.append
 
 w("# ABI 拆分试产 — 两包字节账对比")
 w("")
-w("两包同基底（`9904af78905a10e857cf286e3d3cca9aadccc081` / `V4.0.1-preview`）、")
-w("同一次 CI 运行、同一把临时测试密钥。唯一差异是 `-Ptabula.abiFilters`。")
+w("两包由同一次 CI 运行构建，共用同一份源码、同一套 R8 规则、同一份资源与")
+w("OCR 模型、同一把一次性测试密钥。唯一差异是 `-Ptabula.abiFilters`。")
 w("数字全部来自归档脚本 `analyze_apk.py` 的输出，未手改。")
 w("")
 w("## 1. 总览")
