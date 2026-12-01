@@ -294,7 +294,10 @@ jobs:
                   print(f"::warning::unparsable benchmark line: {e}")
           print(f"parsed benchmark rows: {len(rows)}")
 
-          rounds = [r for r in rows if r.get("phase") == "round"]
+          rounds = [r for r in rows if r.get("phase") == "round"
+                    and r.get("negativeCase") is not True]
+          negative_rows = [r for r in rows if r.get("phase") == "round"
+                           and r.get("negativeCase") is True]
           groups = {}
           for r in rounds:
               key = (r.get("librarySize"), r.get("select"), r.get("round"))
@@ -312,6 +315,17 @@ jobs:
                   problems.append(f"group {group}: no valid round")
           if len(rounds) < 12:
               problems.append(f"matrix incomplete: {len(rounds)} round rows logged, need >= 12 groups")
+          # 负例门槛：必须存在 negativeCase=true 的行且该轮 valid=false、
+          # step=undo-page-restore（10 张只恢复 9 张必须被完整性核对判失败）
+          negative_rows = [r for r in rounds if r.get("negativeCase") is True]
+          if not negative_rows:
+              problems.append("negative case missing: no negativeCase=true round row")
+          else:
+              neg = negative_rows[-1]
+              if neg.get("valid") is True or neg.get("step") != "undo-page-restore":
+                  problems.append(
+                      f"negative case did not fail as expected: valid={neg.get('valid')} step={neg.get('step')}"
+                  )
           # 每条 valid 轮必须有提交/撤销双段重建证据（-1 = 缺失，允许但计数）
           missing_evidence = [
               r for r in rounds if r.get("valid") is True and
@@ -322,6 +336,21 @@ jobs:
           for r in rounds:
               if r.get("valid") and not str(r.get("identityEquivalence", "")).startswith("added==selected"):
                   problems.append(f"identity mismatch in {r.get('librarySize')}/{r.get('select')}/{r.get('round')}: {r.get('identityEquivalence')}")
+          # 计时终点有效性：valid 轮的分段时钟必须有非负值
+          for r in rounds:
+              if r.get("valid") is True:
+                  for field in ("submitBinWriteMs", "submitUndoReadyMs", "undoRecordRemovalMs", "undoPageRestoreMs"):
+                      if r.get(field, -1) < 0:
+                          problems.append(f"invalid timing endpoint {field} in {r.get('librarySize')}/{r.get('select')}/{r.get('round')}")
+          # 生产调用日志关联：每个成功提交必须有一条 submit-bin-write 生产行且
+          # addedIdentityKeys 与该轮 addedToBinIdentityKeys 一致（防串轮）
+          bin_writes = [r for r in rows if r.get("phase") == "submit-bin-write"]
+          for r in rounds:
+              if r.get("valid") is True:
+                  keys = set(r.get("addedToBinIdentityKeys") or [])
+                  match = any(set(w.get("addedIdentityKeys") or []) == keys for w in bin_writes)
+                  if not match:
+                      problems.append(f"no matching submit-bin-write production log for {r.get('librarySize')}/{r.get('select')}/{r.get('round')}")
           if problems:
               for p in problems:
                   print(f"::error::{p}")

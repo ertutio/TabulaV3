@@ -1530,6 +1530,9 @@ fun TabulaApp(
                             .put("verifyDeletionStateMs", visibilityQueryStart - verifyStart)
                             .put("restoreVisibilityQueryMs", android.os.SystemClock.elapsedRealtime() - visibilityQueryStart)
                             .put("verifiableUris", verifiable.size)
+                            .put("restoredIdentityKeys", org.json.JSONArray(
+                                restorable.map { it.mediaIdentityKey() }.sorted()
+                            ))
                             .toString()
                     )
                 }
@@ -1564,6 +1567,9 @@ fun TabulaApp(
                                 .put("recordRemovalMs", android.os.SystemClock.elapsedRealtime() - recordRemovalStart)
                                 .put("restoredRows", result.restored.size)
                                 .put("droppedRows", result.missing.size)
+                                .put("removedIdentityKeys", org.json.JSONArray(
+                                    (result.restored + result.missing).map { it.mediaIdentityKey() }.sorted()
+                                ))
                                 .toString()
                         )
                     }
@@ -2999,9 +3005,13 @@ fun TabulaApp(
                                 "SubmitUndoBenchmark",
                                 JSONObject()
                                     .put("phase", "submit-review")
+                                    .put("libraryRows", latest.size)
                                     .put("loadAllDataMs", android.os.SystemClock.elapsedRealtime() - submitReviewStart)
                                     .put("binRows", latestRecycled.size)
                                     .put("selected", selectedImages.size)
+                                    .put("selectedIdentityKeys", org.json.JSONArray(
+                                        selectedImages.map { it.mediaIdentityKey() }.sorted()
+                                    ))
                                     .toString()
                             )
                         }
@@ -3047,6 +3057,9 @@ fun TabulaApp(
                                     .put("phase", "submit-bin-write")
                                     .put("binWriteMs", android.os.SystemClock.elapsedRealtime() - binWriteStart)
                                     .put("addedRows", addition.added.size)
+                                    .put("addedIdentityKeys", org.json.JSONArray(
+                                        addition.added.map { it.mediaIdentityKey() }.sorted()
+                                    ))
                                     .toString()
                             )
                         }
