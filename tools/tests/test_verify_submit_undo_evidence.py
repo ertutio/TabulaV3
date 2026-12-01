@@ -87,6 +87,30 @@ class SubmitUndoEvidenceTest(unittest.TestCase):
                 self.assertEqual(rows[1]["rebuildAfterUndoMs"], -1)
                 self.assertIn("| 10 | test | undoGalleryQueryVisibleMs | 37, 37, 37 | 37 |", result.stdout)
 
+    def test_matrix_keeps_valid_touch_out_of_first_attempt_medians(self):
+        events = list(self.events("matrix", 1000))
+        row = events[-1]
+        actual = row["undoStartElapsedMs"]
+        row.update(undoInput="touch", undoActionClickReturned=False,
+                   undoFirstAttemptElapsedMs=actual - 2, undoTouchElapsedMs=actual,
+                   undoProductionObservedElapsedMs=actual + 13,
+                   undoProductionStartLatestElapsedMs=actual + 3)
+        events.append(dict(phase="undo-input", librarySize=1000, select=10, round=3,
+                           firstAttemptElapsedMs=actual - 2, firstActionClickReturned=False,
+                           receiptVisible=True, touchElapsedMs=actual,
+                           touchDownAccepted=True, touchUpAccepted=True))
+        result = self.run_verifier("matrix", 1000, events)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.report_rows()[-1]["valid"])
+        self.assertFalse(self.report_rows()[-1]["includedInNewMedians"])
+        self.assertIn("Supplemental touch (1000, 10, 3)", result.stdout)
+        self.assertIn("| 10 | test | undoGalleryQueryVisibleMs | 37, 37 | 37 |", result.stdout)
+
+        events[-1]["touchUpAccepted"] = False
+        result = self.run_verifier("matrix", 1000, events)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("complete gesture", result.stderr)
+
     def test_probe_requires_scroll_and_proves_exact_victim(self):
         events = list(self.events("probe", 100))
         result = self.run_verifier("probe", 100, events)

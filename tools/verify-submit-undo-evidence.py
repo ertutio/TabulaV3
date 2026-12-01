@@ -168,6 +168,37 @@ def round_key(row):
     return row.get("librarySize"), row.get("select"), row.get("round")
 
 
+def verify_undo_input(row, touches):
+    if "undoInput" not in row:  # The original matrix used accessibility only.
+        return
+    first, actual, observed, latest = (row.get(field) for field in (
+        "undoFirstAttemptElapsedMs", "undoStartElapsedMs",
+        "undoProductionObservedElapsedMs", "undoProductionStartLatestElapsedMs",
+    ))
+    require(all(is_integer(mark) for mark in (first, actual, observed, latest)) and
+            first <= actual <= latest <= observed <= row["measurementEndElapsedMs"],
+            "missing or unordered undo input and production timestamps")
+    in_call = row["production"]["undo-in-call"]
+    require(observed == in_call["atElapsedMs"] and latest == observed -
+            in_call["verifyDeletionStateMs"] - max(0, in_call["restoreVisibilityQueryMs"]),
+            "undo timestamps disagree with the correlated production log")
+    matching = [event for event in touches if round_key(event) == round_key(row)]
+    if row["undoInput"] == "accessibility":
+        require(first == actual and row.get("undoActionClickReturned") is True and not matching,
+                "accessibility input must be the single recorded attempt")
+        return
+    require(row["undoInput"] == "touch" and row.get("undoActionClickReturned") is False
+            and row.get("undoTouchElapsedMs") == actual and len(matching) == 1,
+            "expected one diagnostic trace for the supplemental touch")
+    touch = matching[0]
+    require(touch.get("firstAttemptElapsedMs") == first and
+            touch.get("firstActionClickReturned") is False and
+            touch.get("receiptVisible") is True and
+            touch.get("touchElapsedMs") == actual and
+            touch.get("touchDownAccepted") is True and touch.get("touchUpAccepted") is True,
+            "supplemental touch lacks a rejected click, live receipt, or a complete gesture")
+
+
 def show_metrics(rows):
     print("| Selected | Source | Metric | Raw values (ms) | Median (ms) |")
     print("|---|---|---|---|---|")
@@ -232,6 +263,7 @@ def verify(mode, size, directory, rounds, events, parse_problems):
     expects = ({(size, count, index): False for count in (1, 10) for index in (1, 2, 3)}
                if mode == "matrix" else {(100, 10, 1): False, (100, 10, 2): True})
     complete = {}
+    touches = [event for event in events if event["phase"] == "undo-input"]
     for row in rounds:
         key = round_key(row)
         try:
@@ -245,6 +277,7 @@ def verify(mode, size, directory, rounds, events, parse_problems):
                 if mode == "probe" and not expects[key]:
                     verify_probe_scroll(row)
                 row["production"] = verify_round(row, production, expects[key])
+                verify_undo_input(row, touches)
                 complete[key] = row
                 if row["valid"]:
                     verified.append(row)
@@ -260,7 +293,14 @@ def verify(mode, size, directory, rounds, events, parse_problems):
               f"{attempt.get('invalidReason') or attempt.get('reason', '')}")
     if not problems and not parse_problems and mode == "matrix":
         print()
-        show_metrics(verified)
+        show_metrics([row for row in verified if row.get("undoInput") != "touch"])
+    for row in verified:
+        if row.get("undoInput") == "touch":
+            gap = row["undoTouchElapsedMs"] - row["undoFirstAttemptElapsedMs"]
+            print(f"- Supplemental touch {round_key(row)}: first click to touch {gap} ms, "
+                  f"touch to record removal {row['undoRecordRemovalMs']} ms, "
+                  f"touch to gallery query visible {row['undoGalleryQueryVisibleMs']} ms. "
+                  "Excluded from first-attempt medians.")
     return problems
 
 
@@ -304,7 +344,8 @@ def main():
         problems = verify(args.mode, args.size, args.directory, rounds, events, parse_problems)
         for row in rounds:
             row["includedInNewMedians"] = (
-                args.mode == "matrix" and not (problems or parse_problems) and row.get("valid") is True
+                args.mode == "matrix" and not (problems or parse_problems) and
+                row.get("valid") is True and row.get("undoInput") != "touch"
             )
     write_jsonl(output / "report-input.jsonl", rounds)
     for problem in parse_problems + problems:

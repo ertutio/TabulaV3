@@ -11,6 +11,8 @@ import android.graphics.Rect
 import android.net.Uri
 import android.provider.MediaStore
 import android.util.Xml
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -160,8 +162,7 @@ class IntentSubmitUndoBenchmarkTest {
         error("waitForTextContaining timeout: $fragment （屏幕：${screenTexts()}）")
     }
 
-    private fun find(target: String): AccessibilityNodeInfo? {
-        val root = ins.uiAutomation.rootInActiveWindow ?: return null
+    private fun findLabel(root: AccessibilityNodeInfo, target: String): AccessibilityNodeInfo? {
         var hit: AccessibilityNodeInfo? = null
         fun walk(n: AccessibilityNodeInfo?, depth: Int) {
             if (n == null || hit != null || depth > 30) return
@@ -171,6 +172,12 @@ class IntentSubmitUndoBenchmarkTest {
             for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
         }
         walk(root, 0)
+        return hit
+    }
+
+    private fun find(target: String): AccessibilityNodeInfo? {
+        val root = ins.uiAutomation.rootInActiveWindow ?: return null
+        val hit = findLabel(root, target)
         var node = hit
         var hops = 0
         while (node != null && hops < 5) {
@@ -511,6 +518,71 @@ class IntentSubmitUndoBenchmarkTest {
         }
     }
 
+    private fun touchFreshUndo(first: AccessibilityNodeInfo, result: JSONObject, firstAt: Long): Long {
+        val automation = ins.uiAutomation
+        val receipt = "已移入回收站 ${result.getInt("selectedCount")} 张"
+        val trace = JSONObject().put("phase", "undo-input")
+            .put("librarySize", result.getInt("librarySize"))
+            .put("select", result.getInt("select")).put("round", result.getInt("round"))
+            .put("firstAttemptElapsedMs", firstAt).put("firstActionClickReturned", false)
+            .put("firstNodeText", first.text?.toString().orEmpty())
+            .put("firstLabelText", findLabel(first, "撤销")?.text?.toString().orEmpty())
+            .put("firstClickableAncestor", describeNode(first))
+            .put("expectedReceipt", receipt)
+        try {
+            automation.clearCache()
+            val root = automation.rootInActiveWindow
+            val label = root?.let { findLabel(it, "撤销") }
+            val notice = root?.let { findLabel(it, receipt) }
+            trace.put("freshTreeElapsedMs", mono())
+                .put("freshWindowId", root?.windowId ?: -1)
+                .put("firstWindowId", first.windowId)
+                .put("receiptVisible", notice?.isVisibleToUser == true)
+                .put("freshNodeText", label?.text?.toString().orEmpty())
+                .put("freshNode", label?.let(::describeNode) ?: JSONObject.NULL)
+            check(root != null && root.packageName == ctx.packageName &&
+                root.windowId == first.windowId && notice?.isVisibleToUser == true &&
+                label?.isVisibleToUser == true && label.isEnabled) {
+                "撤销提示或按钮已从当前窗口消失"
+            }
+            val button = requireNotNull(generateSequence(label) { it.parent }.firstOrNull {
+                it.isVisibleToUser && it.isEnabled && it.isClickable && it.windowId == first.windowId
+            }) { "新界面树未找到可点击的撤销按钮" }
+            val bounds = Rect().also(button::getBoundsInScreen)
+            val display = ctx.resources.displayMetrics
+            val screen = Rect(0, 0, display.widthPixels, display.heightPixels)
+            trace.put("freshClickableAncestor", describeNode(button))
+                .put("screenBounds", screen.toShortString())
+            check(!bounds.isEmpty && screen.contains(bounds)) { "新撤销按钮屏幕边界无效" }
+
+            val x = bounds.exactCenterX()
+            val y = bounds.exactCenterY()
+            val downTime = now()
+            fun inject(action: Int): Boolean {
+                val event = MotionEvent.obtain(downTime, now(), action, x, y, 0)
+                event.source = InputDevice.SOURCE_TOUCHSCREEN
+                return try {
+                    automation.injectInputEvent(event, true)
+                } finally {
+                    event.recycle()
+                }
+            }
+
+            val touchAt = mono()
+            result.put("undoInput", "touch").put("undoTouchElapsedMs", touchAt)
+            trace.put("touchElapsedMs", touchAt).put("x", x.toDouble()).put("y", y.toDouble())
+            val down = inject(MotionEvent.ACTION_DOWN)
+            trace.put("touchDownAccepted", down)
+            check(down) { "新撤销按钮触摸按下未被注入" }
+            val up = inject(MotionEvent.ACTION_UP)
+            trace.put("touchUpAccepted", up).put("touchFinishedElapsedMs", mono())
+            check(up) { "新撤销按钮触摸抬起未被注入" }
+            return touchAt
+        } finally {
+            log(trace)
+        }
+    }
+
     private fun measureRound(
         result: JSONObject,
         names: List<String>,
@@ -578,9 +650,12 @@ class IntentSubmitUndoBenchmarkTest {
         val undo = requireNotNull(awaitValue(2500) {
             if (screenTexts().any { it == "正在移入回收站…" }) null else actionable("撤销")
         }) { "撤销按钮不可点击" }
-        val undoStart = mono()
+        val firstUndoAttempt = mono()
+        val accepted = undo.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        result.put("undoFirstAttemptElapsedMs", firstUndoAttempt).put("undoActionClickReturned", accepted)
+            .put("undoInput", "accessibility")
+        val undoStart = if (accepted) firstUndoAttempt else touchFreshUndo(undo, result, firstUndoAttempt)
         result.put("undoStartElapsedMs", undoStart)
-        expect(undo.performAction(AccessibilityNodeInfo.ACTION_CLICK), "撤销按钮拒绝点击")
         val after = requireNotNull(awaitValue(60000) {
             records().map { it.mediaIdentityKey() }.toSet().takeIf { keys -> keys.intersect(addedKeys).isEmpty() }
         }) { "撤销后仍有本轮回收站记录" }
@@ -608,6 +683,15 @@ class IntentSubmitUndoBenchmarkTest {
             it.optString("phase") == phase && it.optLong("atElapsedMs") in start..until
         }) { "缺少可唯一对应本轮的生产记录：$phase" }
         val submitWrite = operation("submit-bin-write", submitStart, undoStart)
+        val inCall = operation("undo-in-call", firstUndoAttempt, end)
+        val observedInCall = inCall.getLong("atElapsedMs")
+        // The existing log is emitted after these spans. It provides an upper bound,
+        // not the exact production callback start.
+        val startLatest = observedInCall - inCall.getLong("verifyDeletionStateMs") -
+            inCall.getLong("restoreVisibilityQueryMs").coerceAtLeast(0L)
+        result.put("undoProductionObservedElapsedMs", observedInCall)
+            .put("undoProductionStartLatestElapsedMs", startLatest)
+        expect(startLatest >= undoStart, "生产撤销证据早于记录的实际输入")
         val removal = operation("undo-record-removal", undoStart, end)
         result.put("submitBinWriteMs", submitWrite.getLong("atElapsedMs") - submitStart)
             .put("undoRecordRemovalMs", removal.getLong("atElapsedMs") - undoStart)
@@ -619,7 +703,7 @@ class IntentSubmitUndoBenchmarkTest {
             result.put("rebuildAfter${suffix}Ms", evidence?.get(2)?.toLong() ?: -1L)
                 .put("rebuildAfter${suffix}Attempts", evidence?.get(3)?.toInt() ?: -1)
         }
-        recordRebuild("Submit", submitWrite.getLong("atElapsedMs"), undoStart)
+        recordRebuild("Submit", submitWrite.getLong("atElapsedMs"), firstUndoAttempt)
         recordRebuild("Undo", removal.getLong("atElapsedMs"), end)
         fun keys(field: String): Set<String> {
             val values = removal.getJSONArray(field)
