@@ -78,7 +78,9 @@ class IntentBatchAnalyzer(
         val assistRequestCount: Int,
         val elapsedMillis: Long,
         /** 结果是否已过期（代际不符）。为 true 时调用方不得应用它。 */
-        val stale: Boolean = false
+        val stale: Boolean = false,
+        /** Checked candidates in scan order, including rows outside the display limit. */
+        val checkedCandidates: List<IntentCandidate> = emptyList()
     )
 
     /**
@@ -98,14 +100,20 @@ class IntentBatchAnalyzer(
         timeZone: TimeZone = TimeZone.getDefault(),
         startedGeneration: Int = batchGeneration(),
         onTimings: ((IntentBatchTimings) -> Unit)? = null,
+        maxOcrAttempts: Int? = null,
+        previouslyChecked: List<IntentCandidate> = emptyList(),
+        cacheReader: ((String, String, String, String, Long) -> IntentVerdict?)? = null,
         onProgress: (suspend (IntentBatchProgress) -> Unit)? = null
     ): Analysis = withContext(Dispatchers.Default) {
         val startedAt = System.currentTimeMillis()
         val assistEnabled = allowTextAssist && textAssist?.isEnabled == true
         val assistTag = if (assistEnabled) "$assistCachePrefix-on" else "$assistCachePrefix-off"
 
+        require(maxOcrAttempts == null || (maxOcrAttempts > 0 && !assistEnabled))
+        require(previouslyChecked.size <= images.size)
+        val readCache = cacheReader ?: cache::read
         val inputs = mutableListOf<IntentCandidateInput>()
-        val cacheableFingerprints = arrayOfNulls<String>(images.size)
+        val cacheableFingerprints = mutableMapOf<Int, String>()
         var cachedCount = 0
         var ocrCount = 0
         var assistCount = 0
@@ -151,15 +159,16 @@ class IntentBatchAnalyzer(
             }
         }
 
-        publishChecked(0)
-        for ((index, image) in images.withIndex()) {
+        publishChecked(previouslyChecked.size)
+        for (index in previouslyChecked.size until images.size) {
+            val image = images[index]
             ensureActive()
             if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
             val identity = IntentBatchBuilder.cleanupIdentity(image)
             val fingerprint = IntentVerdictCache.mediaFingerprint(
                 image.volumeName, image.id, image.size, image.dateModified
             )
-            val cached = cache.read(identity, fingerprint, recognizer.engineId, assistTag, nowMillis)
+            val cached = readCache(identity, fingerprint, recognizer.engineId, assistTag, nowMillis)
             if (cached != null) {
                 cachedCount++
                 inputs += IntentCandidateInput(
@@ -172,6 +181,7 @@ class IntentBatchAnalyzer(
                 publishChecked(index + 1)
                 continue
             }
+            if (maxOcrAttempts != null && ocrCount == maxOcrAttempts) break
             val ocr = runCatching { recognizeOne(image, timings) }.getOrElse { error ->
                 if (error is CancellationException) throw error
                 OcrResult.Failed(error.javaClass.simpleName)
@@ -179,7 +189,7 @@ class IntentBatchAnalyzer(
             ocrCount++
             // Retention is batch context, and its protective override isn't part of the cache key.
             if ((ocr is OcrResult.Success || ocr == OcrResult.Empty) && identity !in retainedIdentityKeys) {
-                cacheableFingerprints[index] = fingerprint
+                cacheableFingerprints[inputs.size] = fingerprint
             }
             val (lines, confidence) = when (ocr) {
                 is OcrResult.Success -> ocr.lines to ocr.meanConfidence
@@ -222,7 +232,8 @@ class IntentBatchAnalyzer(
             null
         }
         val refined = IntentBatchBuilder.refineWithAssist(classified, countingAssist)
-        val batch = IntentBatchBuilder.assemble(refined, batchLimit)
+        val checkedCandidates = previouslyChecked + refined.map { it.toCandidate() }
+        val batch = IntentBatchBuilder.assembleCandidates(checkedCandidates, batchLimit)
         val elapsed = System.currentTimeMillis() - startedAt
 
         // 代际已变（用户换批/关开关/离开页面）：本次结果整体作废，
@@ -230,7 +241,7 @@ class IntentBatchAnalyzer(
         ensureActive()
         if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
 
-        val cacheWriteStart = timings?.takeIf { cacheableFingerprints.any { fingerprint -> fingerprint != null } }
+        val cacheWriteStart = timings?.takeIf { cacheableFingerprints.isNotEmpty() }
             ?.let { System.nanoTime() }
         // Refinement preserves input order. Assembly truncates some rows for display.
         val writes = refined.mapIndexedNotNull { index, item ->
@@ -258,7 +269,8 @@ class IntentBatchAnalyzer(
             usedCacheCount = cachedCount,
             ocrAttemptCount = ocrCount,
             assistRequestCount = assistCount,
-            elapsedMillis = elapsed
+            elapsedMillis = elapsed,
+            checkedCandidates = checkedCandidates
         )
     }
 

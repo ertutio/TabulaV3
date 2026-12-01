@@ -12,6 +12,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.tabula.v3.data.intent.IntentVerdictCache
 import java.io.File
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -21,15 +22,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * #105 大批量夹具上的**实际入口**首张结果可操作时间：暂存清理 → 凑一批，
- * 96 张（与 `IntentLargeBatchOcrBenchmarkTest` 同一份 perf_large_manifest 夹具）。
- *
- * 与 12 张版 `IntentBatchPageFlowTest.measuresTimeToFirstUsableBatchFromCleanup` 的分工：
- * 那条钉入口链路行为；本条把候选放大到 96 张，**同时记录两个时钟**：
- * - `pageElapsedMs`：发出入口点击前 → 同一快照可见识别状态和首个可操作候选。
- * - `analyzerMs`：同一轮分析结果的调试计时记录。
- *
- * 硬断言：冷轮零命中、暖轮复用缓存、两次的识别+命中数覆盖 96 张。
+ * The #112 96-photo fixture suite driven through 暂存清理 → 凑一批 on both revisions.
+ * An enabled fixture checkbox gives time to first usable result. Completion is the final OCR
+ * status (and 全部检查完成 on the segmented revision). Each new visible, enabled 继续扫描 action
+ * is clicked once on detection, without an artificial delay between segments.
  */
 @RunWith(AndroidJUnit4::class)
 class IntentLargeBatchEntryUiTest {
@@ -186,29 +182,51 @@ class IntentLargeBatchEntryUiTest {
         return false
     }
 
-    private data class ReadyBatch(val status: String, val candidate: String)
+    private data class BatchSnapshot(
+        val status: String?,
+        val candidate: String?,
+        val checked: Int?,
+        val total: Int?,
+        val complete: Boolean,
+        val continueButton: AccessibilityNodeInfo?
+    )
 
-    private fun readyBatch(names: Set<String>): ReadyBatch? {
+    private fun batchSnapshot(names: Set<String>): BatchSnapshot? {
         val root = ins.uiAutomation.rootInActiveWindow ?: return null
         if (root.packageName?.toString() != ctx.packageName) return null
         var status: String? = null
         var candidate: String? = null
+        var progress: MatchResult? = null
+        var complete = false
+        var continueButton: AccessibilityNodeInfo? = null
+        val progressPattern = Regex("已检查 (\\d+) / (\\d+) 张")
 
         fun scan(node: AccessibilityNodeInfo?, insideCandidate: Boolean) {
             if (node == null || !node.isVisibleToUser) return
             val label = node.text?.toString()
             if (label?.startsWith("本地识别") == true) status = label
-            // The staged list and Deck may also expose the same filenames.
-            // The batch row is an enabled, actionable checkbox.
-            val action = node.isEnabled && node.isCheckable && node.isClickable &&
+            if (label != null) progressPattern.find(label)?.let { progress = it }
+            if (label == "全部检查完成") complete = true
+            if (label == "继续扫描") {
+                val button = generateSequence(node) { it.parent }.take(5).firstOrNull {
+                    it.isVisibleToUser && it.isEnabled && it.isClickable &&
+                        it.actionList.any { action -> action.id == AccessibilityNodeInfo.ACTION_CLICK }
+                }
+                if (button != null) continueButton = button
+            }
+            // The staged list and Deck may expose the same filenames.
+            val actionable = node.isEnabled && node.isCheckable && node.isClickable &&
                 node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
-            val inRow = insideCandidate || action
+            val inRow = insideCandidate || actionable
             val name = node.contentDescription?.toString()
             if (inRow && candidate == null && name in names) candidate = name
             for (index in 0 until node.childCount) scan(node.getChild(index), inRow)
         }
         scan(root, false)
-        return ReadyBatch(status ?: return null, candidate ?: return null)
+        return BatchSnapshot(
+            status, candidate, progress?.groupValues?.get(1)?.toInt(),
+            progress?.groupValues?.get(2)?.toInt(), complete, continueButton
+        )
     }
 
     private fun awaitEntryTarget(): Rect? {
@@ -232,20 +250,42 @@ class IntentLargeBatchEntryUiTest {
         error("凑一批（$pass）：$reason，屏幕：${screenTexts()}")
     }
 
-    private fun analyzerDuration(started: Long, readyAt: Long, attempts: Int, hits: Int): Long {
-        val record = Regex("finished=(\\d+) analyzerMs=(\\d+) attempts=(\\d+) hits=(\\d+)")
-        val records = shell("logcat -d --pid=${android.os.Process.myPid()} -s IntentBatchBenchmark:I")
+    private data class AnalysisSegment(
+        val analyzerMs: Long,
+        val attempts: Int,
+        val hits: Int,
+        val decoded: Int,
+        val decodeNanos: Long,
+        val recognitionNanos: Long,
+        val checked: Int?,
+        val total: Int?
+    )
+
+    private fun analysisSegments(started: Long, readyAt: Long): List<AnalysisSegment> {
+        val pattern = Regex(
+            "finished=(\\d+) analyzerMs=(\\d+) attempts=(\\d+) hits=(\\d+) " +
+                "decoded=(\\d+) decodeNanos=(\\d+) recognitionNanos=(\\d+)" +
+                "(?: checked=(\\d+) total=(\\d+))?"
+        )
+        return shell("logcat -d --pid=${android.os.Process.myPid()} -s IntentBatchBenchmark:I")
             .lineSequence()
-            .mapNotNull(record::find)
-            .filter {
-                val (_, _, recordedAttempts, recordedHits) = it.destructured
-                it.groupValues[1].toLong() in started..readyAt &&
-                    recordedAttempts.toInt() == attempts && recordedHits.toInt() == hits
+            .mapNotNull(pattern::find)
+            .filter { it.groupValues[1].toLong() in started..readyAt }
+            .map {
+                val fields = it.groupValues
+                AnalysisSegment(
+                    fields[2].toLong(), fields[3].toInt(), fields[4].toInt(), fields[5].toInt(),
+                    fields[6].toLong(), fields[7].toLong(), fields[8].toIntOrNull(), fields[9].toIntOrNull()
+                )
             }
             .toList()
-        check(records.size == 1) { "本轮分析完成记录应有一条，实际 ${records.size} 条" }
-        return records.single().groupValues[2].toLong()
     }
+
+    private fun peakResidentKiB(): Long =
+        Regex("(?m)^VmHWM:\\s+(\\d+)\\s+kB$")
+            .find(File("/proc/self/status").readText())
+            ?.groupValues?.get(1)?.toLong()
+            ?: error("VmHWM missing from /proc/self/status")
 
     private fun startApp() {
         val intent = android.content.Intent(ctx, MainActivity::class.java)
@@ -274,7 +314,9 @@ class IntentLargeBatchEntryUiTest {
     fun measuresFirstUsableBatchOn96Fixtures() {
         val manifest = loadManifestNames()
         assertEquals(96, manifest.size)
-        val path = "DCIM/LargeEntry-Bench/"
+        val sample = InstrumentationRegistry.getArguments().getString("intentScanSample") ?: "standalone"
+        require(sample.matches(Regex("[A-Za-z0-9-]+"))) { "Invalid sample id: $sample" }
+        val path = "DCIM/LargeEntry-Bench-$sample/"
         val names = manifest.map { it.file }.toSet()
         // 先清掉上一次运行可能残留的同名夹具
         inserted.forEach { runCatching { ctx.contentResolver.delete(it, null, null) } }
@@ -308,10 +350,13 @@ class IntentLargeBatchEntryUiTest {
         startApp()
         openStagedCleanupCandidates()
 
+        val mode = InstrumentationRegistry.getArguments().getString("intentScanMode") ?: "segmented"
+        require(mode == "legacy" || mode == "segmented") { "Invalid scan mode: $mode" }
         for (pass in listOf("cold", "warm")) {
             val target = awaitEntryTarget() ?: recordInvalidEntry(pass, "entry-target-not-found")
-            if (readyBatch(names) != null) recordInvalidEntry(pass, "result-visible-before-click")
+            if (batchSnapshot(names)?.status != null) recordInvalidEntry(pass, "result-visible-before-click")
             val tap = "input tap ${target.centerX()} ${target.centerY()}"
+            val peakBefore = peakResidentKiB()
             val started = SystemClock.elapsedRealtime()
             // Dispatch once. A late action may have already started a cold analysis.
             try {
@@ -320,30 +365,79 @@ class IntentLargeBatchEntryUiTest {
                 recordInvalidEntry(pass, "tap-dispatch-failed: ${failure.javaClass.simpleName}", started)
             }
             val deadline = started + 240_000L
-            var ready: ReadyBatch? = null
+            var firstCandidate: String? = null
+            var firstReadyAt = 0L
+            var finalStatus: String? = null
+            var fullReadyAt = 0L
+            val continueClicks = linkedMapOf<Int, Long>()
             while (SystemClock.elapsedRealtime() < deadline) {
-                ready = readyBatch(names)
-                if (ready != null) break
+                val snapshot = batchSnapshot(names)
+                val observedAt = SystemClock.elapsedRealtime()
+                if (snapshot?.status != null) {
+                    if (firstCandidate == null && snapshot.candidate != null) {
+                        firstCandidate = snapshot.candidate
+                        firstReadyAt = observedAt
+                    }
+                    if (mode == "legacy" || snapshot.complete) {
+                        finalStatus = snapshot.status
+                        fullReadyAt = observedAt
+                        break
+                    }
+                    val checked = snapshot.checked
+                    if (snapshot.continueButton != null && checked != null &&
+                        snapshot.total == manifest.size && checked in 1 until manifest.size &&
+                        checked !in continueClicks
+                    ) {
+                        continueClicks[checked] = SystemClock.elapsedRealtime() - started
+                        if (!snapshot.continueButton.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                            recordInvalidEntry(pass, "continue-click-failed-at-$checked", started)
+                        }
+                    }
+                }
                 SystemClock.sleep(50)
             }
-            val readyAt = SystemClock.elapsedRealtime()
-            val pageElapsedMs = readyAt - started
-            val result = ready ?: recordInvalidEntry(pass, "result-not-ready-after-single-tap", started)
-            val ocrStatus = result.status
+            val result = firstCandidate ?: recordInvalidEntry(pass, "no-actionable-fixture", started)
+            val ocrStatus = finalStatus ?: recordInvalidEntry(pass, "scan-not-complete", started)
             val attempts = checkNotNull(
                 Regex("本地识别 (\\d+) 张").find(ocrStatus)
             ).groupValues[1].toInt()
             val hits = Regex("复用缓存 (\\d+) 张").find(ocrStatus)?.groupValues?.get(1)?.toInt() ?: 0
-            val analyzerMs = analyzerDuration(started, readyAt, attempts, hits)
-            assertEquals(96, attempts + hits)
-            if (pass == "cold") assertEquals(0, hits) else assertTrue("暖轮必须复用缓存", hits > 0)
+            val peakAfter = peakResidentKiB()
+            val segments = analysisSegments(started, fullReadyAt)
+            if (segments.size != continueClicks.size + 1 ||
+                segments.sumOf { it.attempts } != attempts || segments.sumOf { it.hits } != hits
+            ) {
+                recordInvalidEntry(pass, "analysis-log-disagrees-with-ui: $segments", started)
+            }
+            if (mode == "segmented" &&
+                (segments.map { it.checked } != continueClicks.keys.toList() + manifest.size ||
+                    segments.any { it.total != manifest.size })
+            ) {
+                recordInvalidEntry(pass, "analysis-log-disagrees-with-checked-counts: $segments", started)
+            }
+            assertEquals(manifest.size, attempts + hits)
+            if (pass == "cold") {
+                assertEquals(0, hits)
+                if (mode == "segmented") assertTrue("冷轮必须点击继续扫描", continueClicks.isNotEmpty())
+            } else {
+                assertTrue("暖轮必须复用缓存", hits > 0)
+            }
             println("[ocr-large-ui-benchmark] " + JSONObject()
-                .put("phase", "measure").put("cacheState", pass)
-                .put("candidateCount", 96).put("firstCandidate", result.candidate)
+                .put("phase", "measure").put("cacheState", pass).put("mode", mode)
+                .put("candidateCount", manifest.size).put("firstCandidate", result)
                 .put("textAssist", false)
-                .put("pageElapsedMs", pageElapsedMs)
-                .put("analyzerMs", analyzerMs)
+                .put("pageElapsedMs", firstReadyAt - started)
+                .put("fullScanMs", fullReadyAt - started)
+                .put("analyzerMs", segments.sumOf { it.analyzerMs })
+                .put("decodeMs", segments.sumOf { it.decodeNanos } / 1_000_000.0)
+                .put("nativeRecognitionMs", segments.sumOf { it.recognitionNanos } / 1_000_000.0)
+                .put("decodedCount", segments.sumOf { it.decoded })
                 .put("ocrAttempts", attempts).put("cacheHits", hits)
+                .put("processPeakBeforeClickKiB", peakBefore)
+                .put("processPeakAtCompletionKiB", peakAfter)
+                .put("continueClicks", JSONArray(continueClicks.map { (checked, elapsed) ->
+                    JSONObject().put("checked", checked).put("elapsedMs", elapsed)
+                }))
                 .put("ocrStatus", ocrStatus))
             if (pass == "cold") {
                 // 返回凑一批入口（候选页），暖轮重进；退回判据 = 入口行重新可见

@@ -1,9 +1,11 @@
 package com.tabula.v3
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
+import android.util.Base64
 import android.util.Log
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -12,7 +14,10 @@ import com.tabula.v3.data.preferences.AppPreferences
 import com.tabula.v3.data.preferences.SwipeStyle
 import com.tabula.v3.FullPartialFullStateContract.visibleDisplayNameList
 import com.tabula.v3.FullPartialFullStateContract.visibleDisplayNameListOrNull
+import com.tabula.v3.data.intent.IntentVerdictCache
+import com.tabula.v3.data.repository.RecycleBinManager
 import com.tabula.v3.permission.MediaPermissionPolicy
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -134,8 +139,15 @@ class B2MediaAccessRevisionDeviceTest {
 
     // ==================== 夹具契约（shell 身份，Pictures/B2MediaAccessRevisionFixtures/） ====================
 
-    private val FIXTURE_DIR = "Pictures/B2MediaAccessRevisionFixtures/"
-    private val FIXTURE_ABS_DIR = "/sdcard/Pictures/B2MediaAccessRevisionFixtures"
+    private val scenario = InstrumentationRegistry.getArguments().getString("b2MediaAccessScenario")
+    private val narrowPartialOcrScenario = scenario == "partial-ocr-narrowed"
+    private val partialOcrScenario = scenario == "partial-ocr" || narrowPartialOcrScenario
+    private val FIXTURE_DIR = if (partialOcrScenario) {
+        "DCIM/Screenshots/B2MediaAccessRevisionFixtures/"
+    } else {
+        "Pictures/B2MediaAccessRevisionFixtures/"
+    }
+    private val FIXTURE_ABS_DIR = "/sdcard/${FIXTURE_DIR.trimEnd('/')}"
 
     /** 命名夹具 7 张（语义名沿用 FPF 模型：哨兵 s1 不入集合断言集，仅存在性）。 */
     private val SENTINEL_NAME = "b2mr-s1.png"
@@ -294,10 +306,13 @@ class B2MediaAccessRevisionDeviceTest {
                 append("done 2>&1")
             }
         )
-        // 模板复制落盘（单脚本：模板 base64 解码 1 次 + cp 循环 + 逐文件 touch -t）
+        if (partialOcrScenario) writePartialOcrTemplate()
+        // 模板复制落盘（cp 循环 + 逐文件 touch -t）
         val writeScript = buildString {
-            append("mkdir -p $FIXTURE_ABS_DIR\n")
-            append("echo $PNG_BASE64 | base64 -d > $FIXTURE_ABS_DIR/.tpl.png\n")
+            if (!partialOcrScenario) {
+                append("mkdir -p $FIXTURE_ABS_DIR\n")
+                append("echo $PNG_BASE64 | base64 -d > $FIXTURE_ABS_DIR/.tpl.png\n")
+            }
             append("for n in ")
             names.forEach { append("$it ") }
             append("; do cp $FIXTURE_ABS_DIR/.tpl.png $FIXTURE_ABS_DIR/\$n; done\n")
@@ -344,6 +359,24 @@ class B2MediaAccessRevisionDeviceTest {
             "夹具 scan 入库失败（scan_file 批量 + 广播兜底均未产生行）：missing=$stillMissing"
         }
         Log.i(TAG, "fixtures injected: ${names.size} rows (shell identity, bulk channel)")
+    }
+
+    /** 复用设备 OCR 金标准样图。分块走 shell 文本通道，维持照片的 shell 所有权。 */
+    private fun writePartialOcrTemplate() {
+        val fixture = InstrumentationRegistry.getInstrumentation().context.assets
+            .open("intent_samples/hard-blurry-02.png").use { it.readBytes() }
+        val template = "$FIXTURE_ABS_DIR/.tpl.png"
+        ui.shellScript("mkdir -p $FIXTURE_ABS_DIR && : > $template")
+        val chunkSize = 1536
+        for (offset in fixture.indices step chunkSize) {
+            val length = minOf(chunkSize, fixture.size - offset)
+            val encoded = Base64.encodeToString(fixture, offset, length, Base64.NO_WRAP)
+            ui.shellScript("printf %s $encoded | base64 -d >> $template")
+        }
+        assertEquals(
+            "OCR 样图必须完整写入 shell 模板",
+            fixture.size.toString(), ui.shellScript("wc -c < $template").trim()
+        )
     }
 
     /** 目录整体删除 + 逐项核对行消失（幂等；返回仍残留行名单）。 */
@@ -440,6 +473,121 @@ class B2MediaAccessRevisionDeviceTest {
         error("Settings 前景未到达（顶栏入口点击后推荐模式/显示设置行均不可见）")
     }
 
+    /** 用户只给两张照片授权后，通过实际「暂存清理」入口运行本地 OCR。 */
+    private fun verifyPartialOcr(storeRows: Map<String, String>) {
+        val verdictCache = IntentVerdictCache(
+            ctx.getSharedPreferences("tabula_intent_verdicts", Context.MODE_PRIVATE)
+        )
+        verdictCache.clear()
+        openSettingsFromDeck()
+        assertTrue(
+            "已选定的截图来源必须打开暂存清理候选页",
+            ui.tapAnyScrollableToMarker(
+                candidates = listOf("暂存清理"),
+                verifyMarker = "换来源",
+                tag = "partial-ocr-staged-cleanup"
+            )
+        )
+        assertTrue(
+            "暂存清理候选页必须能打开凑一批",
+            ui.tapAnyScrollableToMarker(
+                candidates = listOf("按整理目的凑一批"),
+                verifyMarker = "只排序，处理由你确认",
+                tag = "partial-ocr-open-batch"
+            )
+        )
+        ui.waitFor("全部检查完成", timeoutMs = 60000)
+        ui.waitFor("本地识别 2 张")
+        ui.waitFor("候选 2 张")
+        B_NAMES.forEach { ui.waitFor(it) }
+
+        val root = ui.ins.uiAutomation.rootInActiveWindow
+        val unselected = storeRows.keys - B_NAMES.toSet()
+        assertTrue("授权外照片不得显示在 OCR 页", unselected.none { ui.find(root, it) != null })
+        assertTrue("两个授权项检查完后不得继续扫描", ui.find(root, "继续扫描") == null)
+        assertEquals(
+            "冷缓存判定必须只写入用户选中的两张照片",
+            B_NAMES.map { "external_primary|${storeRows.getValue(it)}" }.toSet(),
+            verdictCache.retainedIdentityKeys()
+        )
+        assertEquals(
+            "OCR 完成后图库权限必须仍为 PARTIAL",
+            MediaPermissionPolicy.MediaAccessLevel.PARTIAL,
+            MediaPermissionPolicy.mediaAccessLevel(Build.VERSION.SDK_INT) { permission ->
+                ctx.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+            }
+        )
+        awaitCollectionFace(B_NAMES.toSet(), timeoutMs = 15000, tag = "partial-ocr-still-B")
+        assertEquals("授权外照片必须仍在系统图库中", storeRows, shellStoreRows())
+        ui.dumpTree("partial-ocr-checked-two")
+        ui.saveScreenshot("partial-ocr-checked-two")
+        Log.i(TAG, "PARTIAL OCR verified: checked=2, selected=${B_NAMES.joinToString()}, unseen=${unselected.size}")
+        if (narrowPartialOcrScenario) verifyNarrowedPartialOcr(storeRows)
+    }
+
+    /** 真正修改系统部分授权后，从同一批次提交仍有权限且已选中的照片。 */
+    private fun verifyNarrowedPartialOcr(storeRows: Map<String, String>) {
+        val pid = appPid()
+        val recycleBin = RecycleBinManager.getInstance(ctx)
+        val originalIds = runBlocking { recycleBin.loadRecycleBin().map { it.id } }
+        assertTrue("独立验收的回收站初始应为空", originalIds.isEmpty())
+        B_NAMES.forEachIndexed { index, name ->
+            ui.clickNode(ui.waitFor(name), "partial-ocr-pick-${index + 1}")
+            ui.waitFor("已选 ${index + 1} 张")
+        }
+
+        ui.launchSettingsPhotosPage()
+        ui.tapWithNavigationVerify(
+            listOf("Permissions", "权限"),
+            goneMarkers = listOf("Force stop", "Storage & cache"),
+            tag = "partial-ocr-narrow-app-permissions",
+            verifyPkgs = ui.PERMISSIONS_PAGE_PKGS
+        )
+        assertTrue(
+            "系统照片权限页必须可达",
+            ui.tapAnyScrollableToMarker(
+                ui.SETTINGS_PHOTOS_ENTRY_CANDIDATES,
+                verifyMarker = "Allow limited access",
+                tag = "partial-ocr-narrow-photos-permission"
+            )
+        )
+        ui.tapSettingsSelectionGear()
+        // 网格顺序 [g3, b2, b1, g2, g1, n1, s1]，只保留 b1。
+        ui.driveCheckedCells(expected = setOf(2), tileColors = GRID_TILE_COLORS)
+        ui.confirmSelection()
+        awaitCollectionFace(setOf(B1_NAME), timeoutMs = 20000, tag = "partial-ocr-narrow-ground-truth")
+        ui.launch()
+        ui.waitFor("只排序，处理由你确认")
+        assertEquals("收窄授权后必须返回同进程的批次页", pid, appPid())
+        ui.waitFor("全部检查完成")
+        ui.waitFor("候选 1 张")
+        ui.waitFor("已选 1 张")
+        ui.waitFor(B1_NAME)
+        ui.waitFor("1 张已选照片已失效，已取消勾选：$B2_NAME")
+        assertTrue("失效照片不得作为可提交行出现", awaitDeadline("partial-ocr-lost-row") {
+            val nodes = mutableListOf<AccessibilityNodeInfo>()
+            ui.findAll(ui.ins.uiAutomation.rootInActiveWindow, B2_NAME, nodes)
+            nodes.none { it.contentDescription?.toString() == B2_NAME || it.text?.toString() == B2_NAME }
+        })
+        assertTrue("权限刷新不能自动提交", runBlocking { recycleBin.loadRecycleBin().isEmpty() })
+        ui.dumpTree("partial-ocr-narrowed-one")
+        ui.saveScreenshot("partial-ocr-narrowed-one")
+
+        ui.clickNode(ui.waitFor("移入回收站"), "partial-ocr-narrow-submit")
+        assertTrue("只可提交仍获授权的 b1", awaitDeadline("partial-ocr-narrow-bin") {
+            runBlocking { recycleBin.loadRecycleBin().map { it.id } } ==
+                listOf(storeRows.getValue(B1_NAME).toLong())
+        })
+        ui.waitFor("这些来源里没有候选")
+        assertTrue("批次为空时不应显示提交入口", awaitDeadline("partial-ocr-empty-submit") {
+            val nodes = mutableListOf<AccessibilityNodeInfo>()
+            ui.findAll(ui.ins.uiAutomation.rootInActiveWindow, "移入回收站", nodes)
+            nodes.none { it.text?.toString() == "移入回收站" }
+        })
+        assertEquals("提交只写回收站记录，不删除系统媒体", storeRows, shellStoreRows())
+        Log.i(TAG, "PARTIAL OCR narrowing verified: visible=1 submitted=1 removed=0")
+    }
+
     // ==================== 测试主体（单方法，probe OK(1) 精确门） ====================
 
     @Test
@@ -465,6 +613,10 @@ class B2MediaAccessRevisionDeviceTest {
             hasAcknowledgedDisclaimer = true
             swipeStyle = SwipeStyle.SHUFFLE
             batchSize = BATCH_SIZE_PREF
+            if (partialOcrScenario) {
+                stagedCleanupSourceKeys = setOf("external_primary|${FIXTURE_DIR.trimEnd('/').lowercase()}")
+                hasStagedCleanupSourceChoice = true
+            }
         }
         AppPreferences.getInstance(ctx).clearAllAlbumCleanupState()
 
@@ -513,6 +665,13 @@ class B2MediaAccessRevisionDeviceTest {
         val pid0 = android.os.Process.myPid()
         assertEquals("应用必须运行在 instrumentation 同进程（pidof 恒等）", pid0, appPid())
         Log.i(TAG, "step1 PARTIAL(B) established: visible={b1,b2}, deck rendered, pid=$pid0")
+
+        if (partialOcrScenario) {
+            verifyPartialOcr(storeAfterSeed)
+            val residual = cleanupAllFixtures()
+            assertTrue("部分授权 OCR 夹具必须全部删除：residual=$residual", residual.isEmpty())
+            return
+        }
 
         // ---- 步骤2：会话内注入 40 填充媒体 → store 47 行；应用可见仍恰={b1,b2}----
         injectFixturesBulk(

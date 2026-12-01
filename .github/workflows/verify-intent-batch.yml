@@ -8,17 +8,33 @@ on:
       - perf/ocr-large-batch-baseline
   workflow_dispatch:
     inputs:
+      run_recovery_only:
+        description: 'Run only the three background recovery page tests'
+        type: boolean
+        default: false
       run_large_batch:
         description: 'Run #105 large-batch OCR measurements (96 + 410 fixtures); default off'
         required: false
         default: 'false'
+      run_paired_96:
+        description: 'Compare #112 and segmented scan on one emulator (96 fixtures, A→B then B→A)'
+        type: boolean
+        default: false
+      run_partial_ocr:
+        description: 'Also verify selected-photo OCR, narrowed access and multi-volume selection on a fresh API 36 emulator'
+        type: boolean
+        default: false
+
+env:
+  INTENT_SCAN_BASELINE: 50fc818d33612defd89855957a49f77fd31552d4
+  RUN_PAIRED_96: ${{ github.event.inputs.run_recovery_only != 'true' && github.event.inputs.run_paired_96 || 'false' }}
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: intent-batch-${{ github.ref }}-${{ github.event.inputs.run_large_batch == 'true' && 'large' || 'regular' }}
+  group: intent-batch-${{ github.ref }}-${{ github.event.inputs.run_large_batch == 'true' && 'large' || 'regular' }}-paired-${{ github.event.inputs.run_paired_96 || 'false' }}-partial-${{ github.event.inputs.run_partial_ocr || 'false' }}-recovery-${{ github.event.inputs.run_recovery_only || 'false' }}
   cancel-in-progress: true
 
 jobs:
@@ -37,6 +53,7 @@ jobs:
       - name: Install build SDK
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
       - name: Pre-fetch Robolectric android-all jars (offline mode)
+        if: github.event.inputs.run_recovery_only != 'true'
         run: |
           # Robolectric 在测试期按 @Config(sdk=...) 需要的 android-all jar 联网下载；
           # Maven Central 对 CI runner 会返回 429，下载失败会表现为**大量无关测试**
@@ -80,6 +97,7 @@ jobs:
           # 记录到 env 供下一步使用
           echo "ROBO_ANDROID_ALL_DIR=$DIR" >> "$GITHUB_ENV"
       - name: Unit regressions, app APK and instrumented APK
+        if: github.event.inputs.run_recovery_only != 'true'
         run: |
           # robolectric.offline + dependency.dir：测试期不联网，避免 429 造成批量假失败。
           # 这两个系统属性由 app/build.gradle.kts 从 ROBO_ANDROID_ALL_DIR 转发到测试 JVM。
@@ -87,9 +105,13 @@ jobs:
           # 必须用 android.testOptions 的 unitTests.all { systemProperty ... } 转发；
           # 这里通过环境变量 + build.gradle.kts 读取实现（见 app/build.gradle.kts）。
           export ROBO_ANDROID_ALL_DIR
-          bash ./gradlew --no-daemon --stacktrace \
+          bash tools/run-ci-gradle.sh --no-daemon --stacktrace \
             :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: Build recovery APKs
+        if: github.event.inputs.run_recovery_only == 'true'
+        run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:assembleDebug :app:assembleDebugAndroidTest
       - name: OCR selection evidence
+        if: github.event.inputs.run_recovery_only != 'true'
         run: |
           mkdir -p artifacts
           python3 - <<'PY' | tee artifacts/intent-unit-counts.txt
@@ -114,11 +136,59 @@ jobs:
               for so in r.iter('system-out'):
                   print(so.text or '')
           PY
+      - name: Check out the pinned #112 baseline
+        if: env.RUN_PAIRED_96 == 'true'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.INTENT_SCAN_BASELINE }}
+          persist-credentials: false
+          path: intent-baseline
+      - name: Build the baseline with the shared page benchmark
+        if: env.RUN_PAIRED_96 == 'true'
+        run: |
+          fixture_dir=app/src/test/resources/intent_samples
+          diff -qr "$fixture_dir" "intent-baseline/$fixture_dir"
+          harness=app/src/androidTest/java/com/tabula/v3/IntentLargeBatchEntryUiTest.kt
+          cp "$harness" "intent-baseline/$harness"
+          mkdir -p artifacts
+          sha256sum "$harness" "$fixture_dir/perf_large_manifest.json" > artifacts/paired-harness-sha256.txt
+          cd intent-baseline
+          # Attach the existing timing callback and extend the existing DEBUG log.
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("app/src/main/java/com/tabula/v3/MainActivity.kt")
+          source = path.read_text()
+          replacements = [
+              ("                val analysis = analyzer.analyze(",
+               "                var timings: com.tabula.v3.data.intent.IntentBatchTimings? = null\n"
+               "                val analysis = analyzer.analyze("),
+              ("                    startedGeneration = generationAtStart\n                ) { progress ->",
+               "                    startedGeneration = generationAtStart,\n"
+               "                    onTimings = { timings = it }\n"
+               "                ) { progress ->"),
+              ('                            "hits=${analysis.usedCacheCount}"',
+               '                            "hits=${analysis.usedCacheCount} " +\n'
+               '                            "decoded=${timings?.decodedSizes?.size ?: 0} " +\n'
+               '                            "decodeNanos=${timings?.decodeNanos ?: 0} " +\n'
+               '                            "recognitionNanos=${timings?.nativeRecognitionNanos ?: 0}"'),
+          ]
+          for before, after in replacements:
+              assert source.count(before) == 1, before
+              source = source.replace(before, after)
+          path.write_text(source)
+          PY
+          git diff -- app/src/main/java/com/tabula/v3/MainActivity.kt > ../artifacts/paired-baseline-timing.patch
+          bash ../tools/run-ci-gradle.sh --no-daemon --stacktrace :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Collect artifacts
         run: |
-          mkdir -p device-apks
+          mkdir -p device-apks artifacts
           cp app/build/outputs/apk/debug/app-debug.apk device-apks/
           cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk device-apks/
+          if [[ "$RUN_PAIRED_96" == true ]]; then
+            cp intent-baseline/app/build/outputs/apk/debug/app-debug.apk device-apks/app-baseline.apk
+            cp intent-baseline/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk device-apks/app-baseline-androidTest.apk
+          fi
           python3 - <<'PY' >> artifacts/apk-size.txt
           import os
           for name in ('app-debug.apk', 'app-debug-androidTest.apk'):
@@ -142,9 +212,9 @@ jobs:
   device:
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 70
+    timeout-minutes: ${{ github.event.inputs.run_paired_96 == 'true' && github.event.inputs.run_large_batch == 'true' && 100 || 70 }}
     env:
-      RUN_LARGE_BATCH: ${{ github.event.inputs.run_large_batch || 'false' }}
+      RUN_LARGE_BATCH: ${{ github.event.inputs.run_recovery_only != 'true' && github.event.inputs.run_large_batch || 'false' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -159,6 +229,7 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: Run intent sample OCR device test
+        if: github.event.inputs.run_recovery_only != 'true'
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: 36
@@ -198,7 +269,7 @@ jobs:
             adb logcat -d -s System.out > device-results/stdout-page.txt || true
             grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-page.txt > device-results/summary-page.txt || true
             cat device-results/summary-page.txt
-            # 11 条：实际入口的冷暖用时、进度、停止与迟到返回，以及入口、辅助默认关闭、订单截图不进推荐、
+            # 14 条：三段扫描期间的后台恢复、分段检查、上一段结果在继续检查时的可见性，以及实际入口的冷暖用时、进度、停止与迟到返回，以及入口、辅助默认关闭、订单截图不进推荐、
             # 真实交互提交→回收站→大图浮层恢复、三种「世界变了」不得提交、
             # 授权不随批次重建存活、Key 落盘
             #
@@ -211,7 +282,7 @@ jobs:
             # 现在定位改为「只取有可点祖先的列表行缩略图」，并轮询等到
             # 「已选 N 张」真的更新（a11y 快照比状态慢一拍），本机复跑
             # `OK (1 test)` 全链路通过。断言恢复为精确匹配。
-            grep -Fx 'OK (11 tests)' device-results/instrumentation-page.txt
+            grep -Fx 'OK (17 tests)' device-results/instrumentation-page.txt
             grep -F '[ocr-ui-benchmark] ' device-results/stdout-page.txt > device-results/ocr-ui-benchmark.txt
             test "$(wc -l < device-results/ocr-ui-benchmark.txt)" -eq 2
             # #105 大批量 OCR 基线（96 张夹具 + 410 张容量边界）：只在显式开启时跑。
@@ -233,6 +304,29 @@ jobs:
             test "${RUN_LARGE_BATCH:-}" = "true" && grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-large-ui.txt > device-results/summary-large-ui.txt || true
             test "${RUN_LARGE_BATCH:-}" = "true" && cat device-results/summary-large-ui.txt || true
             test "${RUN_LARGE_BATCH:-}" = "true" && grep -F '[ocr-large-ui-benchmark] ' device-results/stdout-large-ui.txt > device-results/ocr-large-ui-benchmark.txt || true
+            test "$RUN_PAIRED_96" != "true" || bash tools/run-intent-ocr-paired.sh
+      - name: Run recovery page regressions
+        if: github.event.inputs.run_recovery_only == 'true'
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 3072M
+          disk-size: 8G
+          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
+          disable-animations: true
+          script: |
+            mkdir -p device-results
+            adb install -r device-apks/app-debug.apk
+            adb install -r device-apks/app-debug-androidTest.apk
+            timeout 1500s adb shell am instrument -w -r -e class com.tabula.v3.IntentBatchPageFlowTest#assistResultReturnsToLocalTierAfterBackgroundResume,com.tabula.v3.IntentBatchPageFlowTest#backgroundResumeDuringThirdSegmentPreservesPublishedResults,com.tabula.v3.IntentBatchPageFlowTest#changedSecondSegmentSelectionIsNotRestoredAcrossBackgrounds com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-page.txt 2>&1 || true
+            cat device-results/instrumentation-page.txt
+            adb logcat -d -s System.out > device-results/stdout-page.txt
+            grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-page.txt > device-results/summary-page.txt
+            grep -Fx 'OK (3 tests)' device-results/instrumentation-page.txt
       - name: Verify large-batch results
         if: ${{ always() && env.RUN_LARGE_BATCH == 'true' }}
         run: |
@@ -276,6 +370,10 @@ jobs:
             cat device-results/summary-page.txt 2>/dev/null || echo "no page flow output"
             echo '```'
             echo ""
+            if [ "$RUN_PAIRED_96" = true ]; then
+              cat device-results/paired/summary.md 2>/dev/null || echo "Paired measurement unavailable (requires passing page regression)."
+              echo ""
+            fi
             echo "### OCR large batch (#105)"
             echo '```'
             cat device-results/ocr-large-benchmark.txt 2>/dev/null || echo "no large batch output"
@@ -286,4 +384,64 @@ jobs:
         with:
           name: IntentBatch-device-results
           path: device-results/
+          if-no-files-found: warn
+
+  partial-ocr:
+    if: github.event.inputs.run_recovery_only != 'true' && github.event.inputs.run_partial_ocr == 'true'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: IntentBatch-device-apks
+          path: device-apks/
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Verify multi-volume selection and the selected-photo OCR page
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 3072M
+          disk-size: 8G
+          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
+          disable-animations: true
+          script: |
+            mkdir -p device-results/partial-ocr
+            adb install device-apks/app-debug.apk
+            adb install device-apks/app-debug-androidTest.apk
+            adb logcat -c || true
+            adb shell content query --uri content://media/external/images/media --projection _id > device-results/partial-ocr/media-before.txt 2>&1
+            grep -Fx 'No result found.' device-results/partial-ocr/media-before.txt
+            adb logcat -c || true
+            timeout 480s adb shell am instrument -w -r -e allowSyntheticMediaProbe true -e b2MediaAccessScenario partial-ocr-narrowed -e class 'com.tabula.v3.B2MediaAccessRevisionDeviceTest#partialToFullUpgradeViaInSessionGrantRerunsScanAndConsumesFullPool' com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/partial-ocr/instrumentation.txt 2>&1 || echo "$?" > device-results/partial-ocr/instrumentation-exit.txt
+            adb logcat -d -v threadtime > device-results/partial-ocr/logcat.txt 2>&1 || true
+            adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/cloud-ui-failures device-results/partial-ocr/ui || true
+            cat device-results/partial-ocr/instrumentation.txt
+            grep -F 'B2MediaRevision' device-results/partial-ocr/logcat.txt > device-results/partial-ocr/evidence.txt || true
+            cat device-results/partial-ocr/evidence.txt
+            adb logcat -c || true
+            timeout 240s adb shell am instrument -w -r -e class com.tabula.v3.IntentBatchVolumeSelectionComposeTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/partial-ocr/instrumentation-volume.txt 2>&1 || echo "$?" > device-results/partial-ocr/instrumentation-volume-exit.txt
+            adb logcat -d -v threadtime > device-results/partial-ocr/logcat-volume.txt 2>&1 || true
+            cat device-results/partial-ocr/instrumentation-volume.txt
+            test ! -s device-results/partial-ocr/instrumentation-exit.txt
+            grep -Fx 'OK (1 test)' device-results/partial-ocr/instrumentation.txt
+            grep -F 'PARTIAL OCR verified: checked=2' device-results/partial-ocr/evidence.txt
+            grep -F 'PARTIAL OCR narrowing verified: visible=1 submitted=1 removed=0' device-results/partial-ocr/evidence.txt
+            test -s device-results/partial-ocr/ui/partial-selection-partial-ocr-checked-two.png
+            test -s device-results/partial-ocr/ui/partial-selection-partial-ocr-narrowed-one.png
+            test ! -s device-results/partial-ocr/instrumentation-volume-exit.txt
+            grep -Fx 'OK (1 test)' device-results/partial-ocr/instrumentation-volume.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: IntentBatch-partial-ocr-device-results
+          path: device-results/partial-ocr/
           if-no-files-found: warn
