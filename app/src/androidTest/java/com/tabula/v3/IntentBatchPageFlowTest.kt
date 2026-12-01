@@ -483,6 +483,25 @@ class IntentBatchPageFlowTest {
         error("没能进入凑一批页（屏幕：${screenTexts()}）")
     }
 
+    // Hold the already-issued request across the page action, then let a real engine
+    // return from the obsolete generation even though the analyzer was cancelled.
+    private suspend fun lateOfflineOcrResult(bitmap: Bitmap): OcrResult? {
+        if (InstrumentationRegistry.getArguments().getString("offlineOcrLateReturn") != "ppocr") return null
+        return kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+            val candidate = Class.forName("com.tabula.v3.data.intent.PpOcrV5ExperimentRecognizer")
+                .getConstructor(android.content.Context::class.java)
+                .newInstance(ctx.applicationContext) as com.tabula.v3.data.intent.TextRecognizer
+            try {
+                val result = candidate.recognize(bitmap)
+                check(result is OcrResult.Success) { "Late candidate call did not recognize fixture text: $result" }
+                println("[offline-ocr-quality] late native result returned: ${candidate.engineId}")
+                result
+            } finally {
+                candidate.close()
+            }
+        }
+    }
+
     @Test
     fun progressStopAndLateRecognitionAreVisibleThroughRealEntry() {
         val fixture = UUID.randomUUID().toString().take(8)
@@ -496,6 +515,7 @@ class IntentBatchPageFlowTest {
         prefs.hasStagedCleanupSourceChoice = true
         prefs.stagedCleanupSourceKeys = setOf("external_primary|${path.trimEnd('/').lowercase()}")
         val gates = List(2) { java.util.concurrent.CountDownLatch(1) }
+        val stoppedReturned = CountDownLatch(1)
         val calls = java.util.concurrent.atomic.AtomicInteger()
         val fake = object : com.tabula.v3.data.intent.TextRecognizer {
             override val isAvailable = true
@@ -503,7 +523,10 @@ class IntentBatchPageFlowTest {
             override suspend fun recognize(bitmap: Bitmap): com.tabula.v3.data.intent.OcrResult {
                 val index = calls.getAndIncrement()
                 if (index < gates.size) check(gates[index].await(180, java.util.concurrent.TimeUnit.SECONDS))
-                return com.tabula.v3.data.intent.OcrResult.Empty
+                if (index != 1) return OcrResult.Empty
+                val result = lateOfflineOcrResult(bitmap) ?: OcrResult.Empty
+                stoppedReturned.countDown()
+                return result
             }
             override fun close() = Unit
         }
@@ -522,6 +545,7 @@ class IntentBatchPageFlowTest {
             waitForTextContaining("已停止检查")
             waitForTextContaining("重新分析")
             gates[1].countDown()
+            assertTrue("已停止的识别必须实际返回", stoppedReturned.await(30, TimeUnit.SECONDS))
             android.os.SystemClock.sleep(1500)
             assertTrue("旧识别返回后仍应保持停止状态：${screenTexts()}", screenTexts().any { it.contains("已停止检查") })
             assertEquals("停止后不得启动第三张识别", 2, calls.get())
@@ -555,7 +579,9 @@ class IntentBatchPageFlowTest {
                 if (calls.getAndIncrement() == 0) {
                     entered.countDown()
                     check(release.await(180, java.util.concurrent.TimeUnit.SECONDS))
+                    val late = lateOfflineOcrResult(bitmap)
                     oldReturned.set(true)
+                    if (late != null) return late
                 }
                 return com.tabula.v3.data.intent.OcrResult.Empty
             }
@@ -623,7 +649,7 @@ class IntentBatchPageFlowTest {
             waitForAnalysisSettled()
             assertFalse("切换期间旧识别必须仍在等待", oldReturned.get())
             release.countDown()
-            val returnedDeadline = now() + 10000
+            val returnedDeadline = now() + 30000
             while (!oldReturned.get() && now() < returnedDeadline) android.os.SystemClock.sleep(50)
             assertTrue("旧识别必须实际返回", oldReturned.get())
             android.os.SystemClock.sleep(1500)
@@ -831,14 +857,15 @@ class IntentBatchPageFlowTest {
         val cache = IntentVerdictCache(
             ctx.getSharedPreferences("tabula_intent_verdicts", android.content.Context.MODE_PRIVATE)
         )
-        IntentTesseractFactory.override(segmentRecognizer(fixture) {
+        IntentTesseractFactory.override(segmentRecognizer(fixture) { bitmap ->
             when (calls.incrementAndGet()) {
                 24, 48, 50 -> expiredCoupon
                 49 -> {
                     entered.countDown()
                     check(release.await(90, TimeUnit.SECONDS))
+                    val late = lateOfflineOcrResult(bitmap)
                     returned.countDown()
-                    expiredCoupon
+                    late ?: expiredCoupon
                 }
                 else -> protectedOrder
             }
@@ -868,7 +895,7 @@ class IntentBatchPageFlowTest {
             assertEquals(published, images.keys.filter { intentListThumbNodes(it).isNotEmpty() }.toSet())
 
             release.countDown()
-            assertTrue("被取消的识别必须实际返回", returned.await(10, TimeUnit.SECONDS))
+            assertTrue("被取消的识别必须实际返回", returned.await(30, TimeUnit.SECONDS))
             android.os.SystemClock.sleep(600)
             assertEquals("迟到返回不得写第三段缓存", publishedCache, cache.retainedIdentityKeys())
             assertEquals("回前台不得重跑前两段或自动进入下一张", 49, calls.get())
@@ -1050,11 +1077,11 @@ class IntentBatchPageFlowTest {
         return images
     }
 
-    private fun segmentRecognizer(fixture: String, recognizeNext: () -> OcrResult): TextRecognizer =
+    private fun segmentRecognizer(fixture: String, recognizeNext: suspend (Bitmap) -> OcrResult): TextRecognizer =
         object : TextRecognizer {
             override val isAvailable = true
             override val engineId = "segments-device-$fixture"
-            override suspend fun recognize(bitmap: Bitmap): OcrResult = recognizeNext()
+            override suspend fun recognize(bitmap: Bitmap): OcrResult = recognizeNext(bitmap)
             override fun close() = Unit
         }
 

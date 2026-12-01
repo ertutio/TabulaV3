@@ -23,11 +23,18 @@ details = [
     for line in log.splitlines() if "OfflineOcrSegment" in line
 ]
 assert [int(segment["checked"]) for segment in details] == [24, 48, 72, 96], details
-expected_prefix = "tesseract4android-" if engine == "tesseract" else "ppocr"
+expected_prefix = "tesseract4android-" if engine == "tesseract" else "pp-ocrv5-"
 assert all(segment["engine"].lower().startswith(expected_prefix) for segment in details), details
 if engine == "tesseract":
     assert [int(segment["tessTotalInstances"]) for segment in details] == [1, 1, 1, 1], details
     assert sum(int(segment["tessInitFailures"]) for segment in details) == 0, details
     assert sum(int(segment["tessExtractionFailures"]) for segment in details) == 0, details
+if engine == "ppocr":
+    init_events = [
+        dict(re.findall(r"(\w+)=([^\s]+)", line))
+        for line in log.splitlines() if "PpOcrExperiment" in line and "event=initialize" in line
+    ]
+    assert len(init_events) == 1 and init_events[0]["result"] == "ready", init_events
+    sample["candidateInitialization"] = init_events[0]
 sample["engineSegments"] = details
 print(json.dumps(sample, indent=2, ensure_ascii=False))

@@ -11,7 +11,7 @@ on:
       offline_ocr_experiment:
         description: 'Run only the offline Chinese OCR experiment'
         type: choice
-        options: [off, baseline]
+        options: ['off', baseline, quality, paired]
         default: 'off'
       run_recovery_only:
         description: 'Run only the three background recovery page tests'

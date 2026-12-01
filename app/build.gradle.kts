@@ -107,7 +107,7 @@ android {
         if (offlineOcrExperiment == "ppocr") {
             getByName("debug") {
                 java.srcDir("src/ocrExperiment/java")
-                assets.srcDir(ppOcrExperimentAssets)
+                assets.srcDirs(ppOcrExperimentAssets, "src/ocrExperiment/assets")
             }
         }
         getByName("test").java.srcDir("src/sharedTest/java")
