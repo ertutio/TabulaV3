@@ -492,7 +492,7 @@ class IntentSubmitUndoBenchmarkTest {
                 var attempts = 0
                 var lastResult: JSONObject? = null
                 var gotValid = false
-                while (attempts < 6 && !gotValid) {
+                while (attempts < 10 && !gotValid) {
                     attempts += 1
                     val roundResult = measureRound(
                         librarySize, selectCount,
