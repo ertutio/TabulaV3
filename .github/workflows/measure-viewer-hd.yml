@@ -57,6 +57,8 @@ jobs:
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
           image='system-images;android-36;google_apis;x86_64'
           timeout -k 5s 180s "$sdk/sdkmanager" --install --channel=0 emulator platform-tools "$image"
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          test -x "$ANDROID_HOME/platform-tools/adb"
           mkdir -p "$ANDROID_AVD_HOME"
           avd="$ANDROID_AVD_HOME/test.avd"
           printf 'no\n' | "$sdk/avdmanager" create avd --force -n test --path "$avd" --package "$image" --device pixel_6
