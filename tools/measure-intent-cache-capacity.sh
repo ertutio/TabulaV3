@@ -11,7 +11,6 @@ runner=$target.test/androidx.test.runner.AndroidJUnitRunner
 test_class=com.tabula.v3.data.intent.IntentVerdictCacheDeviceCapacityTest
 sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?set ANDROID_HOME or ANDROID_SDK_ROOT}}"
 export PATH="$sdk/platform-tools:$PATH"
-"$sdk/emulator/emulator" -version > "$results/emulator-version.txt" 2>&1
 adb devices -l > "$results/adb-devices.txt"
 adb shell getprop ro.build.fingerprint > "$results/device-fingerprint.txt"
 adb install -r app/build/outputs/apk/debug/app-debug.apk
