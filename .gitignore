@@ -24,3 +24,13 @@ build/
 __pycache__/
 *.pyc
 .devtest/
+.art/
+.art2/
+.sm/
+.hist/
+.neg/
+.tsm/
+probe-in/
+local.properties
+.pr*.md
+.run2/

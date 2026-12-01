@@ -230,8 +230,21 @@ private data class IntentScan(
     val pendingSelections: Map<String, IntentSelectionSnapshot> = emptyMap(),
     val ocrAttempts: Int = 0,
     val cacheHits: Int = 0,
-    val elapsedMillis: Long = 0
+    val elapsedMillis: Long = 0,
+    val benchmarkCandidateDigest: String? = intentBenchmarkCandidateDigest(images)
 )
+
+private fun intentBenchmarkCandidateDigest(images: List<ImageFile>): String? {
+    if (!BuildConfig.DEBUG || MainActivity.intentVerdictCapacityForBenchmark == null) return null
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    images.forEach { image ->
+        val fingerprint = IntentVerdictCache.mediaFingerprint(
+            image.volumeName, image.id, image.size, image.dateModified
+        )
+        digest.update("$fingerprint|${image.dateAdded}\n".toByteArray(Charsets.UTF_8))
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}
 
 private fun intentIdentityOf(candidate: IntentCandidate): String =
     cleanupIdentityKey(candidate.image)
@@ -330,6 +343,12 @@ internal suspend fun loadAndApplyMediaSnapshot(
 
 class MainActivity : ComponentActivity() {
 
+    companion object {
+        /** Set before launching the activity from the paired Android benchmark. */
+        @Volatile
+        internal var intentVerdictCapacityForBenchmark: Int? = null
+    }
+
     private var hasPermission by mutableStateOf(false)
 
     // C4/T07：前台权限/快照刷新触发器——访问级别变化或带权限回前台时递增，
@@ -339,7 +358,10 @@ class MainActivity : ComponentActivity() {
     private var lastAccessLevel: MediaPermissionPolicy.MediaAccessLevel? = null
     private val intentBatchGeneration = java.util.concurrent.atomic.AtomicInteger()
     private val intentVerdictCache by lazy {
-        IntentVerdictCache(getSharedPreferences("tabula_intent_verdicts", MODE_PRIVATE))
+        val prefs = getSharedPreferences("tabula_intent_verdicts", MODE_PRIVATE)
+        val benchmarkCapacity = if (BuildConfig.DEBUG) intentVerdictCapacityForBenchmark else null
+        if (benchmarkCapacity == null) IntentVerdictCache(prefs)
+        else IntentVerdictCache(prefs, maxEntries = benchmarkCapacity)
     }
 
     private fun invalidateIntentGeneration() {
@@ -1327,6 +1349,9 @@ private fun TabulaApp(
                         IntentAssistService.OPENCODE_GO -> "assist-opencode-go"
                     }
                 )
+                val cachedBefore = scan.benchmarkCandidateDigest?.let {
+                    intentVerdictCache.retainedIdentityKeys()
+                }
                 var timings: IntentBatchTimings? = null
                 val analysis = analyzer.analyze(
                     images = scan.images,
@@ -1358,7 +1383,14 @@ private fun TabulaApp(
                             "analyzerMs=${analysis.elapsedMillis} attempts=${analysis.ocrAttemptCount} " +
                             "hits=${analysis.usedCacheCount} decoded=${timings?.decodedSizes?.size ?: 0} " +
                             "decodeNanos=${timings?.decodeNanos ?: 0} recognitionNanos=${timings?.nativeRecognitionNanos ?: 0} " +
-                            "checked=${analysis.checkedCandidates.size} total=${scan.images.size}"
+                            "checked=${analysis.checkedCandidates.size} total=${scan.images.size}" +
+                            (cachedBefore?.let {
+                                val cachedAfter = intentVerdictCache.retainedIdentityKeys()
+                                " cacheCapacity=${intentVerdictCache.maxEntries} assist=$allowAssist" +
+                                    " candidateDigest=${scan.benchmarkCandidateDigest}" +
+                                    " cachedBefore=${it.size} cachedAfter=${cachedAfter.size}" +
+                                    " cacheAdded=${(cachedAfter - it).size} cacheEvicted=${(it - cachedAfter).size}"
+                            } ?: "")
                     )
                 }
                 if (tessBefore != null) {
@@ -1526,8 +1558,10 @@ private fun TabulaApp(
             if (key in changedSavedTime) null else readCache(key, fingerprint, engine, assist, now)
         }
         // The analyzer resumes after the checked prefix. Unchecked photos follow fresh source order.
+        val resumedImages = checked.map { it.image } + fresh.filterNot { cleanupIdentityKey(it) in checkedKeys }
         intentScan = scan.copy(
-            images = checked.map { it.image } + fresh.filterNot { cleanupIdentityKey(it) in checkedKeys },
+            images = resumedImages,
+            benchmarkCandidateDigest = intentBenchmarkCandidateDigest(resumedImages),
             retainedKeys = stagedCleanupRetainedKeys,
             cacheReader = cacheReader,
             checked = checked,

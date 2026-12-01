@@ -26,6 +26,22 @@ android {
     namespace = "com.tabula.v3"
     compileSdk = 36
 
+    // #121 试产：按 ABI 的下载包体积评估。
+    //
+    // 只加一个可选开关，其余构建输入（代码、R8 规则、资源、OCR 模型、版本号、
+    // 签名配置）全部跟随主线，本文件不覆盖其中任何一项。
+    //
+    //   不传                    → 不写 abiFilters，产物是通用包（与主线一致）
+    //   -Ptabula.abiFilters=arm64-v8a → 只打 arm64-v8a
+    //
+    // 用 Gradle 属性而不是环境变量，避免与 TABULA_* 那组签名变量混淆。
+    val requestedAbiFilters: List<String>? = providers.gradleProperty("tabula.abiFilters")
+        .orNull
+        ?.split(',')
+        ?.map { it.trim() }
+        ?.filter { it.isNotEmpty() }
+        ?.takeIf { it.isNotEmpty() }
+
     defaultConfig {
         applicationId = "com.tabula.v3"
         minSdk = 31
@@ -36,6 +52,13 @@ android {
 
         buildConfigField("boolean", "OFFLINE_OCR_EXPERIMENT", "false")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        if (requestedAbiFilters != null) {
+            ndk {
+                abiFilters.clear()
+                abiFilters.addAll(requestedAbiFilters)
+            }
+        }
     }
 
     val releaseKeystore = System.getenv("TABULA_KEYSTORE_FILE")
