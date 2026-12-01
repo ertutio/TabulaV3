@@ -463,6 +463,17 @@ class IntentSubmitUndoBenchmarkTest {
         runBlocking { runCatching { RecycleBinManager.getInstance(ctx).clearRecycleBin() } }
         inserted.forEach { runCatching { ctx.contentResolver.delete(it, null, null) } }
         inserted.clear()
+        // MediaStore 行删除是异步生效的：上一规模 100 行若未落库移除，
+        // 本规模 staging 后 libraryRows = 100+1000=1100（实测 46668087727）。
+        // 等行数归零（或超时）再插入新夹具。
+        val drainedDeadline = now() + 120_000L
+        while (now() < drainedDeadline) {
+            if (libraryRows() == 0) break
+            android.os.SystemClock.sleep(1000)
+        }
+        if (libraryRows() != 0) {
+            error("上一规模夹具未从 MediaStore 移除：当前 ${libraryRows()} 行")
+        }
 
         val candidateUris = benchNames.mapIndexed { i, name ->
             // 日期交错：保证推荐排序确定且覆盖「超过 7 天」分组
