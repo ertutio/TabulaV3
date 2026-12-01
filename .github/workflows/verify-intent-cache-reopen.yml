@@ -1,0 +1,110 @@
+name: Verify intent verdict cache reopen cost
+
+on:
+  push:
+    branches:
+      # #105 关联项：缓存容量下的重开成本，只在本分支验
+      - perf/intent-cache-reopen-105
+  pull_request:
+    branches: [master]
+    paths:
+      - 'app/src/main/java/com/tabula/v3/data/intent/**'
+      - 'app/src/test/java/com/tabula/v3/data/intent/**'
+      - 'docs/evidence-2026-12-01/**'
+      - '.github/workflows/verify-intent-cache-reopen.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: intent-cache-reopen-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Install build SDK
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
+      - name: Pre-fetch Robolectric android-all jars
+        run: |
+          # 尽力执行：复用有效缓存 → 临时文件下载 → 校验后移入；
+          # 预取失败只告警，不阻断 Gradle（真正的失败判定留给测试）。
+          bash tools/prefetch-robolectric-jar.sh
+
+      - name: Unit regressions
+        run: bash ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest
+
+      - name: Collect cache reopen measurements
+        if: always()
+        run: |
+          mkdir -p artifacts
+          python3 - <<'PY' | tee artifacts/test-counts.txt
+          import glob, xml.etree.ElementTree as ET
+          files = sorted(glob.glob('app/build/test-results/testDebugUnitTest/*.xml'))
+          t = f = e = s = 0
+          for p in files:
+              r = ET.parse(p).getroot()
+              t += int(r.get('tests', 0)); f += int(r.get('failures', 0))
+              e += int(r.get('errors', 0)); s += int(r.get('skipped', 0))
+          print(f"classes={len(files)} tests={t} failures={f} errors={e} skipped={s}")
+          PY
+          # 每轮一行 JSON，来自 IntentVerdictCacheReopenTest 的 system-out，不是手抄。
+          # XML 里这行包在 `<system-out><![CDATA[` 里，两头都要去掉。
+          grep -h '\[intent-cache-reopen\]' app/build/test-results/testDebugUnitTest/*.xml \
+            | sed -e 's/^.*CDATA\[//' -e 's/]]>.*$//' -e 's/[[:space:]]*$//' \
+            > artifacts/cache-reopen-rounds.txt || true
+          cat artifacts/cache-reopen-rounds.txt
+          # 硬闸门：核对 26 个预期轮次标签和每轮的计数。
+          python3 - <<'PY'
+          import glob, json, sys, xml.etree.ElementTree as ET
+          rounds = []
+          for p in glob.glob('app/build/test-results/testDebugUnitTest/TEST-*IntentVerdictCacheReopenTest.xml'):
+              r = ET.parse(p).getroot()
+              if int(r.get('failures', 0)) or int(r.get('errors', 0)):
+                  sys.exit(f"cache reopen tests failed: failures={r.get('failures')} errors={r.get('errors')}")
+              for so in r.iter('system-out'):
+                  for line in (so.text or '').splitlines():
+                      if line.startswith('[intent-cache-reopen] '):
+                          rounds.append(json.loads(line.split('] ', 1)[1]))
+          labels = {r['round'] for r in rounds}
+          required = {
+              '112-cold', '112-warm-1', '112-warm-2', '112-warm-3',
+              '112-warm-4', '112-warm-5', '112-warm-6',
+              '1000-cold', '1000-warm-1', '1000-warm-2', '1000-warm-3',
+              'AB-A-cold', 'AB-B', 'AB-A-again',
+              'OV-A-cold', 'OV-B', 'OV-A-again',
+              'EDIT-cold', 'EDIT-after-edit', 'EDIT-after-edit-repeat',
+              'DEADLINE-cold', 'DEADLINE-warm', 'DEADLINE-crossed', 'DEADLINE-settled',
+              'RESTART-cold', 'RESTART-warm',
+          }
+          missing = required - labels
+          if missing:
+              sys.exit(f"missing measurement rounds: {sorted(missing)}")
+          # 归因必须自洽：每轮 命中 + 重算 = 候选；重算 = 容量淘汰 + 失效重判 + 冷扫。
+          for r in rounds:
+              assert r['hits'] + r['reRecognize'] == r['candidates'], r
+              assert (r['ofWhichCapacityEviction'] + r['ofWhichInvalidated'] + r['ofWhichCold']
+                      == r['reRecognize']), r
+              assert r['cacheEntriesAfter'] <= r['cacheCapacity'], r
+          print(f"attribution ok: {len(rounds)} rounds, {len(labels)} labels")
+          PY
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: IntentCacheReopen-build-${{ github.sha }}
+          path: |
+            artifacts/
+            app/build/test-results/testDebugUnitTest/
+          if-no-files-found: warn
