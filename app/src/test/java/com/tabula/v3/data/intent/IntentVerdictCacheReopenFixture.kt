@@ -138,7 +138,7 @@ internal class IntentVerdictCacheReopenFixture(
             val missIdentities = identities.filterIndexed { i, _ -> !preHit[i] }.toSet()
             val stale = missIdentities.filter { it in retainedBefore }
             val absent = missIdentities.filter { it !in retainedBefore }
-            val capacity = absent.filter { it in everWritten }
+            val capacityMisses = absent.filter { it in everWritten }
             val cold = absent.filter { it !in everWritten }
 
             if (fixedWriteOrder) {
@@ -170,7 +170,7 @@ internal class IntentVerdictCacheReopenFixture(
                 candidates = images.size,
                 hits = hits,
                 misses = missIdentities.size,
-                capacityMisses = capacity.size,
+                capacityMisses = capacityMisses.size,
                 coldMisses = cold.size,
                 staleMisses = stale.size,
                 retainedBefore = retainedBefore,
