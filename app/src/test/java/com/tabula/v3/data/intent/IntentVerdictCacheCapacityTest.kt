@@ -23,7 +23,7 @@ class IntentVerdictCacheCapacityTest {
 
     @Test
     fun sameThousandPhotosReopenedThreeTimes() = runBlocking {
-        assertEquals(400, IntentVerdictCache.MAX_ENTRIES)
+        assertEquals(1_200, IntentVerdictCache.MAX_ENTRIES)
         val images = (0 until 1_000).map { fixture.photo(200_000L + it) }
         val expectedWarmMisses = listOf(600, 200, 0)
         capacities.zip(expectedWarmMisses).forEach { (capacity, expected) ->

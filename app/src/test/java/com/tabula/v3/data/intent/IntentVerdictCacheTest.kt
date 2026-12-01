@@ -276,19 +276,35 @@ class IntentVerdictCacheTest {
     }
 
     @Test
+    fun defaultCacheReusesLegacyEntriesAndGrowsWithoutMigration() {
+        val legacyCache = IntentVerdictCache(prefs, maxEntries = 400)
+        val legacy = (1..400).map { IntentVerdictCache.Write("photo-$it", verdict, "fp-$it") }
+        legacyCache.writeBatch(legacy, "engine-v1", "assist-off")
+
+        val upgraded = IntentVerdictCache(prefs)
+        val additional = (401..1_200).map { IntentVerdictCache.Write("photo-$it", verdict, "fp-$it") }
+        upgraded.writeBatch(additional, "engine-v1", "assist-off")
+        assertEquals(1_200, upgraded.size())
+        for (entry in legacy) {
+            assertNotNull(upgraded.read(entry.identityKey, entry.mediaFingerprint, "engine-v1", "assist-off", now))
+        }
+        assertNull(upgraded.read("photo-1", "changed-fingerprint", "engine-v1", "assist-off", now))
+    }
+
+    @Test
     fun batchEvictionCapsVerdictsAndKeepsUnrelatedPreferences() {
         prefs.edit().putString("unrelated", "kept").apply()
         cache.write("old", verdict, "old-fp", "engine-v1", "assist-off")
-        val writes = (1..405).map { IntentVerdictCache.Write("new-$it", verdict, "fp-$it") }
+        val writes = (1..1_205).map { IntentVerdictCache.Write("new-$it", verdict, "fp-$it") }
 
         cache.writeBatch(writes, "engine-v1", "assist-off")
 
-        assertEquals(400, cache.size())
+        assertEquals(1_200, cache.size())
         assertEquals("kept", prefs.getString("unrelated", null))
         assertNull(cache.read("old", "old-fp", "engine-v1", "assist-off"))
         assertNull(cache.read("new-5", "fp-5", "engine-v1", "assist-off"))
         assertNotNull(cache.read("new-6", "fp-6", "engine-v1", "assist-off"))
-        assertNotNull(cache.read("new-405", "fp-405", "engine-v1", "assist-off"))
+        assertNotNull(cache.read("new-1205", "fp-1205", "engine-v1", "assist-off"))
     }
 
     @Test

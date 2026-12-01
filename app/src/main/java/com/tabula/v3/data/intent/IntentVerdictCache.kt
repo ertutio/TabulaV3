@@ -226,7 +226,7 @@ class IntentVerdictCache(
         private const val KEY_PREFIX = "intent_verdict_"
         private const val SEP = "\u0001"
         /** 上限：只保留最近若干张的判定，避免把偏好文件撑大。 */
-        const val MAX_ENTRIES = 400
+        const val MAX_ENTRIES = 1_200
 
         /** 媒体内容指纹：尺寸 + 修改时间，同一 ID 被覆盖也会失效。 */
         fun mediaFingerprint(volumeName: String?, id: Long, size: Long, dateModified: Long): String =
