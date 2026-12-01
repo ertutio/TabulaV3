@@ -1,0 +1,7 @@
+2026-12-01T17:38:46.086+00:00 emulator_started pid=2760
+2026-12-01T17:39:28.625+00:00 emulator_boot_complete
+2026-12-01T17:39:28.626+00:00 running_version INFO         | Android emulator version 37.2.13.0 (build_id 16740729) (CL:N/A)
+2026-12-01T17:39:29.315+00:00 measurement_started pid=3022
+2026-12-01T17:40:39.609+00:00 emulator_exit signal=SIGSEGV wait_status=-11
+2026-12-01T17:40:39.810+00:00 measurement_exit status=1
+2026-12-01T17:40:39.810+00:00 cleanup_skipped emulator_already_exited

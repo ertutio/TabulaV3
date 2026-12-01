@@ -1,0 +1,8 @@
+12-01 17:40:02.111  2662  2864 I ViewerHdMeasure: test uptime=74894 entry mode=pilot
+12-01 17:40:03.491  2662  2864 I ViewerHdMeasure: fixture uptime=76275 fixture_created photo=external_primary|17 name=glass-device-bright-5207e591-1368-4c7d-85dd-d8b1bf173ce3.png aspect=1.7777778
+12-01 17:40:03.619  2662  2864 I ViewerHdMeasure: fixture uptime=76403 repository_seen photos=external_primary|17
+12-01 17:40:03.619  2662  2864 I ViewerHdMeasure: fixture uptime=76403 activity_launch_requested
+12-01 17:40:05.992  2662  2662 I ViewerHdMeasure: deck_candidates total=0 photos= loading=true needsInitialBatch=true currentBatch=0 cleanup=false
+12-01 17:40:06.927  2662  2662 I ViewerHdMeasure: deck_candidates total=1 photos=external_primary|17 loading=false needsInitialBatch=true currentBatch=0 cleanup=false
+12-01 17:40:07.086  2662  2864 I ViewerHdMeasure: fixture uptime=79870 activity_launch_returned activity=com.tabula.v3.MainActivity
+12-01 17:40:08.341  2662  2662 I ViewerHdMeasure: deck_candidates total=1 photos=external_primary|17 loading=false needsInitialBatch=false currentBatch=1 cleanup=false
