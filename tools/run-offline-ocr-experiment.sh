@@ -34,6 +34,9 @@ instrument() {
     if (( status != 0 )) || ! grep -Fxq "OK ($expected test$(if (( expected != 1 )); then printf s; fi))" \
         "$dest/instrumentation.txt"; then
         cat "$dest/instrumentation.txt"
+        # Keep native runtime errors in the job log even if artifact download is delayed.
+        grep -E 'OpenCVUtils.*Failed to initialize|PpOcrExperiment.*event=initialize|Caused by:.*(onnxruntime|opencv)' \
+            "$dest/logcat.txt" | tail -25 || true
         return 1
     fi
 }

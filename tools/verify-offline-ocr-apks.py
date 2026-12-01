@@ -10,8 +10,8 @@ gradle = Path(os.environ.get("GRADLE_USER_HOME", str(Path.home() / ".gradle")))
 libraries = {
     "com.microsoft.onnxruntime/onnxruntime-android/1.21.1/onnxruntime-android-1.21.1.aar":
         "30e594a4b9246fe3ca25768570e90f71e6d33ceb7b7dd72f92dcd7c267611d3f",
-    "com.quickbirdstudios/opencv/4.5.3/opencv-4.5.3.aar":
-        "a07523cb265b26a5d0c4fa01d925ca4855f5a181d70d2f5d99ec47fc4328826a",
+    "org.opencv/opencv/4.12.0/opencv-4.12.0.aar":
+        "f71846a313388d9da667a59be1e921669fcf792d1ba264b3898253ca789bc3f0",
 }
 models = {
     "det/inference.onnx": "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d",

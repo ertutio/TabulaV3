@@ -22,7 +22,7 @@ internal class PpOcrV5ExperimentRecognizer(context: Context) : TimedTextRecogniz
     private var initFailure: String? = null
     private var closed = false
 
-    override val engineId = "pp-ocrv5-mobile-det-rec/onnxruntime-1.21.1/db-ort-cpu-v1"
+    override val engineId = "pp-ocrv5-mobile-det-rec/onnxruntime-1.21.1/opencv-4.12.0/db-ort-cpu-v1"
 
     override val isAvailable: Boolean
         get() = synchronized(lock) { ensureEngine() != null }

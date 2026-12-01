@@ -159,7 +159,7 @@ dependencies {
     // The candidate runtime is available only in the explicit experimental Debug build.
     if (offlineOcrExperiment == "ppocr") {
         debugImplementation("com.microsoft.onnxruntime:onnxruntime-android:1.21.1")
-        debugImplementation("com.quickbirdstudios:opencv:4.5.3")
+        debugImplementation("org.opencv:opencv:4.12.0")
     }
 
     // Debug
