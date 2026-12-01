@@ -27,11 +27,33 @@ jobs:
           cache: gradle
       - name: Install Android build SDK
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
+      - name: Select Maven Central mirror for the experiment runner
+        run: |
+          mirror=https://maven.aliyun.com/repository/central
+          probe=com/squareup/javawriter/2.5.0/javawriter-2.5.0.pom
+          if ! curl --fail --silent --show-error --head --location --max-time 7 "$mirror/$probe"; then
+            mirror=https://maven-central.storage-download.googleapis.com/maven2
+            curl --fail --silent --show-error --head --location --max-time 10 "$mirror/$probe"
+          fi
+          printf 'OFFLINE_OCR_CENTRAL_MIRROR=%s\n' "$mirror" >> "$GITHUB_ENV"
+          cat > "$RUNNER_TEMP/offline-ocr-repositories.init.gradle" <<'GRADLE'
+          gradle.beforeSettings { settings ->
+              def mirror = System.getenv("OFFLINE_OCR_CENTRAL_MIRROR")
+              [settings.pluginManagement.repositories, settings.dependencyResolutionManagement.repositories].each { repositories ->
+                  repositories.withType(org.gradle.api.artifacts.repositories.MavenArtifactRepository).all { repository ->
+                      if (repository.url?.host == "repo.maven.apache.org") {
+                          repository.url = mirror
+                      }
+                  }
+              }
+          }
+          GRADLE
       - name: Build instrumented Tesseract
         run: |
           mkdir -p offline-ocr-results
+          printf "%s\n" "$OFFLINE_OCR_CENTRAL_MIRROR" > offline-ocr-results/maven-central-mirror.txt
           git rev-parse HEAD > offline-ocr-results/revision.txt
-          bash tools/run-ci-gradle.sh --no-daemon --stacktrace -PofflineOcrExperiment=baseline :app:assembleDebug :app:assembleDebugAndroidTest
+          bash tools/run-ci-gradle.sh -I "$RUNNER_TEMP/offline-ocr-repositories.init.gradle" --no-daemon --stacktrace -PofflineOcrExperiment=baseline :app:assembleDebug :app:assembleDebugAndroidTest
           cp app/build/outputs/apk/debug/app-debug.apk offline-ocr-results/A.apk
           cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk offline-ocr-results/test.apk
           sha256sum offline-ocr-results/*.apk > offline-ocr-results/apk-sha256.txt
@@ -39,10 +61,10 @@ jobs:
       - name: Build and verify candidate and normal Release isolation
         if: inputs.phase != 'baseline'
         run: |
-          bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:assembleRelease
+          bash tools/run-ci-gradle.sh -I "$RUNNER_TEMP/offline-ocr-repositories.init.gradle" --no-daemon --stacktrace :app:assembleRelease
           cp app/build/outputs/apk/release/*.apk "$RUNNER_TEMP/normal-release.apk"
           bash tools/fetch-ppocr-experiment-models.sh app/build/generated/offline-ocr-experiment-assets
-          bash tools/run-ci-gradle.sh --no-daemon --stacktrace -PofflineOcrExperiment=ppocr :app:assembleDebug :app:assembleRelease
+          bash tools/run-ci-gradle.sh -I "$RUNNER_TEMP/offline-ocr-repositories.init.gradle" --no-daemon --stacktrace -PofflineOcrExperiment=ppocr :app:assembleDebug :app:assembleRelease
           cp app/build/outputs/apk/debug/app-debug.apk offline-ocr-results/B.apk
           python3 tools/verify-offline-ocr-apks.py "$RUNNER_TEMP/normal-release.apk" app/build/outputs/apk/release/*.apk
           sha256sum offline-ocr-results/*.apk > offline-ocr-results/apk-sha256.txt
