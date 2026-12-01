@@ -52,11 +52,27 @@ jobs:
         env:
           VIEWER_MEASURE_MODE: ${{ inputs.mode || 'pilot' }}
           ANDROID_SERIAL: emulator-5554
+          EMULATOR_BUILD: '16740729'
         run: |
           export ANDROID_AVD_HOME="$HOME/.android/avd"
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
           image='system-images;android-36;google_apis;x86_64'
-          timeout -k 5s 180s "$sdk/sdkmanager" --install --channel=0 emulator platform-tools "$image"
+          timeout -k 5s 180s "$sdk/sdkmanager" --install --channel=0 platform-tools "$image"
+          emulator_dir="$RUNNER_TEMP/viewer-emulator-$EMULATOR_BUILD"
+          mkdir -p "$emulator_dir"
+          curl --fail --location --silent --show-error --max-time 180 \
+            "https://dl.google.com/android/repository/emulator-linux_x64-$EMULATOR_BUILD.zip" \
+            --output "$emulator_dir/emulator.zip"
+          unzip -q "$emulator_dir/emulator.zip" -d "$emulator_dir"
+          export VIEWER_EMULATOR="$emulator_dir/emulator/emulator"
+          version=$(timeout -k 2s 15s "$VIEWER_EMULATOR" -version 2>&1)
+          revision=$(awk -F= '$1 ~ /^Pkg.Revision[[:space:]]*$/ {print $2}' \
+            "$ANDROID_HOME/system-images/android-36/google_apis/x86_64/source.properties")
+          {
+            printf 'emulator_binary=%s\n%s\n' "$VIEWER_EMULATOR" "$version"
+            printf 'image=%s revision=%s\n' "$image" "$revision"
+          } | tee viewer-hd-results/emulator-version.txt
+          [[ "$version" == *"build_id $EMULATOR_BUILD)"* && "${revision//[[:space:]]/}" == 7 ]]
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           test -x "$ANDROID_HOME/platform-tools/adb"
           mkdir -p "$ANDROID_AVD_HOME"
@@ -100,7 +116,7 @@ jobs:
 
           with (results / "emulator-stdout.txt").open("wb") as stdout, (results / "emulator-stderr.txt").open("wb") as stderr:
               emulator = subprocess.Popen([
-                  f"{os.environ['ANDROID_HOME']}/emulator/emulator", "-port", "5554",
+                  os.environ["VIEWER_EMULATOR"], "-port", "5554",
                   "-avd", "test", "-no-window", "-gpu", "swiftshader", "-no-snapshot",
                   "-noaudio", "-no-boot-anim", "-no-metrics",
               ], stdout=stdout, stderr=stderr, start_new_session=True)
