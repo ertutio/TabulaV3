@@ -1,2 +1,0 @@
-2348cd0c2a50938362340ffca38b4739d171b682cbcd265ff7c33dae6913a739  universal/abi-universal.apk
-8fbe2c02c92821f14387f820e948c758bdc6abdc245d54e946ecbf133150c817  arm64-v8a/abi-arm64-v8a.apk

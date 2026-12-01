@@ -1,7 +1,0 @@
-Starting: Intent { cmp=com.tabula.v3/.MainActivity }
-Status: ok
-LaunchState: COLD
-Activity: com.tabula.v3/.MainActivity
-TotalTime: 3510
-WaitTime: 3527
-Complete

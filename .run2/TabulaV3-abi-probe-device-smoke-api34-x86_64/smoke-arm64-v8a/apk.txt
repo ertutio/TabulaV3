@@ -1,5 +1,0 @@
-label=arm64-v8a
-apk=/home/runner/work/TabulaV3/TabulaV3/probe-in/arm64-v8a.apk
-sha256=8fbe2c02c92821f14387f820e948c758bdc6abdc245d54e946ecbf133150c817
-bytes=38184827
-apk_abis=arm64-v8a 

@@ -1,8 +1,0 @@
-source_sha=e342cbd1f6197b291a575e1caed7f4a6ab01d7b4
-package=com.tabula.v3
-version_code=6
-version_name=3.4
-run_id=46668931127
-run_attempt=1
-head_sha=e342cbd1f6197b291a575e1caed7f4a6ab01d7b4
-signing=throwaway-test-key-per-run

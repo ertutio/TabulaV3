@@ -33,3 +33,4 @@ __pycache__/
 probe-in/
 local.properties
 .pr*.md
+.run2/
