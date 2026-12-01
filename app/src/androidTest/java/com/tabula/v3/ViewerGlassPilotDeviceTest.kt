@@ -100,6 +100,8 @@ abstract class ViewerGlassDeviceFixture {
     private val fixtureAlbum = "Glass Fixture ${UUID.randomUUID()}"
     private val inserted = mutableListOf<PhotoFixture>()
 
+    protected var useLargeMeasurementPhotos = false
+
     protected enum class FixtureTone(val aspectMultiplier: Float) {
         BRIGHT(0.90f),
         DARK(1.00f),
@@ -413,8 +415,8 @@ abstract class ViewerGlassDeviceFixture {
             }
         ))
         val screen = ctx.resources.displayMetrics
-        val height = 1440
-        val width = (height * tone.aspectMultiplier * screen.widthPixels / screen.heightPixels).roundToInt()
+        val height = if (useLargeMeasurementPhotos && tone == FixtureTone.DARK) 4096 else if (useLargeMeasurementPhotos) 2304 else 1440
+        val width = if (useLargeMeasurementPhotos && tone == FixtureTone.DARK) 2304 else if (useLargeMeasurementPhotos) 4096 else (height * tone.aspectMultiplier * screen.widthPixels / screen.heightPixels).roundToInt()
         inserted += PhotoFixture(tone, name, uri, width.toFloat() / height)
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         try {

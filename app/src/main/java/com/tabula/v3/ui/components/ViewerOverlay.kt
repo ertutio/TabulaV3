@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -133,6 +134,9 @@ fun ViewerOverlay(
     val initialSourceRect = remember { viewerState.sourceRect }
     val image = viewerState.image
     val photoIdentity = image.mediaIdentityKey()
+    val hdTrace = remember(photoIdentity, image.dateModified) {
+        if (ViewerHdTrace.enabled()) ViewerHdTrace(photoIdentity) else null
+    }
     val sharePhoto = rememberPhotoShareAction()
     
     // 检查源位置是否有效（宽高大于0）
@@ -680,6 +684,9 @@ fun ViewerOverlay(
                     val targetDim = scaledSize.coerceIn(1, maxAllowed)
                     coil.size.Size(targetDim, targetDim)
                 }
+                if (hdTrace != null) {
+                    SideEffect { hdTrace.composed(hdTargetSize, animScale, image.actualWidth, image.actualHeight) }
+                }
                 // 上层：高清图片
                 // 注意：只有在长按播放 Live Photo 时才渲染 MotionPhotoPlayer
                 // 否则 TextureView 会覆盖底层的 HDR 图片，导致 HDR 效果消失
@@ -689,8 +696,11 @@ fun ViewerOverlay(
                         contentDescription = image.displayName,
                         imageLoader = imageLoader,
                         contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier.fillMaxSize().then(
+                            hdTrace?.drawModifier(animScale, animOffsetX, animOffsetY) ?: Modifier
+                        ),
                         onState = { state ->
+                            hdTrace?.onState(state)
                             if (backdropGateOpen) hdPhotoState = state
                             if (state is AsyncImagePainter.State.Success) {
                                 if (shouldLoadUltraHd) {

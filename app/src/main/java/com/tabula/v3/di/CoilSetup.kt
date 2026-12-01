@@ -10,6 +10,8 @@ import coil.decode.ImageDecoderDecoder
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import coil.request.CachePolicy
+import com.tabula.v3.BuildConfig
+import com.tabula.v3.ui.components.ViewerHdTrace
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -65,6 +67,9 @@ object CoilSetup {
         )
 
         return ImageLoader.Builder(context)
+            .apply {
+                if (BuildConfig.DEBUG) eventListenerFactory(ViewerHdTrace.eventListeners)
+            }
             // ========== 并发限制 ==========
             // 使用限制并发数的调度器，避免同时解码太多图片
             .dispatcher(limitedDispatcher)
