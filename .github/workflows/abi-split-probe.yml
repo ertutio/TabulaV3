@@ -1,0 +1,353 @@
+name: ABI split probe APK
+
+# #121 试产：在同一次运行里构建通用包与 arm64-v8a 包，只改 ABI 范围。
+#
+# 两包共用同一份源码 SHA、同一套 R8 规则、同一份资源与 OCR 模型、同一把
+# 一次性测试密钥。唯一变量是 -Ptabula.abiFilters。
+#
+# 正式签名与正式发布不在本工作流范围内：这里用的是每次运行现生成的一次性
+# 测试密钥，产物只进 Actions 归档，供体积与安装验证，不进 Release。
+
+on:
+  # 合入前用分支 push 入口验证
+  push:
+    branches: [perf/abi-split-probe-121]
+  # 合入后保留手动入口，任意分支/提交都能复跑
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: abi-split-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # 只在本仓库跑，fork 上的同名分支不消耗 runner
+    if: github.repository == 'ertutio/TabulaV3'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      # 两包共用同一份临时测试密钥；在 job 级生成一次，两个构建步骤都读它
+      TABULA_KEY_ALIAS: tabula-abi-probe
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Record the source SHA and the ABI switch
+        run: |
+          set -euo pipefail
+          # 两包都从这一个 SHA 构建；写进产物，避免事后分不清是哪次源码
+          echo "SOURCE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "source sha: $(git rev-parse HEAD)"
+          echo '--- the only build input this workflow varies ---'
+          grep -n 'tabula.abiFilters' app/build.gradle.kts
+
+      - name: Set up Java 17
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Install Android SDK packages
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"
+
+      - name: Create the shared throwaway probe signing key
+        run: |
+          set -euo pipefail
+          umask 077
+          PASSWORD="$(openssl rand -hex 32)"
+          echo "::add-mask::$PASSWORD"
+          export TABULA_STORE_PASSWORD="$PASSWORD"
+          export TABULA_KEY_PASSWORD="$PASSWORD"
+          export TABULA_KEYSTORE_FILE="$RUNNER_TEMP/tabula-abi-probe.p12"
+          keytool -genkeypair -noprompt -storetype PKCS12 \
+            -keystore "$TABULA_KEYSTORE_FILE" -alias "$TABULA_KEY_ALIAS" \
+            -storepass:env TABULA_STORE_PASSWORD -keypass:env TABULA_KEY_PASSWORD \
+            -keyalg RSA -keysize 3072 -sigalg SHA256withRSA -validity 2 \
+            -dname "CN=Tabula ABI probe (throwaway), OU=ertutio, O=Tabula Fork"
+          {
+            echo "TABULA_KEYSTORE_FILE=$TABULA_KEYSTORE_FILE"
+            echo "TABULA_STORE_PASSWORD=$PASSWORD"
+            echo "TABULA_KEY_PASSWORD=$PASSWORD"
+          } >> "$GITHUB_ENV"
+
+      - name: Build universal Release APK
+        run: |
+          set -euo pipefail
+          # 不传 tabula.abiFilters：产物是通用包，与主线默认构建一致
+          bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:assembleRelease
+          mkdir -p out/universal
+          cp app/build/outputs/apk/release/app-release.apk out/universal/abi-universal.apk
+
+      - name: Build arm64-v8a Release APK
+        run: |
+          set -euo pipefail
+          # 唯一的变量：ABI 范围。其余参数与上一步逐字相同。
+          bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:assembleRelease \
+            -Ptabula.abiFilters=arm64-v8a
+          mkdir -p out/arm64-v8a
+          cp app/build/outputs/apk/release/app-release.apk out/arm64-v8a/abi-arm64-v8a.apk
+
+      - name: Read the actual version from both APKs
+        run: |
+          set -euo pipefail
+          AAPT="$ANDROID_HOME/build-tools/35.0.0/aapt"
+          mkdir -p checks
+          # 版本从 APK 读，不从源码猜；两包必须一致
+          for pair in "universal:out/universal/abi-universal.apk" \
+                      "arm64-v8a:out/arm64-v8a/abi-arm64-v8a.apk"; do
+            label=${pair%%:*}; apk=${pair#*:}
+            "$AAPT" dump badging "$apk" > "checks/$label.badging.txt"
+            sed -n "s/^package: name='\([^']*\)' versionCode='\([^']*\)' versionName='\([^']*\)'.*/\1 \2 \3/p" \
+              "checks/$label.badging.txt" > "checks/$label.version.txt"
+            test -s "checks/$label.version.txt"
+            if grep -q '^application-debuggable' "checks/$label.badging.txt"; then
+              echo "::error::$apk is debuggable"; exit 1
+            fi
+          done
+          diff -u checks/universal.version.txt checks/arm64-v8a.version.txt
+          read -r pkg vcode vname < checks/universal.version.txt
+          {
+            echo "APK_PACKAGE=$pkg"
+            echo "APK_VERSION_CODE=$vcode"
+            echo "APK_VERSION_NAME=$vname"
+          } >> "$GITHUB_ENV"
+          cat checks/universal.version.txt
+
+      - name: Cross-check both APKs
+        run: |
+          set -euo pipefail
+          APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          universal=out/universal/abi-universal.apk
+          arm64=out/arm64-v8a/abi-arm64-v8a.apk
+          mkdir -p checks
+
+          # 1) 同一把临时测试证书
+          for pair in "universal:$universal" "arm64-v8a:$arm64"; do
+            label=${pair%%:*}; apk=${pair#*:}
+            "$APKSIGNER" verify --print-certs "$apk" \
+              | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' > "checks/$label.cert.txt"
+            test -s "checks/$label.cert.txt"
+          done
+          diff -u checks/universal.cert.txt checks/arm64-v8a.cert.txt
+          echo "shared cert: $(cat checks/universal.cert.txt)"
+
+          # 2) 非 lib/ 条目集合一致（R8、资源收缩、DEX 未受影响）
+          for pair in "universal:$universal" "arm64-v8a:$arm64"; do
+            label=${pair%%:*}; apk=${pair#*:}
+            unzip -Z1 "$apk" | grep -Ev '^lib/' | sort > "checks/$label.entries.txt"
+          done
+          diff -u checks/universal.entries.txt checks/arm64-v8a.entries.txt
+          echo "non-lib entry sets identical: $(wc -l < checks/universal.entries.txt) entries"
+
+      - name: Compare the shared entries by content, not just by name
+        run: |
+          set -euo pipefail
+          universal=out/universal/abi-universal.apk
+          arm64=out/arm64-v8a/abi-arm64-v8a.apk
+
+          # 同名不等于同内容：逐条解压后比 SHA-256。
+          # 比对范围 = 两包共同的非 lib/ 条目 + arm64-v8a 的原生库。
+          python3 tools/apk-abi-probe/compare_entry_hashes.py \
+            "$universal" "$arm64" checks/entry-hashes.txt
+
+      - name: Verify the arm64 APK contains only its target architecture
+        run: |
+          set -euo pipefail
+          arm64=out/arm64-v8a/abi-arm64-v8a.apk
+          universal=out/universal/abi-universal.apk
+
+          unzip -Z1 "$arm64" | grep '^lib/' | cut -d/ -f2 | sort -u > checks/arm64.abis.txt
+          echo '--- arm64-v8a APK lib/ ABIs ---'; cat checks/arm64.abis.txt
+          test "$(wc -l < checks/arm64.abis.txt)" = "1"
+          test "$(cat checks/arm64.abis.txt)" = "arm64-v8a"
+
+          unzip -Z1 "$universal" | grep '^lib/' | cut -d/ -f2 | sort -u > checks/universal.abis.txt
+          echo '--- universal APK lib/ ABIs ---'; cat checks/universal.abis.txt
+
+          for abi in armeabi-v7a x86 x86_64; do
+            if unzip -Z1 "$arm64" | grep -q "^lib/$abi/"; then
+              echo "::error::arm64 APK still carries lib/$abi"; exit 1
+            fi
+          done
+          # 目标架构的库必须一个不少
+          unzip -Z1 "$universal" | grep '^lib/arm64-v8a/' | sort > checks/u.arm64.txt
+          unzip -Z1 "$arm64" | grep '^lib/arm64-v8a/' | sort > checks/a.arm64.txt
+          diff -u checks/u.arm64.txt checks/a.arm64.txt
+          echo "arm64-v8a library set preserved: $(wc -l < checks/a.arm64.txt) files"
+
+      - name: Account both APKs with the archived #105 script
+        run: |
+          set -euo pipefail
+          python3 tools/apk-abi-probe/analyze_apk.py out/universal/abi-universal.apk out/universal/accounting.json
+          python3 tools/apk-abi-probe/analyze_apk.py out/arm64-v8a/abi-arm64-v8a.apk out/arm64-v8a/accounting.json
+          python3 tools/apk-abi-probe/compare_packages.py \
+            out/universal/accounting.json out/arm64-v8a/accounting.json \
+            > out/abi-split-comparison.md
+          cat out/abi-split-comparison.md
+
+      - name: Record hashes and build provenance
+        run: |
+          set -euo pipefail
+          cd out
+          {
+            echo "source_sha=$SOURCE_SHA"
+            echo "package=$APK_PACKAGE"
+            echo "version_code=$APK_VERSION_CODE"
+            echo "version_name=$APK_VERSION_NAME"
+            echo "run_id=${{ github.run_id }}"
+            echo "run_attempt=${{ github.run_attempt }}"
+            echo "head_sha=${{ github.sha }}"
+            echo "signing=throwaway-test-key-per-run"
+          } > BUILD.txt
+          sha256sum universal/abi-universal.apk arm64-v8a/abi-arm64-v8a.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload universal APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: TabulaV3-abi-probe-universal
+          path: |
+            out/universal/
+            out/BUILD.txt
+            out/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload arm64-v8a APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: TabulaV3-abi-probe-arm64-v8a
+          path: |
+            out/arm64-v8a/
+            out/BUILD.txt
+            out/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload the ABI split comparison
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: TabulaV3-abi-probe-comparison
+          path: |
+            out/abi-split-comparison.md
+            checks/
+            out/*.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  # 设备冒烟：安装 + 启动，并记录宿主设备的实际 ABI。
+  #
+  # 不做 OCR：跑 IntentSampleOcrDeviceTest 需要额外构建并安装 test APK，
+  # 那是另一件事的代价，留真机复验。
+  #
+  # 已知局限（写进摘要，不靠叙述）：
+  #   - 云端 runner 只有 x86_64 模拟器，其 abilist 常含 arm64-v8a（转译路径），
+  #     所以 arm64 包可能"装得上"，但 ro.product.cpu.abi 仍是 x86_64，
+  #     不等于原生 arm64 执行。
+  #   - 脚本每次安装前都先卸载，所以这不是"保留数据的覆盖升级"验证。
+  device-smoke:
+    needs: build
+    if: github.repository == 'ertutio/TabulaV3'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: [34]
+        target: [google_apis]
+        arch: [x86_64]
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Java 17
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Install Android SDK packages
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"
+
+      - name: Download the built APKs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: TabulaV3-abi-probe-*
+          path: incoming
+          merge-multiple: true
+
+      - name: Stage the APKs at stable absolute paths
+        run: |
+          set -euo pipefail
+          echo '--- incoming tree ---'
+          find incoming -maxdepth 4 -type f | sort
+          mkdir -p probe-in
+          cp "$(find incoming -name 'abi-universal.apk' | head -1)" probe-in/universal.apk
+          cp "$(find incoming -name 'abi-arm64-v8a.apk' | head -1)" probe-in/arm64-v8a.apk
+          # emulator-runner 的 script 不继承 $GITHUB_WORKSPACE，也不在仓库根目录执行，
+          # 所以把绝对路径写进 GITHUB_ENV。
+          echo "PROBE_IN=$PWD/probe-in" >> "$GITHUB_ENV"
+          echo "PROBE_SCRIPT=$PWD/tools/apk-abi-probe/run_device_smoke.sh" >> "$GITHUB_ENV"
+          ls -l probe-in/
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install and launch the universal APK
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api-level }}
+          target: ${{ matrix.target }}
+          arch: ${{ matrix.arch }}
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            # runner 用 /usr/bin/sh(dash) 执行这段，不支持 pipefail
+            set -eu
+            bash "$PROBE_SCRIPT" "$PROBE_IN/universal.apk" universal smoke-universal
+
+      - name: Install and launch the arm64-v8a APK
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api-level }}
+          target: ${{ matrix.target }}
+          arch: ${{ matrix.arch }}
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            set -eu
+            bash "$PROBE_SCRIPT" "$PROBE_IN/arm64-v8a.apk" arm64-v8a smoke-arm64-v8a
+
+      - name: Summarize the device evidence
+        if: always()
+        run: |
+          set -euo pipefail
+          # 摘要全部从当次 device.txt 读，不写死任何数字。
+          python3 tools/apk-abi-probe/summarize_device.py smoke-* > device-smoke-summary.md
+          cat device-smoke-summary.md
+
+      - name: Upload device smoke evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: TabulaV3-abi-probe-device-smoke-api${{ matrix.api-level }}-${{ matrix.arch }}
+          path: |
+            device-smoke-summary.md
+            smoke-*/
+          if-no-files-found: warn
+          retention-days: 14
