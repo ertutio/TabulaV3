@@ -65,14 +65,13 @@ jobs:
             --output "$emulator_dir/emulator.zip"
           unzip -q "$emulator_dir/emulator.zip" -d "$emulator_dir"
           export VIEWER_EMULATOR="$emulator_dir/emulator/emulator"
-          version=$(timeout -k 2s 15s "$VIEWER_EMULATOR" -version 2>&1)
           revision=$(awk -F= '$1 ~ /^Pkg.Revision[[:space:]]*$/ {print $2}' \
             "$ANDROID_HOME/system-images/android-36/google_apis/x86_64/source.properties")
           {
-            printf 'emulator_binary=%s\n%s\n' "$VIEWER_EMULATOR" "$version"
+            printf 'emulator_binary=%s expected_build=%s\n' "$VIEWER_EMULATOR" "$EMULATOR_BUILD"
             printf 'image=%s revision=%s\n' "$image" "$revision"
           } | tee viewer-hd-results/emulator-version.txt
-          [[ "$version" == *"build_id $EMULATOR_BUILD)"* && "${revision//[[:space:]]/}" == 7 ]]
+          [[ "${revision//[[:space:]]/}" == 7 ]]
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           test -x "$ANDROID_HOME/platform-tools/adb"
           mkdir -p "$ANDROID_AVD_HOME"
@@ -135,6 +134,13 @@ jobs:
                       raise SystemExit(1)
 
                   mark("emulator_boot_complete")
+                  with (results / "emulator-stdout.txt").open(errors="replace") as log:
+                      version = next((line.strip() for line in log if "Android emulator version" in line), "")
+                  with (results / "emulator-version.txt").open("a") as log:
+                      print(version, file=log)
+                  mark(f"running_version {version}")
+                  if f"build_id {os.environ['EMULATOR_BUILD']})" not in version:
+                      raise SystemExit("The running emulator did not report the expected build")
                   adb("shell", "input", "keyevent", "82", seconds=10, check=True)
                   measurement = subprocess.Popen([
                       "timeout", "-k", "5s", "550s", "bash", "tools/measure-viewer-hd.sh",
