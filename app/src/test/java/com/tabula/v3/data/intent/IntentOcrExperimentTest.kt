@@ -2,7 +2,6 @@ package com.tabula.v3.data.intent
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.job
 import kotlinx.coroutines.test.runCurrent
@@ -62,11 +61,12 @@ class IntentOcrExperimentTest {
         }
         runCurrent()
         lifetime.close()
+        assertTrue(canceled.isCancelled)
         runCurrent()
         assertFalse(released)
         assertTrue(published.isEmpty())
         nativeMayReturn.complete(Unit)
-        canceled.cancelAndJoin()
+        canceled.join()
         assertTrue(lateNativeReturned)
         assertTrue(released)
         assertTrue(published.isEmpty())

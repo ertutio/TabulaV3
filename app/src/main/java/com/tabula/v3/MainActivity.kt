@@ -1407,44 +1407,47 @@ private fun TabulaApp(
                     if (intentOcrExperimentRun === experimentRun) intentOcrExperimentRun = null
                     return@launch
                 }
-                if (experimentRun != null) {
+                fun applySegment() {
+                    intentBatch = analysis.batch
+                    val checkedByKey = analysis.checkedCandidates.associateBy(::intentIdentityOf)
+                    val pendingSelections = scan.pendingSelections.filterKeys { key ->
+                        key !in checkedByKey && scan.images.any { cleanupIdentityKey(it) == key }
+                    }
+                    val updatedScan = scan.copy(
+                        checked = analysis.checkedCandidates,
+                        pendingSelections = pendingSelections,
+                        ocrAttempts = scan.ocrAttempts + analysis.ocrAttemptCount,
+                        cacheHits = scan.cacheHits + analysis.usedCacheCount,
+                        elapsedMillis = scan.elapsedMillis + analysis.elapsedMillis
+                    )
+                    intentScan = updatedScan
+                    val validKeys = analysis.checkedCandidates
+                        .filter { it.verdict.recommendation.isCleanable }
+                        .mapTo(mutableSetOf(), ::intentIdentityOf)
+                    val restoredKeys = scan.pendingSelections.filter { (key, snapshot) ->
+                        key in validKeys && snapshot.matches(checkedByKey.getValue(key).image)
+                    }.keys
+                    val requestedKeys = intentBatchSelectedKeys + scan.pendingSelections.keys
+                    val selectedKeys = intentBatchSelectedKeys.intersect(validKeys) + restoredKeys
+                    val removed = (requestedKeys - selectedKeys - pendingSelections.keys).size
+                    if (removed > 0) intentSelectionNotice = "$removed 张已选照片无法继续提交，已取消勾选"
+                    intentBatchSelectedKeys = selectedKeys
+                    intentBatchStatus = buildString {
+                        append("本地识别 ${updatedScan.ocrAttempts} 张")
+                        if (updatedScan.cacheHits > 0) append("，复用缓存 ${updatedScan.cacheHits} 张")
+                        if (analysis.assistRequestCount > 0) append("，文字辅助 ${analysis.assistRequestCount} 次")
+                        append("，用时 ${updatedScan.elapsedMillis} ms")
+                    }
+                }
+                if (experimentRun == null) {
+                    applySegment()
+                } else {
                     experimentRun.whileOpen {
                         experimentRun.session.onSegment(analysis)
-                        intentBatch = analysis.batch
+                        applySegment()
                     }
-                } else {
-                    intentBatch = analysis.batch
                 }
-                val checkedByKey = analysis.checkedCandidates.associateBy(::intentIdentityOf)
-                val pendingSelections = scan.pendingSelections.filterKeys { key ->
-                    key !in checkedByKey && scan.images.any { cleanupIdentityKey(it) == key }
-                }
-                val updatedScan = scan.copy(
-                    checked = analysis.checkedCandidates,
-                    pendingSelections = pendingSelections,
-                    ocrAttempts = scan.ocrAttempts + analysis.ocrAttemptCount,
-                    cacheHits = scan.cacheHits + analysis.usedCacheCount,
-                    elapsedMillis = scan.elapsedMillis + analysis.elapsedMillis
-                )
-                intentScan = updatedScan
-                val validKeys = analysis.checkedCandidates
-                    .filter { it.verdict.recommendation.isCleanable }
-                    .mapTo(mutableSetOf(), ::intentIdentityOf)
-                val restoredKeys = scan.pendingSelections.filter { (key, snapshot) ->
-                    key in validKeys && snapshot.matches(checkedByKey.getValue(key).image)
-                }.keys
-                val requestedKeys = intentBatchSelectedKeys + scan.pendingSelections.keys
-                val selectedKeys = intentBatchSelectedKeys.intersect(validKeys) + restoredKeys
-                val removed = (requestedKeys - selectedKeys - pendingSelections.keys).size
-                if (removed > 0) intentSelectionNotice = "$removed 张已选照片无法继续提交，已取消勾选"
-                intentBatchSelectedKeys = selectedKeys
-                intentBatchStatus = buildString {
-                    append("本地识别 ${updatedScan.ocrAttempts} 张")
-                    if (updatedScan.cacheHits > 0) append("，复用缓存 ${updatedScan.cacheHits} 张")
-                    if (analysis.assistRequestCount > 0) append("，文字辅助 ${analysis.assistRequestCount} 次")
-                    append("，用时 ${updatedScan.elapsedMillis} ms")
-                }
-                if (experimentRun != null && updatedScan.checked.size == updatedScan.images.size) {
+                if (experimentRun != null && analysis.checkedCandidates.size == scan.images.size) {
                     experimentRun.close()
                     intentOcrExperimentRun = null
                 }
