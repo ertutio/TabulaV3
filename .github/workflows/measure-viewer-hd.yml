@@ -3,6 +3,12 @@ on:
   push:
     branches: [codex/viewer-hd-decode-measure]
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Measurement to run
+        type: choice
+        options: [pilot, full]
+        default: pilot
 
 permissions:
   contents: read
@@ -29,9 +35,23 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Run pilot, then landscape and portrait
+      - name: Record host and measurement configuration
+        env:
+          VIEWER_MEASURE_MODE: ${{ inputs.mode || 'pilot' }}
+        run: |
+          mkdir -p viewer-hd-results
+          {
+            date -u +'%FT%T.%3NZ'
+            git rev-parse HEAD
+            printf 'mode=%s API=36 target=google_apis arch=x86_64 profile=pixel_6 cores=2 RAM=3072M disk=8G gpu=swiftshader\n' "$VIEWER_MEASURE_MODE"
+            free -m
+            df -hP .
+          } > viewer-hd-results/runner-start.txt
+      - name: Run API 36 viewer measurement
         timeout-minutes: 23
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        env:
+          VIEWER_MEASURE_MODE: ${{ inputs.mode || 'pilot' }}
         with:
           api-level: 36
           target: google_apis
@@ -41,7 +61,18 @@ jobs:
           ram-size: 3072M
           disk-size: 8G
           emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
-          script: bash tools/measure-viewer-hd.sh
+          script: bash tools/measure-viewer-hd.sh "$VIEWER_MEASURE_MODE"
+      - name: Record host state after emulator step
+        if: always()
+        run: |
+          mkdir -p viewer-hd-results
+          {
+            date -u +'%FT%T.%3NZ'
+            free -m
+            df -hP .
+            ps -eo pid,ppid,stat,rss,comm | awk 'NR == 1 || $5 ~ /^(qemu-system|emulator|adb)/'
+            timeout -k 1s 6s sudo -n dmesg --level=err,warn || true
+          } > viewer-hd-results/runner-end.txt 2>&1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

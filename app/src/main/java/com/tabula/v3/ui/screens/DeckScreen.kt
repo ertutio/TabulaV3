@@ -93,6 +93,7 @@ import com.tabula.v3.R
 import com.tabula.v3.data.model.Album
 import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.data.repository.mediaIdentityKey
+import com.tabula.v3.ui.components.ViewerHdTrace
 import com.tabula.v3.ui.util.deckCleanupPrefetchRequest
 import com.tabula.v3.ui.util.refreshedViewerImage
 import com.tabula.v3.ui.util.refreshedCleanupMonth
@@ -594,6 +595,14 @@ fun DeckScreen(
     // 异步初始化批次
     androidx.compose.runtime.LaunchedEffect(allImages, isLoading, needsInitialBatch) {
         android.util.Log.d("DeckScreen", "LaunchedEffect: allImages.size=${allImages.size}, isLoading=$isLoading, needsInitialBatch=$needsInitialBatch, currentBatch.isEmpty=${currentBatch.isEmpty()}")
+        if (ViewerHdTrace.enabled()) {
+            val candidates = allImages.take(20).joinToString(",") { it.mediaIdentityKey() }
+            android.util.Log.i(
+                "ViewerHdMeasure",
+                "deck_candidates total=${allImages.size} photos=$candidates loading=$isLoading " +
+                    "needsInitialBatch=$needsInitialBatch currentBatch=${currentBatch.size} cleanup=$isAlbumCleanupMode"
+            )
+        }
         // 图集清理模式下跳过全局批次初始化
         if (isAlbumCleanupMode) return@LaunchedEffect
         if (currentBatch.isEmpty() && allImages.isNotEmpty() && !isLoading && needsInitialBatch) {

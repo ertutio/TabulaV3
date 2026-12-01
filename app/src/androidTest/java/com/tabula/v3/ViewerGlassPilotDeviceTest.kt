@@ -11,6 +11,7 @@ import android.graphics.Rect
 import android.net.Uri
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.util.Log
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.WindowInsets
@@ -161,13 +162,31 @@ abstract class ViewerGlassDeviceFixture {
             otherAlbums.forEach { albumManager.setAlbumExcludedFromRecommend(it, true) }
         }
 
-        tones.forEach(::insertPhoto)
+        tones.forEach { tone ->
+            insertPhoto(tone)
+            measurementBreadcrumb("fixture_created photo=${inserted.last().identity} name=${inserted.last().name} aspect=${inserted.last().expectedAspect}")
+        }
+        var lastSeenIdentities: Set<String>? = null
         await("fixtures to be indexed", 30_000) {
             val images = runBlocking { repository.loadAllData().allImages }
-            inserted.all { fixture -> images.any { it.uri == fixture.uri } }
+            val seen = inserted.filter { fixture -> images.any { it.uri == fixture.uri } }
+            val identities = seen.map { it.identity }.toSet()
+            if (useLargeMeasurementPhotos && identities != lastSeenIdentities) {
+                measurementBreadcrumb("repository_seen photos=${identities.joinToString()}")
+                lastSeenIdentities = identities
+            }
+            seen.size == inserted.size
         }
+        measurementBreadcrumb("activity_launch_requested")
         activity = ins.startActivitySync(Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        await("fixture cards", 45_000) { cardBounds() != null }
+        measurementBreadcrumb("activity_launch_returned activity=${activity.javaClass.name}")
+        try {
+            await("fixture cards", 45_000) { cardBounds() != null }
+        } catch (failure: Throwable) {
+            if (useLargeMeasurementPhotos) runCatching { captureFirstCardFailure() }
+            throw failure
+        }
+        measurementBreadcrumb("first_card bounds=${cardBounds()} visible=${cardDiagnostics()}")
     }
 
     @After
@@ -194,8 +213,32 @@ abstract class ViewerGlassDeviceFixture {
         waitForAudit { it["pager"] == "true" }
         waitForControlAction("分享当前照片")
         val identity = viewerIdentity()
+        measurementBreadcrumb("viewer_identity photo=$identity")
         return inserted.singleOrNull { it.identity == identity }
             ?: error("Viewer opened unrelated photo $identity on the test device")
+    }
+
+    private fun measurementBreadcrumb(message: String) {
+        if (useLargeMeasurementPhotos) Log.i("ViewerHdMeasure", "fixture uptime=${SystemClock.uptimeMillis()} $message")
+    }
+
+    private fun captureFirstCardFailure() {
+        // Each capture is independent so a broken screenshot cannot hide the original timeout.
+        runCatching { measurementBreadcrumb("first_card_timeout fixtures=${inserted.joinToString { it.identity }} visible=${cardDiagnostics()}") }
+            .onFailure { Log.w("ViewerHdMeasure", "first-card diagnostics failed", it) }
+        runCatching { shot("hd-first-card-timeout") }
+            .onFailure { Log.w("ViewerHdMeasure", "first-card screenshot failed", it) }
+        runCatching {
+            val directory = requireNotNull(ctx.getExternalFilesDir("viewer-glass-evidence"))
+            val tree = StringBuilder()
+            fun visit(node: AccessibilityNodeInfo, depth: Int) {
+                tree.append("  ".repeat(depth)).append("class=${node.className} description=${node.contentDescription} text=${node.text} bounds=${bounds(node)} visible=${node.isVisibleToUser}\n")
+                for (index in 0 until node.childCount) node.getChild(index)?.let { visit(it, depth + 1) }
+            }
+            ins.uiAutomation.rootInActiveWindow?.let { visit(it, 0) }
+                ?: tree.append("No active accessibility root\n")
+            File(directory, "hd-first-card-timeout-ui.txt").writeText(tree.toString())
+        }.onFailure { Log.w("ViewerHdMeasure", "first-card UI capture failed", it) }
     }
 
     protected fun otherFixture(photo: PhotoFixture): PhotoFixture = inserted.single { it != photo }

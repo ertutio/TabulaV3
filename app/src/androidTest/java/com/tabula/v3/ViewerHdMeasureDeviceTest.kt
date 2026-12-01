@@ -19,6 +19,7 @@ class ViewerHdMeasureDeviceTest : ViewerGlassDeviceFixture() {
     fun measureViewer() {
         val mode = InstrumentationRegistry.getArguments().getString("viewerMeasure", "pilot")
         require(mode == "pilot" || mode == "full") { "Invalid viewerMeasure: $mode" }
+        mark("entry mode=$mode")
         useLargeMeasurementPhotos = true
         val tones = if (mode == "pilot") arrayOf(FixtureTone.BRIGHT)
             else arrayOf(FixtureTone.BRIGHT, FixtureTone.DARK)
@@ -111,12 +112,15 @@ class ViewerHdMeasureDeviceTest : ViewerGlassDeviceFixture() {
     }
 
     private fun awaitDraw(photo: PhotoFixture, previousCount: Int) {
+        var verified: String? = null
         await("new image draw for ${photo.identity}", 30_000) {
             val lines = draws()
-            lines.size > previousCount && lines.drop(previousCount).any {
+            verified = if (lines.size > previousCount) lines.drop(previousCount).firstOrNull {
                 it.contains("photo=${photo.identity} ") && it.contains("bitmap=") && it.contains("fitted=")
-            }
+            } else null
+            verified != null
         }
+        mark("first_verified_draw photo=${photo.identity} evidence=${requireNotNull(verified)}")
     }
 
     private fun mark(value: String) {
