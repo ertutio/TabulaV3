@@ -1530,9 +1530,9 @@ fun TabulaApp(
                             .put("verifyDeletionStateMs", visibilityQueryStart - verifyStart)
                             .put("restoreVisibilityQueryMs", android.os.SystemClock.elapsedRealtime() - visibilityQueryStart)
                             .put("verifiableUris", verifiable.size)
-                            .put("restoredIdentityKeys", org.json.JSONArray(
-                                restorable.map { it.mediaIdentityKey() }.sorted()
-                            ))
+                            .put("proceedRestoreUris", verifiable.count {
+                                decideRestoreAction(it.uri, verification) == RestoreDecision.PROCEED_RESTORE
+                            })
                             .toString()
                     )
                 }
