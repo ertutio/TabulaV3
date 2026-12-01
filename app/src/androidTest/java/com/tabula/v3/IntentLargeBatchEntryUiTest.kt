@@ -505,7 +505,7 @@ internal class IntentBatchPageBenchmark {
                 val mode = if (label == "auto") "scan-all" else "segmented"
                 val measure = measurePass("cold", mode, 96, fixture.names, compareScanAll = true)
                 val classifications = readResult(label, fixture.names)
-                val result = completedResult(fixture.names).copy(classifications = classifications)
+                val result = completedResult(fixture.names, classifications)
                 val classificationDigest = MessageDigest.getInstance("SHA-256")
                 classifications.toSortedMap().forEach { (name, classification) ->
                     classificationDigest.update("$name|$classification\n".toByteArray(Charsets.UTF_8))
@@ -529,62 +529,51 @@ internal class IntentBatchPageBenchmark {
 
     private data class CompletedResult(
         val rankedNames: List<String>,
-        val rankedRows: Map<String, List<String>>,
         val tierSummary: String,
         val protectedSummary: String,
-        val classifications: Map<String, String> = emptyMap()
+        val classifications: Map<String, String>
     )
 
-    private fun completedResult(names: Set<String>): CompletedResult {
-        val rows = linkedMapOf<String, List<String>>()
+    private fun completedResult(
+        names: Set<String>,
+        classifications: Map<String, String>
+    ): CompletedResult {
+        val rankedNames = linkedSetOf<String>()
         var tierSummary: String? = null
         var protectedSummary = ""
-        repeat(100) {
+        repeat(30) {
             val root = checkNotNull(ins.uiAutomation.rootInActiveWindow)
-            var list: AccessibilityNodeInfo? = null
-            fun labels(node: AccessibilityNodeInfo): List<String> =
-                listOfNotNull(node.text?.toString(), node.contentDescription?.toString()) +
-                    (0 until node.childCount).flatMap { node.getChild(it)?.let(::labels).orEmpty() }
+            var viewport: Rect? = null
             fun visit(node: AccessibilityNodeInfo?) {
                 if (node == null || !node.isVisibleToUser) return
                 val label = node.text?.toString().orEmpty()
                 if (label.startsWith("本轮：推荐")) tierSummary = label
                 if (label.startsWith("已排除 ")) protectedSummary = label
-                if (node.isCheckable && node.isEnabled && node.isClickable) {
-                    val rowLabels = labels(node)
-                    val name = rowLabels.firstOrNull { it in names }
-                    if (name != null) rows[name] = rowLabels
+                val name = node.contentDescription?.toString()
+                if (name in names) {
+                    rankedNames += checkNotNull(name)
+                    // The thumbnail sits inside a candidate row, directly beneath the list.
+                    viewport = node.parent?.parent?.let { Rect().also(it::getBoundsInScreen) }
                 }
-                if (node.isScrollable && batchListContainsResult(node, names)) list = node
                 for (index in 0 until node.childCount) visit(node.getChild(index))
             }
             visit(root)
-            if (tierSummary != null && list?.actionList?.none {
-                    it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-                } == true
-            ) {
-                val counts = Regex("\\d+").findAll(checkNotNull(tierSummary)).sumOf { it.value.toInt() }
-                assertEquals("Every ranked candidate must be read from the list", counts, rows.size)
-                assertTrue(
-                    "The fixture must exercise ranked candidates and protection",
-                    rows.isNotEmpty() && protectedSummary.isNotEmpty()
-                )
-                return CompletedResult(rows.keys.toList(), rows.toMap(), checkNotNull(tierSummary), protectedSummary)
+            val tiers = tierSummary
+            if (tiers != null && protectedSummary.isNotEmpty()) {
+                val count = Regex("\\d+").findAll(tiers).sumOf { it.value.toInt() }
+                assertTrue("The fixture must exercise ranked candidates", count > 0)
+                assertEquals("Every ranked candidate must be read from the list", count, rankedNames.size)
+                return CompletedResult(rankedNames.toList(), tiers, protectedSummary, classifications)
             }
-            check(list?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) == true) {
-                "Could not scroll candidate list: $tierSummary ($protectedSummary)"
+            val list = checkNotNull(viewport?.takeUnless { it.isEmpty }) {
+                "Missing candidate list bounds after reading ${rankedNames.size} rows: $tiers ($protectedSummary)"
             }
-            SystemClock.sleep(300)
+            val from = list.top + list.height() * 3 / 4
+            val to = list.top + list.height() / 4
+            shell("input swipe ${list.centerX()} $from ${list.centerX()} $to 600")
+            SystemClock.sleep(250)
         }
-        error("Did not reach the end of the completed candidate list")
-    }
-
-    private fun batchListContainsResult(node: AccessibilityNodeInfo, names: Set<String>): Boolean {
-        val label = node.text?.toString().orEmpty()
-        if (label.startsWith("本轮：推荐") || node.contentDescription?.toString() in names) return true
-        return (0 until node.childCount).any { index ->
-            node.getChild(index)?.let { batchListContainsResult(it, names) } == true
-        }
+        error("Did not reach the completed candidate footer after reading ${rankedNames.size} rows")
     }
 
     fun measurePaired(order: String?, candidateCount: Int?, setCapacity: (Int?) -> Unit) {

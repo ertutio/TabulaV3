@@ -462,25 +462,24 @@ class IntentBatchPageFlowTest {
         )
     }
 
-    /**
-     * 候选页 → 点列表项「按整理目的凑一批」。
-     *
-     * UI 改版后入口是**整行可点的列表项**（原来是小字 + 右侧独立的「看看」按钮）。
-     * 定位方式随之改为点这一行的标题文字——行本身是点击目标，点文字即可命中，
-     * 不需要再找那个已被移除的按钮。
-     *
-     * 进入判据必须是**只在凑一批页存在**的文案：不能用 contains("只排序")，
-     * 因为候选页的入口副文案是「先排序，再由你选择处理」，语义相近但文字不同；
-     * 这里仍用凑一批页头的副标题作判据，避免点失败时误判已进入。
-     */
+    /** Enter via the enabled staged-cleanup row and verify the batch-only heading. */
     private fun openIntentBatch() {
-        waitForTextContaining("按整理目的凑一批", timeout = 20000)
-        val opened = tapByBounds("按整理目的凑一批")
-        assertTrue("「按整理目的凑一批」列表项必须可点", opened)
         val deadline = now() + 30000
+        var semanticClickTried = false
         while (now() < deadline) {
             if (screenTexts().any { it.contains("只排序，处理由你确认") }) return
-            android.os.SystemClock.sleep(250)
+            val target = find("按整理目的凑一批")
+            if (target?.isVisibleToUser != true || !target.isEnabled || !target.isClickable) {
+                android.os.SystemClock.sleep(250)
+                continue
+            }
+            val clicked = !semanticClickTried && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            semanticClickTried = true
+            if (!clicked) {
+                val row = android.graphics.Rect().also(target::getBoundsInScreen)
+                if (!row.isEmpty) shell("input tap ${row.centerX()} ${row.centerY()}")
+            }
+            android.os.SystemClock.sleep(1200)
         }
         error("没能进入凑一批页（屏幕：${screenTexts()}）")
     }
