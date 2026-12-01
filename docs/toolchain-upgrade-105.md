@@ -2,7 +2,10 @@
 
 盘点基线：`origin/master` = `759277b9`（2026-12-01）。核对此文档时远端已到 `92f5ec84`
 （#117、#127 等），但所有工具链相关文件在 `759277b9..92f5ec84` 区间逐字节无变化，
-版本事实不受影响——完整清单与核对命令见 1.0。
+版本事实不受影响。
+
+> `759277b9` 只是**历史版本盘点锚点**，不是任何一次升级的 BASE。BASE / CAND 由实施分支
+> 自己的提交历史推导（6.3.1），不要从这里抄。
 
 本文件只做**盘点与选型**，不改任何版本文件。
 
@@ -23,37 +26,26 @@ Gradle / AGP / Kotlin 升级 PR。
 
 ## 1. 实际生效的版本，以及它是谁决定的
 
-### 1.0 固定 BASE 与 CAND
+### 1.0 BASE 与 CAND：由实施分支推导，不预置
 
-**全文所有"现行组合"的事实都锚在 BASE 上，所有"候选组合"的验收都锚在 CAND 上。**
+**BASE 和 CAND 都是实施分支上的属性，不是文档里钉死的常量。** 定义只有两条：
 
-| 角色 | 提交 | 含义 |
-| --- | --- | --- |
-| **BASE** | `759277b9` | 升级开始前、`origin/master` 上不含任何工具链改动的点 |
-| **CAND** | 升级分支 HEAD | 含完整升级改动（本计划落地后由实施 PR 填写完整 40 位 SHA） |
+| 角色 | 定义 |
+| --- | --- |
+| **BASE** | 实施分支上**第一个升级提交的父提交** |
+| **CAND** | 实施分支上**最后一个升级提交** |
 
-两点必须满足，否则测的不是"同一条线上改之前 vs 改之后"：
+"升级提交"= 变更路径与工具链清单有交集的提交（清单见 3.4）。两者都解析成**完整 40 位 SHA** 再使用。
+推导脚本与逐项校验见 6.3.1，那里同时检查：二者不同、`BASE` 是 `CAND` 的祖先、
+`BASE..CAND` 的每个路径都在清单内。
 
-```bash
-set -euo pipefail
-BASE=759277b91364ce4c3bad01ce8714cc76fee746ff
-CAND=${CAND:?请先 export CAND=<升级分支 HEAD 的完整 40 位 SHA>}
+**`759277b9` 不是 BASE，只是历史版本盘点锚点。** 它记录的是本计划写作时（2026-12-01）
+`origin/master` 的版本事实，用于 1.1–1.3、2.1、4.1 那些"现行组合"的表。等实施 PR 真的开分支时，
+master 早已前进，`759277b9` 既不是那个分支的起点，也不是任何一个升级提交的父提交。
+把它当 BASE 会让"升级前 vs 升级后"的配对测量跨越一堆无关提交。
 
-git merge-base --is-ancestor "$BASE" "$CAND"          # BASE 必须是 CAND 的祖先
-git diff --name-status "$BASE" "$CAND"                # 只应是构建配置
-git diff --name-only "$BASE" "$CAND" | grep -q '^app/src/' && exit 1   # 不许碰 app/src
-```
-
-核对此文档时 `origin/master` 已到 `92f5ec84`，但下列文件在 `759277b9..92f5ec84` 区间**逐字节无变化**
-（核对命令：`git diff --stat 759277b9 92f5ec84 -- <这些路径>` 无输出）：
-
-```
-gradle/ build.gradle.kts app/build.gradle.kts settings.gradle.kts gradle.properties
-gradlew gradlew.bat benchmark/macrobenchmark/build.gradle.kts
-```
-
-所以 BASE 取 `759277b9` 与取当前 master，对版本事实没有区别；但**取当前 master 会破坏祖先关系**
-（分支落后 master 时），这正是 6.3.1 要拦的情况。
+同理，`origin/master` 也不能直接当 BASE：分支落后 master 时它与分支 HEAD 没有祖先关系，
+`git diff` 会把 master 上别人的改动一并列进来。真正的 BASE 只能从**分支自己的提交历史**里取。
 
 ### 1.1 仓库声明（改这些文件才叫"升版本"）
 
@@ -337,7 +329,7 @@ git diff --stat "$UPG^" -- gradle/ gradlew gradlew.bat build.gradle.kts
 
 ## 4. 兼容矩阵
 
-### 4.1 现行组合（`759277b9`）
+### 4.1 现行组合（历史盘点：`759277b9`）
 
 | 组件 | 值 | 官方约束 | 位置 |
 | --- | --- | --- | --- |
@@ -596,45 +588,90 @@ echo "OK: R8 实际执行且版本为 8.13.19"
 
 ### 6.3 性能验收绑定到候选提交
 
-#### 6.3.1 先钉死 BASE 与 CAND
+#### 6.3.1 从实施分支推导 BASE 与 CAND
 
-两个 SHA 都要是**完整 40 位**，且**必须满足祖先关系**——`BASE` 是 `CAND` 的祖先，
-否则测的不是"同一条线上改之前 vs 改之后"。分支落后 master 时最容易踩这个坑：
-直接拿 `origin/master` 当 BASE、拿分支 HEAD 当 CAND，两者没有祖先关系，
-`git diff` 会把 master 上别人的改动也列进来。
+**不预置 BASE。** BASE = 第一个升级提交的父提交，CAND = 最后一个升级提交。
+脚本先取分支的 fork point（`git merge-base origin/master HEAD`）限定范围，
+再按"变更路径与工具链清单有交集"筛出升级提交，取首尾。全程不出现 `759277b9`。
 
 ```bash
 set -euo pipefail
 
-# BASE：升级开始前的提交。优先用 1.0 里钉死的那个；若分支已 rebase 到更新的 master，
-#       用 fork point（git merge-base）才是"这条线上升级前"的那个点。
-PINNED_BASE=759277b91364ce4c3bad01ce8714cc76fee746ff   # 完整 40 位，来自 1.0
-CAND=$(git rev-parse --verify 'HEAD^{commit}')
+# 工具链清单：与 3.4 的「涉及的文件」逐项对应
+ALLOWLIST=(
+  'gradle/wrapper/gradle-wrapper.properties'
+  'gradle/wrapper/gradle-wrapper.jar'
+  'gradlew'
+  'gradlew.bat'
+  'gradle/libs.versions.toml'
+  'build.gradle.kts'
+  'gradle.properties'
+)
+is_toolchain() {
+  local p=$1 a
+  for a in "${ALLOWLIST[@]}"; do [ "$p" = "$a" ] && return 0; done
+  return 1
+}
 
-if git merge-base --is-ancestor "$PINNED_BASE" "$CAND" 2>/dev/null; then
-  BASE=$(git rev-parse --verify "$PINNED_BASE^{commit}")
-else
-  BASE=$(git merge-base origin/master "$CAND")   # 分支落后/已 rebase 时的 fork point
-fi
-echo "BASE=$BASE"; echo "CAND=$CAND"
+FORK=$(git merge-base origin/master HEAD)
+FIRST=""; LAST=""
+while IFS= read -r c; do
+  [ -z "$c" ] && continue
+  touches=0
+  while IFS= read -r p; do
+    [ -n "$p" ] && is_toolchain "$p" && { touches=1; break; }
+  done <<< "$(git diff-tree --no-commit-id --name-only -r "$c")"
+  [ "$touches" = 1 ] || continue
+  [ -z "$FIRST" ] && FIRST=$c
+  LAST=$c
+done < <(git rev-list --reverse "$FORK..HEAD")
 
-# 1) 祖先关系：BASE 必须是 CAND 的祖先
-if ! git merge-base --is-ancestor "$BASE" "$CAND"; then
-  echo "FAIL: $BASE 不是 $CAND 的祖先" >&2
-  exit 1
-fi
+[ -n "$FIRST" ] && [ -n "$LAST" ] || { echo "FAIL: 分支上没有工具链升级提交" >&2; exit 1; }
 
-# 2) 变更文件清单：只应是构建配置，不含 app/src
-git diff --name-status "$BASE" "$CAND"
-if git diff --name-only "$BASE" "$CAND" | grep -q '^app/src/'; then
-  echo "FAIL: 升级改动触及 app/src，性能差异无法归因到工具链" >&2
-  exit 1
-fi
+BASE=$(git rev-parse --verify "$FIRST^")
+CAND=$(git rev-parse --verify "$LAST")
+echo "FIRST=$FIRST"; echo "LAST=$LAST"; echo "BASE=$BASE"; echo "CAND=$CAND"
+
+# 1) 二者不同
+[ "$BASE" != "$CAND" ] || { echo "FAIL: BASE 与 CAND 相同" >&2; exit 1; }
+
+# 2) BASE 是 CAND 的祖先
+git merge-base --is-ancestor "$BASE" "$CAND" || { echo "FAIL: BASE 不是 CAND 的祖先" >&2; exit 1; }
+
+# 3) BASE..CAND 的每个变更路径都必须在清单内
+bad=0
+while IFS= read -r p; do
+  [ -z "$p" ] && continue
+  if is_toolchain "$p"; then
+    echo "  ok   $p"
+  else
+    echo "  BAD  $p" >&2
+    bad=1
+  fi
+done <<< "$(git diff --name-only "$BASE" "$CAND")"
+[ "$bad" = 0 ] || { echo "FAIL: BASE..CAND 含清单外路径" >&2; exit 1; }
+
+echo "OK: BASE..CAND 全部在工具链清单内"
 ```
 
-本轮在真实提交上验证过这条检查的两种结果：`759277b9 → fabad5c2` 通过、变更文件仅
-`docs/toolchain-upgrade-105.md`；换成当前的 `92f5ec84 → fabad5c2` 直接失败（不是祖先），
-且 `git diff` 会多列出 9 个别人的文件。
+**本地验证（用临时分支从 `92f5ec84` 造两个连续升级提交）**：
+
+```bash
+git worktree add --detach /tmp/upgrade-sim 92f5ec84
+cd /tmp/upgrade-sim && git switch -c tmp/upgrade-sim
+# 提交 1：只改 gradle/libs.versions.toml（AGP 8.9.1 → 8.13.2）
+# 提交 2：只改 gradle/wrapper/gradle-wrapper.properties 与 build.gradle.kts（删 buildscript 块）
+```
+
+实跑结果（本轮真跑过，不是示意）：
+
+| 场景 | BASE | CAND | 结果 | 退出码 |
+| --- | --- | --- | --- | --- |
+| 两个连续升级提交 | `92f5ec842b6d14a21838e12023f302c46043bf91` | `d0e41fca…` | 三个路径全部 `ok` | **0** |
+| 同上，但第三个升级提交里夹带 `app/build.gradle.kts` | 仍 `92f5ec84…` | `f81d9687…` | `BAD app/build.gradle.kts` | **1** |
+| 两个升级提交中间插一个只改 `app/` 的提交 | 仍 `92f5ec84…` | `e8836336…` | `BAD app/build.gradle.kts` | **1** |
+
+三种情况里 BASE 都精确落在 `92f5ec84`——即**第一个升级提交的父提交**，而不是任何预置常量。
 
 #### 6.3.2 从同一个 run 下载四份产物
 
@@ -658,13 +695,14 @@ gh workflow run performance-baseline.yml \
 `push` 触发只匹配 `perf/emulator-baseline-v1` 分支 + `benchmark/**` 路径，**升级分支只能 dispatch**；
 同一 ref 的两次 dispatch 会被 `concurrency` 的 `cancel-in-progress` 互相取消。
 
-**四份产物必须来自同一个 run**，各自下到新建目录（不要覆盖、不要混 run）：
+**四份产物必须来自同一个 run，每次下到全新的 `mktemp -d` 目录**（不复用旧目录，避免上一轮的残留
+把缺失伪装成齐全）：
 
 ```bash
 set -euo pipefail
 RUN=${RUN:?请先 export RUN=<performance-baseline.yml 的 run id>}
-DIR="perf-accept/$RUN"
-mkdir -p "$DIR"
+DIR=$(mktemp -d "${TMPDIR:-/tmp}/tabula-perf-$RUN.XXXXXX")
+echo "DIR=$DIR"
 
 gh run download "$RUN" --repo ertutio/TabulaV3 -n TabulaPerf-v1-build     -D "$DIR/build"
 gh run download "$RUN" --repo ertutio/TabulaV3 -n TabulaPerf-v1-session-a -D "$DIR/session-a"
@@ -672,28 +710,45 @@ gh run download "$RUN" --repo ertutio/TabulaV3 -n TabulaPerf-v1-session-b -D "$D
 gh run download "$RUN" --repo ertutio/TabulaV3 -n TabulaPerf-v1-reference -D "$DIR/reference"
 
 # 实际落盘结构（本轮用真实 A/A run 43387329019 核对过）：
-#   $DIR/build/{baseline,candidate,fixtures,protocol.json}
-#   $DIR/session-a/session-a/{baseline,candidate}/*.txt|*.json|*.perfetto-trace
+#   $DIR/build/{baseline,candidate}/{build.json,app.apk,test.apk} + fixtures/ + protocol.json
+#   $DIR/session-a/session-a/{baseline,candidate}/{build.json,instrumentation.txt,...}
 #   $DIR/session-b/session-b/{baseline,candidate}/...
 #   $DIR/reference/{baseline.json,metrics.csv,README.md}
-find "$DIR" \( -name build.json -o -name instrumentation.txt -o -name baseline.json \) -maxdepth 4
+ls -1 "$DIR"
 ```
 
-注意两个易错点：`-n` 后面是**产物名**，`-D` 后面是**目录**（`-d` 是废弃写法）；
-`session-a` 产物内部自带一层 `session-a/`，所以实际路径是 `$DIR/session-a/session-a/...`。
+注意三个易错点：`-n` 后面是**产物名**，`-D` 后面是**目录**（`-d` 是废弃写法）；
+`session-a` 产物内部**自带一层 `session-a/`**，所以真实路径是 `$DIR/session-a/session-a/...`；
+`build/` 下只有 `baseline/` 与 `candidate/` 两个变体目录，不要指望在别处找 `build.json`。
 
 #### 6.3.3 一条命令验收（脚本随文档交付，干净 checkout 可直接跑）
+
+脚本**不做跨目录递归搜索**：路径按 `performance-baseline.yml` 的真实布局写死。
+`build/{baseline,candidate}/` 各自要求 `build.json`、`app.apk`、`test.apk` 三件齐全，
+两个源码 SHA 分别核对，两份 APK 的 SHA-256 按各自元数据复算；
+两个包是否相同**不作判据**（同一份 APK 也可能是合法的 A/A 对照）。
 
 ```bash
 set -euo pipefail
 cat > "$DIR/verify_perf.py" <<'PY'
 #!/usr/bin/env python3
-"""性能候选验收：一个 run 的 build / session-a / session-b / reference。
+"""性能候选验收：一次 run 的四份产物（build / session-a / session-b / reference）。
 
-用法: python3 verify_perf.py --run-dir DIR --base BASE_SHA --cand CAND_SHA
+用法:
+  python3 verify_perf.py --run-dir DIR --base BASE_SHA --cand CAND_SHA
+
+布局（按 performance-baseline.yml 的真实路径，不做跨目录递归搜索）:
+  DIR/build/{baseline,candidate}/{build.json,app.apk,test.apk}
+  DIR/session-a/session-a/{baseline,candidate}/{build.json,instrumentation.txt}
+  DIR/session-b/session-b/{baseline,candidate}/{build.json,instrumentation.txt}
+  DIR/reference/baseline.json
+
 退出码 0 = 通过；非 0 = 不通过，并列出全部失败原因。
 """
-import argparse, json, sys
+import argparse
+import hashlib
+import json
+import sys
 from pathlib import Path
 
 try:  # Windows 控制台默认 GBK，中文报错会乱码
@@ -704,14 +759,20 @@ except Exception:
 
 fails = []
 
+
 def check(cond, msg):
     if not cond:
         fails.append(msg)
     return cond
 
-def find(root, pattern):
-    hits = sorted(Path(root).rglob(pattern))
-    return hits[0] if hits else None
+
+def sha256(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -721,46 +782,60 @@ def main():
     a = ap.parse_args()
     root = Path(a.run_dir)
 
-    # 1) 候选与基线产物都必须存在
-    cb = find(root, "candidate/build.json")
-    bb = find(root, "baseline/build.json")
-    if not check(cb is not None, "缺少候选产物 build-artifacts/candidate/build.json"):
-        return report()
-    if not check(bb is not None, "缺少基线产物 build-artifacts/baseline/build.json"):
-        return report()
-    cj, bj = json.loads(cb.read_text()), json.loads(bb.read_text())
+    # 1) build/ 下两个变体，三件套必须齐全
+    builds = {}
+    for label in ("baseline", "candidate"):
+        d = root / "build" / label
+        for name in ("build.json", "app.apk", "test.apk"):
+            check((d / name).is_file(), f"缺少 build/{label}/{name}")
+        if all((d / n).is_file() for n in ("build.json", "app.apk", "test.apk")):
+            builds[label] = d
 
-    # 2) 两个源码 SHA
-    check(cj.get("label") == "candidate", f"候选 build.json 的 label 不是 candidate: {cj.get('label')}")
-    check(bj.get("label") == "baseline", f"基线 build.json 的 label 不是 baseline: {bj.get('label')}")
-    check(cj.get("sourceCommit") == a.cand, f"候选 sourceCommit 不符: {cj.get('sourceCommit')} != {a.cand}")
-    check(bj.get("sourceCommit") == a.base, f"基线 sourceCommit 不符: {bj.get('sourceCommit')} != {a.base}")
-    check(bj.get("appSHA256") != cj.get("appSHA256"), "基线与候选 appSHA256 相同：候选没有换包")
-
-    # 3) A/B 两场候选的 instrumentation
-    for s in ("a", "b"):
-        f = find(root, f"session-{s}/{s}/candidate/instrumentation.txt") or \
-            find(root, f"session-{s}/candidate/instrumentation.txt")
-        if not check(f is not None, f"缺少 session-{s} 的候选 instrumentation.txt"):
+    # 2) 元数据：label 与源码 SHA
+    metas = {}
+    for label, want in (("baseline", a.base), ("candidate", a.cand)):
+        if label not in builds:
             continue
-        txt = f.read_text(errors="replace")
-        check("OK (7 tests)" in txt, f"session-{s} 候选未通过 7 条用例")
-        check("FAILURES!!!" not in txt, f"session-{s} 候选出现 FAILURES!!!")
-        check("INSTRUMENTATION_FAILED" not in txt, f"session-{s} 候选出现 INSTRUMENTATION_FAILED")
+        meta = json.loads((builds[label] / "build.json").read_text())
+        metas[label] = meta
+        check(meta.get("label") == label, f"build/{label}/build.json 的 label 是 {meta.get('label')}")
+        check(meta.get("sourceCommit") == want,
+              f"build/{label} 的 sourceCommit {meta.get('sourceCommit')} != {want}")
+        # 3) 按元数据复算两份 APK 的 SHA-256（各自与自身元数据比对，不比较两个包是否相同）
+        for name, key in (("app.apk", "appSHA256"), ("test.apk", "testSHA256")):
+            actual = sha256(builds[label] / name)
+            check(actual == meta.get(key),
+                  f"build/{label}/{name} 的 SHA-256 与元数据 {key} 不符")
 
-    # 4) 最终报告必须真的采纳了候选
-    rb = find(root, "reference/baseline.json")
-    if check(rb is not None, "缺少 reference/baseline.json"):
+    # 4) 两场会话的 build.json 副本必须与 build/ 一致，且候选 instrumentation 通过
+    for s in ("a", "b"):
+        for label in ("baseline", "candidate"):
+            d = root / f"session-{s}" / f"session-{s}" / label
+            bj = d / "build.json"
+            if check(bj.is_file(), f"缺少 session-{s}/{s}/{label}/build.json"):
+                copy = json.loads(bj.read_text())
+                if label in metas:
+                    check(copy == metas[label],
+                          f"session-{s}/{s}/{label}/build.json 与 build/{label}/build.json 不一致")
+        f = root / f"session-{s}" / f"session-{s}" / "candidate" / "instrumentation.txt"
+        if check(f.is_file(), f"缺少 session-{s}/{s}/candidate/instrumentation.txt"):
+            txt = f.read_text(errors="replace")
+            check("OK (7 tests)" in txt, f"session-{s} 候选未通过 7 条用例")
+            check("FAILURES!!!" not in txt, f"session-{s} 候选出现 FAILURES!!!")
+            check("INSTRUMENTATION_FAILED" not in txt, f"session-{s} 候选出现 INSTRUMENTATION_FAILED")
+
+    # 5) 最终报告：valid + 两个 SHA 都对得上
+    rb = root / "reference" / "baseline.json"
+    if check(rb.is_file(), "缺少 reference/baseline.json"):
         rj = json.loads(rb.read_text())
         check(rj.get("valid") is True, "报告 valid 不是 true")
         src = rj.get("sources") or {}
-        if check("candidate" in src, "报告 sources 里没有 candidate（只跑了 A/A，或候选未纳入）"):
-            check(src["candidate"]["build"]["sourceCommit"] == a.cand,
-                  f"报告候选 SHA 不符: {src['candidate']['build']['sourceCommit']} != {a.cand}")
-        if "baseline" in src:
-            check(src["baseline"]["build"]["sourceCommit"] == a.base,
-                  f"报告基线 SHA 不符: {src['baseline']['build']['sourceCommit']} != {a.base}")
+        for label, want in (("baseline", a.base), ("candidate", a.cand)):
+            if check(label in src, f"报告 sources 里没有 {label}"):
+                got = src[label]["build"].get("sourceCommit")
+                check(got == want, f"报告 {label} SHA 不符: {got} != {want}")
     return report()
+
 
 def report():
     if fails:
@@ -771,6 +846,7 @@ def report():
     print("PASS")
     return 0
 
+
 if __name__ == "__main__":
     sys.exit(main())
 PY
@@ -778,39 +854,105 @@ PY
 python3 "$DIR/verify_perf.py" --run-dir "$DIR" --base "$BASE" --cand "$CAND"
 ```
 
-验收要点与脚本一一对应：**两个源码 SHA**（候选/基线的 `sourceCommit` 与 `label`）、
-**A/B 两场候选的 instrumentation**（两份都要 `OK (7 tests)`，且无 `FAILURES!!!` /
-`INSTRUMENTATION_FAILED`）、**最终报告中的候选 SHA**（`sources.candidate.build.sourceCommit`，
-且 `valid` 为 true）。缺产物、SHA 不符、只完成编译安装，都会被判失败。
+验收要点与脚本一一对应：
 
-#### 6.3.4 用"只有 baseline 但 valid=true"的样例证明验收会失败
+| 检查 | 依据 |
+| --- | --- |
+| 四份产物齐全 | `build/{baseline,candidate}/{build.json,app.apk,test.apk}` 逐项 `is_file()` |
+| 两个源码 SHA | `build/*/build.json` 的 `label` 与 `sourceCommit`，分别对 BASE / CAND |
+| APK 完整性 | 按各自 `appSHA256` / `testSHA256` 复算，篡改一个字节即失败 |
+| 会话副本一致 | `session-{a,b}/{a,b}/{baseline,candidate}/build.json` 必须与 `build/` 逐字段相同 |
+| A/B 候选设备测试 | 两份 `candidate/instrumentation.txt` 都要 `OK (7 tests)`，且无 `FAILURES!!!` / `INSTRUMENTATION_FAILED` |
+| 报告采纳候选 | `reference/baseline.json` 的 `valid` 为 true，`sources.baseline` 与 `sources.candidate` 两个 SHA 都对得上 |
 
-这条必须验证，否则脚本可能"永远 PASS"。两种等价做法：
+#### 6.3.4 四种样例：缺失的产物必须让验收失败
+
+样例全部在本地构造，不联网也不需要模拟器。先造一份"完整产物"夹具，四个样例都从它派生；
+每个样例单独跑、单独打印退出码，互不影响（样例期望失败，所以不能让它中断整段脚本）。
 
 ```bash
-# (a) 拿真实的 A/A run（candidate_commit 留空，报告 valid=true 但只有 baseline）
-#     本轮用 run 43387329019 实测，参考产物 reference/baseline.json 的 sources 只有 baseline
-python3 "$DIR/verify_perf.py" --run-dir real-aa-dir --base 474129ed4d5262befc8bdab0fbd60e4df81411f2 --cand "$CAND"
-# 期望：FAIL，第一条是「缺少候选产物 build-artifacts/candidate/build.json」
+set -uo pipefail
+B=$(printf 'b%.0s' $(seq 40)); C=$(printf 'c%.0s' $(seq 40))
 
-# (b) 手工构造最小样例：产物齐全、报告 valid=true 但 sources 只有 baseline
-mkdir -p fake/{build/build-artifacts/{baseline,candidate},session-a/session-a/candidate,session-b/session-b/candidate,reference}
-# …（按 6.3.2 的结构写入 build.json 与 instrumentation.txt）
-python3 "$DIR/verify_perf.py" --run-dir fake --base "$BASE" --cand "$CAND"
-# 期望：FAIL，报「报告 sources 里没有 candidate（只跑了 A/A，或候选未纳入）」
+python3 - "$B" "$C" <<'EOF'
+import hashlib, json, sys
+from pathlib import Path
+BASE, CAND = sys.argv[1], sys.argv[2]
+root = Path("full")
+
+def write(p, data):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(data if isinstance(data, bytes) else data.encode())
+
+for label, sha in (("baseline", BASE), ("candidate", CAND)):
+    app = (label + "-app").encode() * 100
+    test = (label + "-test").encode() * 100
+    write(root / "build" / label / "app.apk", app)
+    write(root / "build" / label / "test.apk", test)
+    meta = {"label": label, "sourceCommit": sha,
+            "appSHA256": hashlib.sha256(app).hexdigest(),
+            "testSHA256": hashlib.sha256(test).hexdigest(),
+            "testPackage": "com.tabula.v3.benchmark"}
+    write(root / "build" / label / "build.json", json.dumps(meta, indent=2))
+    for s in ("a", "b"):
+        d = root / f"session-{s}" / f"session-{s}" / label
+        write(d / "build.json", json.dumps(meta, indent=2))
+        write(d / "instrumentation.txt", "OK (7 tests)\n")
+
+src = {l: json.loads((root / "build" / l / "build.json").read_text())
+       for l in ("baseline", "candidate")}
+write(root / "reference" / "baseline.json",
+      json.dumps({"valid": True, "sources": {k: {"build": v} for k, v in src.items()}}, indent=2))
+EOF
+
+run() { local name=$1 dir=$2; python3 verify_perf.py --run-dir "$dir" --base "$B" --cand "$C"
+        printf '%-4s exit=%d\n' "$name" $?; }
+
+# S1 完整产物：期望 0
+run S1 full
+
+# S2 删掉整个 build/，会话里的 build.json 副本仍在：期望 1
+rm -rf s2 && cp -r full s2 && rm -rf s2/build && run S2 s2
+
+# S3 篡改候选 app.apk 一个字节：期望 1
+rm -rf s3 && cp -r full s3
+printf 'X' | dd of=s3/build/candidate/app.apk bs=1 seek=0 conv=notrunc status=none && run S3 s3
+
+# S4 报告 valid=true 但 sources 只剩 baseline：期望 1
+rm -rf s4 && cp -r full s4
+python3 - <<'EOF'
+import json
+from pathlib import Path
+p = Path('s4/reference/baseline.json')
+d = json.loads(p.read_text()); d['sources'].pop('candidate')
+p.write_text(json.dumps(d, indent=2))
+EOF
+run S4 s4
 ```
 
-本轮实测结论（样例都跑过）：
+本轮把这段**原样抽出执行**（只把 `python3` 指向本机的 `python`），实测输出与退出码：
 
-| 样例 | 期望 | 实测 |
-| --- | --- | --- |
-| 真实 A/A run 43387329019（`valid=true`，只有 baseline） | FAIL | ✅ FAIL：缺少候选产物 |
-| 产物齐全 + 报告 `valid=true` 但 `sources` 只有 baseline | FAIL | ✅ FAIL：报告 sources 里没有 candidate |
-| 完整样例（候选产物 + 两场 `OK (7 tests)` + 报告含 candidate） | PASS | ✅ PASS |
-| 候选 SHA 传错 | FAIL | ✅ FAIL：2 项（产物与报告各一条） |
-| 缺 `session-b` 候选 instrumentation | FAIL | ✅ FAIL |
-| 候选 instrumentation 含 `FAILURES!!!` | FAIL | ✅ FAIL：2 项 |
-| 缺候选 `build.json` | FAIL | ✅ FAIL |
+| 样例 | 期望 | 实测输出 | 退出码 |
+| --- | --- | --- | --- |
+| **S1** 完整产物 | PASS | `PASS` | **0** |
+| **S2** 删 `build/`，只留会话 `build.json` 副本 | FAIL | 6 项：`缺少 build/baseline/build.json` / `app.apk` / `test.apk`，candidate 同样三项 | **1** |
+| **S3** 篡改候选 `app.apk` 一个字节 | FAIL | 1 项：`build/candidate/app.apk 的 SHA-256 与元数据 appSHA256 不符` | **1** |
+| **S4** 只有 baseline 且 `valid=true` | FAIL | 1 项：`报告 sources 里没有 candidate` | **1** |
+
+三条边界（同一套夹具派生，均已实测）：
+
+| 样例 | 期望 | 实测输出 | 退出码 |
+| --- | --- | --- | --- |
+| 两包 `app.apk` 字节完全相同（合法的 A/A 对照） | PASS | `PASS` | **0** |
+| 会话 `build.json` 副本被改一个 SHA | FAIL | 1 项：`session-b/b/candidate/build.json 与 build/candidate/build.json 不一致` | **1** |
+| 缺 `build/baseline/test.apk` | FAIL | 1 项：`缺少 build/baseline/test.apk` | **1** |
+
+S2 是关键：如果脚本还用 `rglob("candidate/build.json")` 之类的跨目录递归搜索，
+会话目录里的副本会让它"找到"一份 `build.json` 从而误判通过。删掉 `build/` 之后
+真实路径上什么都没有，脚本必须在这里红——这就是把 `find()` 删掉、改按工作流真实路径读取的原因。
+
+真实 run 也回放过：run `43387329019` 的 `reference/baseline.json`（`valid=true`，`sources` 只有
+baseline）单独喂给脚本，退出码 **1**，最后一条是 `报告 sources 里没有 candidate`。
 
 #### 6.3.5 与 4.0.1 预览版基线的关系
 
@@ -898,26 +1040,166 @@ GitHub 的缓存按 ref 隔离（[Dependency caching 参考](https://docs.github
 :app:compileDebugUnitTestKotlin :app:compileReleaseUnitTestKotlin`，全程走 `tools/run-ci-gradle.sh`。
 它没有 `workflow_dispatch` 的输入参数，只有 `--ref` 可选。
 
+#### 7.3.1 拿到"本次"run ID：URL 优先，轮询兜底
+
+**首选：直接读 dispatch 的返回值。** `gh workflow run` 在 github.com 上会拿到
+`200 + html_url`，并把 URL 打到 stdout（`cli/cli` v2.102 的 `pkg/cmd/workflow/run/run.go`：
+`if response.HtmlURL != "" { fmt.Fprintln(opts.IO.Out, response.HtmlURL) }`，
+且该分支不区分 TTY）。所以：
+
+```bash
+url=$(gh workflow run warm-gradle-cache.yml --repo ertutio/TabulaV3 --ref "$BR")
+RUN_ID=$(sed -n 's#.*/actions/runs/\([0-9][0-9]*\).*#\1#p' <<< "$url" | head -1)
+```
+
+`gh 2.102` 还支持 `gh run view` 用的 `--json`，但没有"按 dispatch 返回值取 ID"的开关，
+所以 URL 解析就是当前 gh 的确切支持方式。旧 GHE（≤3.20）会回 204 无 body，
+此时 `$url` 为空、`$RUN_ID` 也为空——**必须走下面的兜底，不能拿空值去 watch**。
+
+**兜底：dispatch 前记快照，之后有界轮询。** 四个筛选条件缺一不可：
+
+| 条件 | 为什么 |
+| --- | --- |
+| ID 不在 dispatch 前的快照里 | 排除"上一次的绿灯" |
+| `headBranch` = 目标分支 | 排除别的分支上同时跑的同名工作流 |
+| `event` = `workflow_dispatch` | 排除 push / pull_request 触发的 run |
+| `headSha` = 完整 40 位 HEAD | 排除同一分支上更早提交留下的 run |
+
+选取函数随文档交付，落成文件即可用：
+
+```bash
+cat > select_run.py <<'PY'
+#!/usr/bin/env python3
+"""从一次 gh run list 的 JSON 里选出本次 dispatch 创建的 run。
+
+四条筛选缺一不可：ID 不在 dispatch 前的快照里、event 是 workflow_dispatch、
+headBranch 等于目标分支、headSha 等于完整 40 位 HEAD。
+输出：唯一命中打印 ID；无命中打印空行（继续轮询）；多条命中打印 AMBIGUOUS:… 并以 3 退出。
+"""
+import json
+import os
+import sys
+
+before = {s for s in os.environ.get("BEFORE_IDS", "").split() if s}
+branch = os.environ["TARGET_BRANCH"]
+sha = os.environ["TARGET_SHA"]
+
+rows = json.load(sys.stdin)
+hits = [
+    r for r in rows
+    if str(r["databaseId"]) not in before
+    and r.get("event") == "workflow_dispatch"
+    and r.get("headBranch") == branch
+    and r.get("headSha") == sha
+]
+hits.sort(key=lambda r: r["databaseId"])
+
+if len(hits) == 1:
+    print(hits[0]["databaseId"])
+elif not hits:
+    print("")
+else:
+    print("AMBIGUOUS:" + ",".join(str(r["databaseId"]) for r in hits))
+    sys.exit(3)
+PY
+```
+
+然后 dispatch 与有界轮询：
+
 ```bash
 set -euo pipefail
-BR=${BR:?请先 export BR=<升级分支名>}
+REPO=${REPO:?}; WF=${WF:?}; BR=${BR:?}
+SHA=$(git rev-parse HEAD)          # 完整 40 位，不用短 SHA
+MAX=${MAX:-30}; SLEEP=${SLEEP:-5}
 
-# 0) 重试逻辑自检（秒级、不联网），期望 exit 0
-bash tools/tests/test_run_ci_gradle.sh
+before=$(gh run list --repo "$REPO" --workflow "$WF" --branch "$BR" --limit 100 \
+           --json databaseId -q '.[].databaseId' | sort -u || true)
 
-# 1) 在该分支上预热（写入 refs/heads/$BR 的缓存）
-gh workflow run warm-gradle-cache.yml --repo ertutio/TabulaV3 --ref "$BR"
+gh workflow run "$WF" --repo "$REPO" --ref "$BR"
+RUN_ID=""
+for i in $(seq 1 "$MAX"); do
+  sleep "$SLEEP"
+  RUN_ID=$(gh run list --repo "$REPO" --workflow "$WF" --branch "$BR" \
+             --event workflow_dispatch --limit 100 \
+             --json databaseId,headSha,headBranch,event \
+           | BEFORE_IDS="$before" TARGET_BRANCH="$BR" TARGET_SHA="$SHA" \
+             python3 select_run.py)
+  [ -n "$RUN_ID" ] && break
+done
+[ -n "$RUN_ID" ] || { echo "FAIL: 轮询 $MAX 次仍未看到本次 run" >&2; exit 1; }
+```
 
-# 2) 等它真的成功，再启动依赖缓存的构建（不要并行）
-RUN=$(gh run list --repo ertutio/TabulaV3 --workflow warm-gradle-cache.yml \
-        --branch "$BR" --limit 1 --json databaseId -q '.[0].databaseId')
-gh run watch "$RUN" --repo ertutio/TabulaV3 --exit-status
-# 退出码非 0 就停下：预热失败时下游只会拿到冷缓存，红的原因会归错
+`select_run.py` 的核心判定就是那四条筛选：命中 0 条打空行（继续轮询），命中 1 条打 ID，
+**命中多条直接 `exit 3`**（连点两次 dispatch 时不能随便挑一个）。
 
-# 3) 同分支上跑下游构建（与预热同 ref，才能读到缓存）
-#    verify-intent-cache-reopen.yml：无模拟器、无体积门、走 run-ci-gradle.sh
+#### 7.3.2 只有唯一确认之后才 watch
+
+```bash
+gh run watch "$RUN_ID" --repo ertutio/TabulaV3 --exit-status
+# 非 0 立刻停下：预热没成功时下游只会拿到冷缓存，红的原因会归错
 gh workflow run verify-intent-cache-reopen.yml --repo ertutio/TabulaV3 --ref "$BR"
 ```
+
+`--exit-status` 是 `gh run watch` 的开关（`gh run watch --help`：`--exit-status
+Exit with non-zero status if run fails`），没有它 watch 永远返回 0，第 2 步等于没等。
+
+#### 7.3.3 选取逻辑的本地验证
+
+用固定 JSON 夹具喂 `select_run.py`，覆盖"旧绿灯先出现"与"新旧 run 同 SHA"两种坑：
+
+```bash
+# 夹具 1：dispatch 前只有两个旧 run（其中一个 workflow_dispatch + success = 旧绿灯）
+cat > list_before.json <<'JSON'
+[{"databaseId":46600000001,"event":"workflow_dispatch","headBranch":"build/toolchain-105",
+  "headSha":"1111111111111111111111111111111111111111","status":"completed","conclusion":"success"},
+ {"databaseId":46600000002,"event":"push","headBranch":"build/toolchain-105",
+  "headSha":"1111111111111111111111111111111111111111","status":"completed","conclusion":"success"}]
+JSON
+
+# 夹具 2：新 run 出现，旧的两个仍在
+cat > list_after.json <<'JSON'
+[{"databaseId":46700000009,"event":"workflow_dispatch","headBranch":"build/toolchain-105",
+  "headSha":"2222222222222222222222222222222222222222","status":"queued","conclusion":""},
+ {"databaseId":46600000001,"event":"workflow_dispatch","headBranch":"build/toolchain-105",
+  "headSha":"1111111111111111111111111111111111111111","status":"completed","conclusion":"success"},
+ {"databaseId":46600000002,"event":"push","headBranch":"build/toolchain-105",
+  "headSha":"1111111111111111111111111111111111111111","status":"completed","conclusion":"success"}]
+JSON
+
+# 夹具 3：新旧 run 的 headSha 完全相同（同 SHA 重跑），旧的已 success
+cat > list_samesha.json <<'JSON'
+[{"databaseId":46800000011,"event":"workflow_dispatch","headBranch":"build/toolchain-105",
+  "headSha":"2222222222222222222222222222222222222222","status":"queued","conclusion":""},
+ {"databaseId":46600000005,"event":"workflow_dispatch","headBranch":"build/toolchain-105",
+  "headSha":"2222222222222222222222222222222222222222","status":"completed","conclusion":"success"}]
+JSON
+
+SHA=2222222222222222222222222222222222222222
+# A：快照 = 夹具 1 里的两个 ID；此刻还没有新 run
+BEFORE_IDS="46600000001 46600000002" TARGET_BRANCH=build/toolchain-105 TARGET_SHA=$SHA \
+  python3 select_run.py < list_before.json          # 期望：空行
+# B：同一快照，新 run 已出现
+BEFORE_IDS="46600000001 46600000002" TARGET_BRANCH=build/toolchain-105 TARGET_SHA=$SHA \
+  python3 select_run.py < list_after.json           # 期望：46700000009
+# C：同 SHA，靠"不在快照里"排除旧的
+BEFORE_IDS="46600000005" TARGET_BRANCH=build/toolchain-105 TARGET_SHA=$SHA \
+  python3 select_run.py < list_samesha.json         # 期望：46800000011
+# C2：快照漏记旧 run 时必须报歧义，不能随便选
+BEFORE_IDS="" TARGET_BRANCH=build/toolchain-105 TARGET_SHA=$SHA \
+  python3 select_run.py < list_samesha.json         # 期望：AMBIGUOUS:…，exit 3
+```
+
+这段是**演示块，不设 `set -e`**：四个断言期望的输出各不相同（其中两个故意非零），
+所以整段会以最后一条的退出码 3 结束，这是预期的，不代表脚本有问题。
+
+| 样例 | 夹具 | 期望 | 实测 |
+| --- | --- | --- | --- |
+| **A** 最初只看到旧绿灯 | 列表里只有 2 个 dispatch 前的 run，无新 run | 空输出，继续轮询 | ✅ 空 + exit 0 |
+| **B** 稍后新 run 出现 | 新增 `46700000009`（同分支、同 SHA、`workflow_dispatch`） | 选中它 | ✅ `46700000009` |
+| **C** 新旧 run SHA 相同 | 旧 `46600000005`（success）+ 新 `46800000011`（queued），SHA 一致 | 靠"不在快照里"排除旧的，选新的 | ✅ `46800000011` |
+| **D** 同 SHA 上有两个新 run | 连点两次 dispatch | 报歧义而非乱选 | ✅ `AMBIGUOUS:46800000020,46800000021`，exit 3 |
+| **E** 别的分支有同 SHA 的 run | `headBranch=some/other-branch` | 不抓 | ✅ 空输出 |
+| **F** 新 run 始终不出现 | 5 次轮询全是旧列表 | 有界退出 | ✅ `FAIL: 轮询 5 次仍未看到本次 run`，exit 1 |
 
 **下游选谁、不选谁**（这一步很容易选错，逐条核对过）：
 
@@ -940,7 +1222,7 @@ gh workflow run verify-intent-cache-reopen.yml --repo ertutio/TabulaV3 --ref "$B
 三个必须注意的点：
 
 1. **`concurrency` 会互相取消。** `warm-gradle-cache.yml` 的组是 `warm-gradle-cache-${{ github.ref }}`、
-   `cancel-in-progress: true`；同一分支连开两次预热，后一次会掐掉前一次。所以第 2 步的等待不是可选的。
+   `cancel-in-progress: true`；同一分支连开两次预热，后一次会掐掉前一次。所以 7.3.2 的等待不是可选的。
 2. **`setup-java` 没有 `restore-keys`。** 源码里写死了
    `// No "restoreKeys" is set, to start with a clear cache after dependency update`，
    缓存键是 `setup-java-<os>-<arch>-gradle-<gradle 文件哈希>`。升级改了
