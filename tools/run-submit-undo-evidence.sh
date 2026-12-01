@@ -52,7 +52,12 @@ if [[ "$status" == 0 && "${SUBMIT_UNDO_SCAN_EVIDENCE:-false}" == true && "$SUBMI
     printf '%s\n' "$scan_status" > "$results/instrumentation-inflight-scan-exit-code.txt"
     cat "$results/instrumentation-inflight-scan.txt"
     if [[ "$scan_status" != 0 ]]; then exit "$scan_status"; fi
-    grep -q '^INSTRUMENTATION_CODE: -1' "$results/instrumentation-inflight-scan.txt"
-    ! grep -Eq '^INSTRUMENTATION_STATUS_CODE: -(1|2|3|4)|^INSTRUMENTATION_FAILED:' "$results/instrumentation-inflight-scan.txt"
+    scan_log="$results/instrumentation-inflight-scan.txt"
+    if ! grep -qx 'INSTRUMENTATION_CODE: -1' "$scan_log" ||
+        ! grep -qx 'INSTRUMENTATION_STATUS_CODE: 0' "$scan_log" ||
+        grep -Eq '^INSTRUMENTATION_STATUS_CODE: -|^INSTRUMENTATION_FAILED:' "$scan_log"; then
+        echo "In-flight scan instrumentation did not pass" >&2
+        exit 1
+    fi
 fi
 exit "$status"
