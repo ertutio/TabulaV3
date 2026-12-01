@@ -4,15 +4,18 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Base64
 import com.tabula.v3.data.model.ImageFile
 import java.io.File
 import java.security.MessageDigest
+import java.time.Duration
 import java.util.TimeZone
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.robolectric.shadows.ShadowSystemClock
 
 internal class IntentVerdictCacheReopenFixture(
     private val metricsPrefix: String = "intent-cache-reopen",
@@ -22,7 +25,6 @@ internal class IntentVerdictCacheReopenFixture(
 
     /** 判定时间（写死）：2026-11-30 前后，晚于夹具里的 2026-11-10 截止时间。 */
     private val now = 1_796_000_000_000L
-    private var nextWriteTime = now
 
     /** 内容指纹里的修改时间（写死）：所有夹具共用，只有显式改动才变。 */
     val fixedDateModified = now - 3_600_000L
@@ -50,6 +52,7 @@ internal class IntentVerdictCacheReopenFixture(
     )
 
     fun setUp() {
+        if (fixedWriteOrder) check(SystemClock.setCurrentTimeMillis(now))
         context = org.robolectric.RuntimeEnvironment.getApplication()
         fixturePng = File(context.cacheDir, "reopen-fixture.png").apply {
             parentFile?.mkdirs()
@@ -140,9 +143,7 @@ internal class IntentVerdictCacheReopenFixture(
 
             if (fixedWriteOrder) {
                 // Keep production's write-age ordering deterministic across capacity runs.
-                val writeTime = nextWriteTime++
-                check(android.os.SystemClock.setCurrentTimeMillis(writeTime) ||
-                    System.currentTimeMillis() == writeTime)
+                ShadowSystemClock.advanceBy(Duration.ofMillis(1))
             }
             val callsBefore = recognizer.calls
             val analysis = analyzer.analyze(
