@@ -791,6 +791,9 @@ class IntentSubmitUndoBenchmarkTest {
             }
         }
         val undoElapsedMs = undoRecordRemovalMs.coerceAtLeast(0)
+        // 负例门槛：提交后新增集合与勾选集合不一致 = 恢复不完整（10 张只恢复 9 张），
+        // 该轮必须无效，不允许计为有效样本。
+        val restoreCompleteness = addedToBinIdentityKeys == selectedIdentityKeys.values.toSet()
         if (!restoreVisible || undoPageRestoreMs < 0 || !restoreCompleteness) {
             // 失败现场：屏幕快照 + 回收站状态，供诊断（原始日志保留在产物里）
             return JSONObject().put("phase", "round").put("librarySize", librarySize)
@@ -845,7 +848,6 @@ class IntentSubmitUndoBenchmarkTest {
         }
         // 负例门槛：提交后新增集合与勾选集合不一致 = 恢复不完整（10 张只恢复 9 张），
         // 该轮必须无效（restoreCompleteness=false），不允许计为有效样本。
-        val restoreCompleteness = addedToBinIdentityKeys == selectedIdentityKeys.values.toSet()
 
         return JSONObject()
             .put("phase", "round")
