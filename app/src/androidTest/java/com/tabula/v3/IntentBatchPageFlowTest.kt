@@ -22,6 +22,8 @@ import com.tabula.v3.data.intent.TextRecognizer
 import com.tabula.v3.data.preferences.AppPreferences
 import com.tabula.v3.data.preferences.RecommendMode
 import com.tabula.v3.data.repository.AtomicRecycleBinStorage
+import com.tabula.v3.data.repository.LocalImageRepository
+import com.tabula.v3.data.repository.mediaIdentityKey
 import com.tabula.v3.data.repository.RecycleBinManager
 import com.tabula.v3.data.repository.RecycleBinStorage
 import java.io.File
@@ -785,6 +787,70 @@ class IntentBatchPageFlowTest {
         } finally {
             stopRelease.countDown()
             commitRelease.countDown()
+            IntentTesseractFactory.override(null)
+        }
+    }
+
+    @Test
+    fun selectSubmitAndUndoWhileContinuedScanIsInFlight() {
+        val fixture = UUID.randomUUID().toString().take(8)
+        val images = stageSegmentImages(fixture, count = 26)
+        val scanEntered = CountDownLatch(1)
+        val scanRelease = CountDownLatch(1)
+        val calls = AtomicInteger()
+        IntentTesseractFactory.override(segmentRecognizer(fixture) {
+            when (calls.incrementAndGet()) {
+                24 -> expiredCoupon
+                25 -> {
+                    scanEntered.countDown()
+                    check(scanRelease.await(90, TimeUnit.SECONDS))
+                    expiredCoupon
+                }
+                else -> protectedOrder
+            }
+        })
+        try {
+            startApp()
+            openStagedCleanupCandidates(hasSelectedSource = true)
+            openIntentBatch()
+            waitForTextContaining("已检查 24 / 26 张")
+            val pick = images.keys.single { intentListThumbNodes(it).isNotEmpty() }
+            val gallery = LocalImageRepository(ctx)
+            val fixtureKeys = runBlocking { gallery.loadAllData().allImages }
+                .filter { it.uri in images.values }.associate { it.uri to it.mediaIdentityKey() }
+            assertEquals(images.size, fixtureKeys.size)
+            val selected = setOf(fixtureKeys.getValue(images.getValue(pick)))
+            val bin = RecycleBinManager.getInstance(ctx)
+            assertTrue(runBlocking { bin.loadRecycleBin() }.isEmpty())
+
+            tap("继续扫描")
+            assertTrue("continued OCR must be in flight", scanEntered.await(30, TimeUnit.SECONDS))
+            waitForTextContaining("停止")
+            assertTrue("select the already published row during OCR", tapIntentThumb(pick, expectedSelected = 1))
+            assertTrue("submit while OCR is still held", clickSubmit())
+            val added = runBlocking { bin.loadRecycleBin() }.map { it.mediaIdentityKey() }.toSet()
+            assertEquals("only the published and selected identity may be added", selected, added)
+
+            tap("撤销")
+            val deadline = now() + 10000
+            while (now() < deadline && runBlocking { bin.loadRecycleBin() }.isNotEmpty()) {
+                android.os.SystemClock.sleep(50)
+            }
+            assertTrue("undo must remove the receipt while the old OCR call is held",
+                runBlocking { bin.loadRecycleBin() }.isEmpty())
+            val restored = runBlocking { gallery.loadAllData().allImages }
+                .filter { it.uri in images.values }.map { it.mediaIdentityKey() }.toSet()
+            assertEquals(fixtureKeys.values.toSet(), restored)
+            android.util.Log.i("SubmitUndoBenchmark", org.json.JSONObject()
+                .put("phase", "intent-inflight-scan-evidence")
+                .put("selectedIdentityKeys", org.json.JSONArray(selected.sorted()))
+                .put("addedIdentityKeys", org.json.JSONArray(added.sorted()))
+                .put("restoredSelectedIdentityKeys", org.json.JSONArray(restored.intersect(added).sorted()))
+                .put("galleryFixtureCountAfterUndo", restored.size)
+                .put("binRowsAfterUndo", 0)
+                .toString())
+        } finally {
+            scanRelease.countDown()
             IntentTesseractFactory.override(null)
         }
     }

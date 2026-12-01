@@ -30,6 +30,10 @@ on:
         type: choice
         default: 'off'
         options: ['off', probe, matrix]
+      submit_undo_scan_evidence:
+        description: 'Also verify commit and undo during an in-flight scan on the 100-row job'
+        type: boolean
+        default: false
       submit_undo_size:
         description: '#117 library size; use one size for an isolated infrastructure rerun'
         type: choice
@@ -486,6 +490,7 @@ jobs:
     env:
       SUBMIT_UNDO_MODE: ${{ inputs.submit_undo_mode }}
       SUBMIT_UNDO_SIZE: ${{ matrix.size }}
+      SUBMIT_UNDO_SCAN_EVIDENCE: ${{ inputs.submit_undo_scan_evidence }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:

@@ -512,8 +512,28 @@ class IntentSubmitUndoBenchmarkTest {
         }
     }
 
-    private fun actionable(label: String): AccessibilityNodeInfo? {
-        val node = find(label) ?: return null
+    private fun observedUndo(): AccessibilityNodeInfo? {
+        val root = ins.uiAutomation.rootInActiveWindow ?: return null
+        var saving = false
+        var undo: AccessibilityNodeInfo? = null
+        fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 30 || saving) return
+            val labels = listOf(node.text?.toString(), node.contentDescription?.toString())
+            if ("正在移入回收站…" in labels) {
+                saving = true
+                return
+            }
+            if (undo == null && "撤销" in labels) undo = actionableAncestor(node)
+            for (index in 0 until node.childCount) walk(node.getChild(index), depth + 1)
+        }
+        walk(root, 0)
+        return undo.takeUnless { saving }
+    }
+
+    private fun actionable(label: String): AccessibilityNodeInfo? =
+        find(label)?.let(::actionableAncestor)
+
+    private fun actionableAncestor(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         return generateSequence(node) { it.parent }.firstOrNull {
             it.isVisibleToUser && it.isEnabled && it.isClickable &&
                 !Rect().also(it::getBoundsInScreen).isEmpty
@@ -632,7 +652,7 @@ class IntentSubmitUndoBenchmarkTest {
         val readyMs = requireNotNull(awaitValue(60000) {
             val started = mono()
             polls++
-            val button = if (screenTexts().any { it == "正在移入回收站…" }) null else actionable("撤销")
+            val button = observedUndo()
             val finished = mono()
             if (button == null) {
                 previousPollEnd = finished
@@ -645,7 +665,7 @@ class IntentSubmitUndoBenchmarkTest {
         }) { "撤销未就绪" }
         log(JSONObject().put("phase", "intent-undo-observed")
             .put("atElapsedMs", successfulPollEnd).put("submitStartElapsedMs", submitStart)
-            .put("pollSleepMs", awaitValuePollMs).put("pollCount", polls)
+            .put("pollSleepMs", awaitValuePollMs).put("pollCount", polls).put("rootQueriesPerPoll", 1)
             .put("lastMissEndElapsedMs", previousPollEnd)
             .put("successfulPollStartElapsedMs", successfulPollStart))
 

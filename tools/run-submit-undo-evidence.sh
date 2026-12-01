@@ -43,4 +43,16 @@ timeout -k 30s "$duration" adb shell am instrument -w -r \
     > "$results/instrumentation.txt" 2>&1 || status=$?
 printf '%s\n' "$status" > "$results/instrumentation-exit-code.txt"
 cat "$results/instrumentation.txt"
+if [[ "$status" == 0 && "${SUBMIT_UNDO_SCAN_EVIDENCE:-false}" == true && "$SUBMIT_UNDO_SIZE" == 100 ]]; then
+    scan_status=0
+    timeout -k 15s 300s adb shell am instrument -w -r \
+        -e class 'com.tabula.v3.IntentBatchPageFlowTest#selectSubmitAndUndoWhileContinuedScanIsInFlight' \
+        com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner \
+        > "$results/instrumentation-inflight-scan.txt" 2>&1 || scan_status=$?
+    printf '%s\n' "$scan_status" > "$results/instrumentation-inflight-scan-exit-code.txt"
+    cat "$results/instrumentation-inflight-scan.txt"
+    if [[ "$scan_status" != 0 ]]; then exit "$scan_status"; fi
+    grep -q '^INSTRUMENTATION_CODE: -1' "$results/instrumentation-inflight-scan.txt"
+    ! grep -Eq '^INSTRUMENTATION_STATUS_CODE: -(1|2|3|4)|^INSTRUMENTATION_FAILED:' "$results/instrumentation-inflight-scan.txt"
+fi
 exit "$status"
