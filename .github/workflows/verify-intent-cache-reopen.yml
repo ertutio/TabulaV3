@@ -40,10 +40,10 @@ jobs:
         run: |
           # 尽力执行：复用有效缓存 → 临时文件下载 → 校验后移入；
           # 预取失败只告警，不阻断 Gradle（真正的失败判定留给测试）。
-          bash tools/prefetch-robolectric-jar.sh
+          bash tools/prefetch-robolectric-jar.sh 9-robolectric-4913185-2-i6 4.4_r1-robolectric-r2-i6
 
       - name: Unit regressions
-        run: bash ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest
+        run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:testDebugUnitTest
 
       - name: Collect cache reopen measurements
         if: always()
