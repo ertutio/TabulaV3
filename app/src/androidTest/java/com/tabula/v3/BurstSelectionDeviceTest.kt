@@ -1008,7 +1008,16 @@ class BurstSelectionDeviceTest {
     private fun photoBounds(photo: ImageFile): Rect {
         waitFor(photo.displayName)
         val displayed = requireNotNull(find(photo.displayName))
-        return Rect().also(displayed::getBoundsInScreen)
+        val bounds = Rect().also(displayed::getBoundsInScreen)
+        val screenshot = requireNotNull(ins.uiAutomation.takeScreenshot())
+        try {
+            check(bounds.intersect(0, 0, screenshot.width, screenshot.height)) {
+                "比对画布未出现在显示器内，画布=$bounds，截图=${screenshot.width}×${screenshot.height}"
+            }
+            return bounds
+        } finally {
+            screenshot.recycle()
+        }
     }
 
     private fun doubleTapPhoto(x: Int, y: Int) {
