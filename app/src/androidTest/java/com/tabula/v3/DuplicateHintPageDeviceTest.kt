@@ -627,7 +627,7 @@ class DuplicateHintPageDeviceTest {
     }
 
     @Test
-    fun visualCollisionShowsMetadataWithoutSettingExactDeletionEvidence() = runBlocking {
+    fun visualCollisionShowsMetadataWithoutSettingExactDeletionEvidence(): Unit = runBlocking {
         val source = awaitImageOf(insertVisualVersion("100", "Visual originals", 92))
         val candidate = awaitImageOf(insertVisualVersion("900", "Visual exports", 75))
         val sourceHash = PerceptualHash.computeDHash(ctx, source.uri)
@@ -677,11 +677,17 @@ class DuplicateHintPageDeviceTest {
             android.os.SystemClock.sleep(150)
         }
         assertTrue("复核通过后必须出现系统删除确认框", systemDeleteDialogFocused())
-        shell("input keyevent KEYCODE_BACK")
+        assertTrue("必须在系统删除确认框点击 Deny", tapByBounds("Deny"))
         waitFor("已选 1 项")
         assertFalse("下一条用例开始前系统删除框必须关闭", systemDeleteDialogFocused())
-        assertTrue(digests.digest(source) is ContentDigestCalculator.Result.Success)
-        assertTrue(digests.digest(candidate) is ContentDigestCalculator.Result.Success)
+        assertEquals(ctx.packageName, ins.uiAutomation.rootInActiveWindow?.packageName?.toString())
+        assertEquals(
+            listOf(source.mediaIdentityKey()),
+            bin.loadRecycleBin().map { it.mediaIdentityKey() }
+        )
+        assertEquals(sourceDigest, digests.digest(source))
+        assertEquals(candidateDigest, digests.digest(candidate))
+        android.util.Log.i("DupHintPage", "visual collision: clicked system Deny, app foreground, source and bin record unchanged")
     }
 
     @Test

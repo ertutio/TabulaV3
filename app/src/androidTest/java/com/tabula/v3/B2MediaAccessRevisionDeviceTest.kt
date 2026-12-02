@@ -3,6 +3,9 @@ package com.tabula.v3
 import android.Manifest
 import android.content.ContentUris
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.graphics.Rect
 import android.content.pm.PackageManager
 import android.os.Build
@@ -20,6 +23,7 @@ import com.tabula.v3.FullPartialFullStateContract.visibleDisplayNameListOrNull
 import com.tabula.v3.data.intent.IntentVerdictCache
 import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.data.repository.LocalImageRepository
+import com.tabula.v3.data.repository.PerceptualHash
 import com.tabula.v3.data.repository.RecycleBinManager
 import com.tabula.v3.data.repository.mediaIdentityKey
 import com.tabula.v3.permission.MediaPermissionPolicy
@@ -30,6 +34,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.ByteArrayOutputStream
+import java.io.File
+import kotlin.math.abs
 
 /**
  * PR72/PR79 后续（2026-11-14）：真实 MainActivity 权限变化（**PARTIAL(B)→FULL
@@ -148,6 +155,18 @@ class B2MediaAccessRevisionDeviceTest {
     private val scenario = InstrumentationRegistry.getArguments().getString("b2MediaAccessScenario")
     private val narrowRecycleVisualScenario = scenario == "recycle-visual-narrowed"
     private var recycleVisualSeed: ImageFile? = null
+    private fun visualPng(color: Int): ByteArray {
+        val bitmap = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
+        return try {
+            bitmap.eraseColor(color)
+            ByteArrayOutputStream().use { output ->
+                check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
+                output.toByteArray()
+            }
+        } finally {
+            bitmap.recycle()
+        }
+    }
     private val narrowPartialOcrScenario = scenario == "partial-ocr-narrowed"
     private val partialOcrScenario = scenario == "partial-ocr" || narrowPartialOcrScenario
     private val FIXTURE_DIR = if (partialOcrScenario) {
@@ -168,6 +187,8 @@ class B2MediaAccessRevisionDeviceTest {
 
     /** B 集合（PARTIAL 选中集）与命名全集（哨兵除外）。 */
     private val B_NAMES = listOf(B1_NAME, B2_NAME)
+    private val visualColors = mapOf(B1_NAME to Color.GREEN, B2_NAME to Color.rgb(230, 8, 130))
+    private val visualPngs by lazy { visualColors.mapValues { (_, color) -> visualPng(color) } }
     private val MEMBER_NAMES = listOf(G1_NAME, G2_NAME, G3_NAME, N1_NAME, B1_NAME, B2_NAME)
     private val NAMED_NAMES = listOf(SENTINEL_NAME) + MEMBER_NAMES
 
@@ -315,15 +336,20 @@ class B2MediaAccessRevisionDeviceTest {
             }
         )
         if (partialOcrScenario) writePartialOcrTemplate()
+        if (narrowRecycleVisualScenario) {
+            for (name in names) writeShellPng(visualPngs.getValue(name), name)
+        }
         // 模板复制落盘（cp 循环 + 逐文件 touch -t）
         val writeScript = buildString {
-            if (!partialOcrScenario) {
+            if (!partialOcrScenario && !narrowRecycleVisualScenario) {
                 append("mkdir -p $FIXTURE_ABS_DIR\n")
                 append("echo $PNG_BASE64 | base64 -d > $FIXTURE_ABS_DIR/.tpl.png\n")
             }
-            append("for n in ")
-            names.forEach { append("$it ") }
-            append("; do cp $FIXTURE_ABS_DIR/.tpl.png $FIXTURE_ABS_DIR/\$n; done\n")
+            if (!narrowRecycleVisualScenario) {
+                append("for n in ")
+                names.forEach { append("$it ") }
+                append("; do cp $FIXTURE_ABS_DIR/.tpl.png $FIXTURE_ABS_DIR/\$n; done\n")
+            }
             for (name in names) {
                 append("touch -t ${touchTimeOf(name)} $FIXTURE_ABS_DIR/$name\n")
             }
@@ -373,7 +399,11 @@ class B2MediaAccessRevisionDeviceTest {
     private fun writePartialOcrTemplate() {
         val fixture = InstrumentationRegistry.getInstrumentation().context.assets
             .open("intent_samples/hard-blurry-02.png").use { it.readBytes() }
-        val template = "$FIXTURE_ABS_DIR/.tpl.png"
+        writeShellPng(fixture, ".tpl.png")
+    }
+
+    private fun writeShellPng(fixture: ByteArray, name: String) {
+        val template = "$FIXTURE_ABS_DIR/$name"
         ui.shellScript("mkdir -p $FIXTURE_ABS_DIR && : > $template")
         val chunkSize = 1536
         for (offset in fixture.indices step chunkSize) {
@@ -382,7 +412,7 @@ class B2MediaAccessRevisionDeviceTest {
             ui.shellScript("printf %s $encoded | base64 -d >> $template")
         }
         assertEquals(
-            "OCR 样图必须完整写入 shell 模板",
+            "样图必须完整写入 shell 模板",
             fixture.size.toString(), ui.shellScript("wc -c < $template").trim()
         )
     }
@@ -637,7 +667,7 @@ class B2MediaAccessRevisionDeviceTest {
             uri = ContentUris.withAppendedId(MediaStore.Images.Media.getContentUri(volume), id),
             displayName = B1_NAME,
             dateModified = 0L,
-            size = Base64.decode(PNG_BASE64, Base64.DEFAULT).size.toLong(),
+            size = visualPngs.getValue(B1_NAME).size.toLong(),
             width = 96,
             height = 96,
             bucketDisplayName = FIXTURE_DIR.trimEnd('/').substringAfterLast('/'),
@@ -658,7 +688,25 @@ class B2MediaAccessRevisionDeviceTest {
         val recycleBin = RecycleBinManager.getInstance(ctx)
         val source = checkNotNull(recycleVisualSeed)
         val library = LocalImageRepository(ctx)
-        assertEquals(B_NAMES.toSet(), runBlocking { library.getAllImages().map { it.displayName }.toSet() })
+        val granted = runBlocking { library.getAllImages() }
+        assertEquals(B_NAMES.toSet(), granted.map { it.displayName }.toSet())
+        assertEquals(source.uri, granted.single { it.displayName == B1_NAME }.uri)
+        val hashes = granted.map { image ->
+            val decoded = ctx.contentResolver.openInputStream(image.uri)?.use { BitmapFactory.decodeStream(it) }
+            checkNotNull(decoded) { "${image.displayName} 必须可从实际获准 URI 解码" }
+            try {
+                assertEquals(96, decoded.width)
+                assertEquals(96, decoded.height)
+                assertEquals(visualColors.getValue(image.displayName), decoded.getPixel(48, 48))
+            } finally {
+                decoded.recycle()
+            }
+            val result = runBlocking { PerceptualHash.computeDHash(ctx, image.uri) }
+            assertTrue("${image.displayName} 必须可算生产 dHash，实际为 $result", result is PerceptualHash.HashResult.Success)
+            (result as PerceptualHash.HashResult.Success).hash
+        }
+        assertEquals("颜色不同的两张平涂照片必须产生已知视觉碰撞", listOf(0L, 0L), hashes)
+        Log.i(TAG, "recycle visual before narrowing: both granted URI bitmaps decoded and production dHash matched")
         ui.clickNode(ui.waitFor("回收站"), "recycle-visual-open-bin")
         ui.waitFor("1 项待处理")
         val bounds = Rect().apply { ui.waitFor(B1_NAME).getBoundsInScreen(this) }
@@ -667,7 +715,17 @@ class B2MediaAccessRevisionDeviceTest {
         ui.tap("可能是其他版本")
         ui.waitFor("回收站照片")
         ui.tap("下一张")
-        ui.waitFor(B2_NAME)
+        val candidateBounds = Rect()
+        ui.await("recycle visual candidate bitmap $B2_NAME", condition = {
+            val nodes = mutableListOf<AccessibilityNodeInfo>()
+            ui.findAll(ui.ins.uiAutomation.rootInActiveWindow, B2_NAME, nodes)
+            nodes.firstOrNull { it.contentDescription?.toString() == B2_NAME }
+                ?.getBoundsInScreen(candidateBounds)
+            !candidateBounds.isEmpty
+        })
+        val candidateColor = visualColors.getValue(B2_NAME)
+        val beforeHits = saveVisualPixelEvidence("recycle-visual-before-narrowing", candidateBounds, candidateColor)
+        assertTrue("收窄前应实际渲染 B2 特有颜色，采样命中 $beforeHits", beforeHits >= 16)
 
         narrowSelectionToB1("recycle-visual-narrow")
         assertEquals(
@@ -683,11 +741,39 @@ class B2MediaAccessRevisionDeviceTest {
         ui.awaitGone(B2_NAME, timeoutMs = 2000)
         ui.tap("可能是其他版本")
         ui.waitFor("在已检查的图库照片中未找到可能的版本")
+        ui.awaitGone(B2_NAME, timeoutMs = 2000)
         val recycleKeys = runBlocking { recycleBin.loadRecycleBin().map { it.mediaIdentityKey() } }
         assertEquals(listOf(source.mediaIdentityKey()), recycleKeys)
         assertEquals("授权刷新不得改动系统媒体", storeRows, shellStoreRows())
         ui.dumpTree("recycle-visual-narrowed")
-        ui.saveScreenshot("recycle-visual-narrowed")
+        val afterHits = saveVisualPixelEvidence("recycle-visual-narrowed", candidateBounds, candidateColor)
+        assertEquals("重开比对后旧候选画布不得残留 B2 特有颜色", 0, afterHits)
+        Log.i(TAG, "recycle visual pixels before=$beforeHits after=$afterHits")
+    }
+
+    private fun saveVisualPixelEvidence(tag: String, region: Rect, color: Int): Int {
+        val bytes = ui.shellBytes("screencap -p")
+        val screen = checkNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size))
+        try {
+            val clipped = Rect(region)
+            check(clipped.intersect(0, 0, screen.width, screen.height)) { "候选画布超出设备截图：$region" }
+            val directory = File(checkNotNull(ctx.getExternalFilesDir(null)), "cloud-ui-failures")
+            check(directory.isDirectory || directory.mkdirs())
+            File(directory, "partial-selection-$tag.png").writeBytes(bytes)
+            var hits = 0
+            for (y in clipped.top until clipped.bottom step 12) {
+                for (x in clipped.left until clipped.right step 12) {
+                    val pixel = screen.getPixel(x, y)
+                    if (abs(Color.red(pixel) - Color.red(color)) < 16 &&
+                        abs(Color.green(pixel) - Color.green(color)) < 16 &&
+                        abs(Color.blue(pixel) - Color.blue(color)) < 16
+                    ) hits++
+                }
+            }
+            return hits
+        } finally {
+            screen.recycle()
+        }
     }
 
     // ==================== 测试主体（单方法，probe OK(1) 精确门） ====================

@@ -7,13 +7,22 @@ on:
       # #105：副本扫描性能测量与设备复核都在本分支上验
       - perf/duplicate-scan-identity-105
   workflow_dispatch:
+    inputs:
+      scope:
+        description: Device verification scope
+        type: choice
+        default: full
+        options:
+          - full
+          - visual-collision
+          - visual-narrowed
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: duplicate-versions-${{ github.ref }}
+  group: duplicate-versions-${{ github.ref }}-${{ inputs.scope || 'full' }}
   cancel-in-progress: true
 
 jobs:
@@ -101,8 +110,10 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Run recent albums device test
+      - name: Run duplicate versions device tests
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        env:
+          VERIFY_SCOPE: ${{ inputs.scope || 'full' }}
         with:
           api-level: 36
           target: google_apis
@@ -117,46 +128,27 @@ jobs:
             # runner 用 /bin/sh 且按行逐条执行 —— 不用续行，不用 pipefail
             set -eux
             mkdir -p device-results
+            case "$VERIFY_SCOPE" in full|visual-collision|visual-narrowed) ;; *) exit 2 ;; esac
             adb install -r device-apks/app-debug.apk
             adb install -r device-apks/app-debug-androidTest.apk
-            adb shell pm grant com.tabula.v3.recyclebin.test android.permission.READ_MEDIA_IMAGES || true
-            adb shell pm grant com.tabula.v3.recyclebin.test android.permission.READ_MEDIA_VISUAL_USER_SELECTED || true
             adb shell wm size > device-results/display.txt || true
             adb shell wm density >> device-results/display.txt || true
-            adb shell cmd uimode night yes >> device-results/display.txt || true
             cat device-results/display.txt
-            # 测试类分别运行、分别保存输出
-            timeout 900s adb shell am instrument -w -r -e class com.tabula.v3.DuplicateVersionsDeviceTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-dup.txt 2>&1 || true
-            cat device-results/instrumentation-dup.txt
-            timeout 900s adb shell am instrument -w -r -e class com.tabula.v3.DuplicateDeleteGateDeviceTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-gate.txt 2>&1 || true
-            cat device-results/instrumentation-gate.txt
-            adb logcat -c
-            timeout 900s adb shell am instrument -w -r -e class com.tabula.v3.DuplicateHintPageDeviceTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-hint.txt 2>&1 || true
-            adb logcat -d -v threadtime -s DupHintPage ActivityTaskManager AndroidRuntime > device-results/hint-logcat.txt 2>&1 || true
-            cat device-results/instrumentation-hint.txt
-            adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/recycle-visual-evidence device-results/visual-compare || true
-            adb shell cmd uimode night no
-            adb shell pm clear com.tabula.v3.recyclebin.test
-            adb shell content query --uri content://media/external/images/media --projection _id > device-results/media-before-narrowing.txt 2>&1
-            grep -Fx 'No result found.' device-results/media-before-narrowing.txt
-            adb logcat -c
-            timeout 480s adb shell am instrument -w -r -e allowSyntheticMediaProbe true -e b2MediaAccessScenario recycle-visual-narrowed -e class 'com.tabula.v3.B2MediaAccessRevisionDeviceTest#partialToFullUpgradeViaInSessionGrantRerunsScanAndConsumesFullPool' com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-visual-narrowed.txt 2>&1 || true
-            adb logcat -d -v threadtime -s B2MediaRevision PartialSelection ActivityTaskManager AndroidRuntime > device-results/visual-narrowed-logcat.txt 2>&1 || true
-            cat device-results/instrumentation-visual-narrowed.txt
-            adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/cloud-ui-failures device-results/visual-narrowed || true
-            grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-dup.txt > device-results/summary.txt
+            if [ "$VERIFY_SCOPE" != visual-narrowed ]; then adb shell pm grant com.tabula.v3.recyclebin.test android.permission.READ_MEDIA_IMAGES || true; adb shell pm grant com.tabula.v3.recyclebin.test android.permission.READ_MEDIA_VISUAL_USER_SELECTED || true; adb shell cmd uimode night yes >> device-results/display.txt || true; fi
+            if [ "$VERIFY_SCOPE" = full ]; then timeout 900s adb shell am instrument -w -r -e class com.tabula.v3.DuplicateVersionsDeviceTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-dup.txt 2>&1 || true; cat device-results/instrumentation-dup.txt; fi
+            if [ "$VERIFY_SCOPE" = full ]; then timeout 900s adb shell am instrument -w -r -e class com.tabula.v3.DuplicateDeleteGateDeviceTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-gate.txt 2>&1 || true; cat device-results/instrumentation-gate.txt; fi
+            if [ "$VERIFY_SCOPE" = full ]; then adb logcat -c; timeout 900s adb shell am instrument -w -r -e class com.tabula.v3.DuplicateHintPageDeviceTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-hint.txt 2>&1 || true; fi
+            if [ "$VERIFY_SCOPE" = visual-collision ]; then adb logcat -c; timeout 300s adb shell am instrument -w -r -e class 'com.tabula.v3.DuplicateHintPageDeviceTest#visualCollisionShowsMetadataWithoutSettingExactDeletionEvidence' com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-hint.txt 2>&1 || true; fi
+            if [ "$VERIFY_SCOPE" != visual-narrowed ]; then adb logcat -d -v threadtime -s DupHintPage ActivityTaskManager AndroidRuntime > device-results/hint-logcat.txt 2>&1 || true; cat device-results/instrumentation-hint.txt; adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/recycle-visual-evidence device-results/visual-compare || true; fi
+            if [ "$VERIFY_SCOPE" != visual-collision ]; then adb shell cmd uimode night no && adb shell pm clear com.tabula.v3.recyclebin.test && adb shell content query --uri content://media/external/images/media --projection _id > device-results/media-before-narrowing.txt 2>&1 && grep -Fx 'No result found.' device-results/media-before-narrowing.txt && adb logcat -c; fi
+            if [ "$VERIFY_SCOPE" != visual-collision ]; then timeout 480s adb shell am instrument -w -r -e allowSyntheticMediaProbe true -e b2MediaAccessScenario recycle-visual-narrowed -e class 'com.tabula.v3.B2MediaAccessRevisionDeviceTest#partialToFullUpgradeViaInSessionGrantRerunsScanAndConsumesFullPool' com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-visual-narrowed.txt 2>&1 || true; fi
+            if [ "$VERIFY_SCOPE" != visual-collision ]; then adb logcat -d -v threadtime -s B2MediaRevision PartialSelection ActivityTaskManager AndroidRuntime > device-results/visual-narrowed-logcat.txt 2>&1 || true; cat device-results/instrumentation-visual-narrowed.txt; adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/cloud-ui-failures device-results/visual-narrowed || true; fi
+            grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-*.txt > device-results/summary.txt
             cat device-results/summary.txt
-            # 精确断言：不接受任意 "OK (N tests)"。
-            # hint 类是真实回收站页面链路，此前漏跑；它依赖系统删除确认框
-            # （MediaStore.createDeleteRequest），用例内已处理。
-            # #105：dup 类新增 3 条（跨卷同数值 ID、回收站成员不算留存证据、
-            # 永久删除前用新算摘要复核），6 → 9。
-            grep -Fx 'OK (9 tests)' device-results/instrumentation-dup.txt
-            grep -Fx 'OK (4 tests)' device-results/instrumentation-gate.txt
-            grep -Fx 'OK (6 tests)' device-results/instrumentation-hint.txt
-            grep -Fx 'OK (1 test)' device-results/instrumentation-visual-narrowed.txt
-            test -s device-results/visual-compare/recycle-visual-source.png
-            test -s device-results/visual-compare/recycle-visual-candidate.png
+            if [ "$VERIFY_SCOPE" = full ]; then grep -Fx 'OK (9 tests)' device-results/instrumentation-dup.txt && grep -Fx 'OK (4 tests)' device-results/instrumentation-gate.txt && grep -Fx 'OK (6 tests)' device-results/instrumentation-hint.txt; fi
+            if [ "$VERIFY_SCOPE" = visual-collision ]; then grep -Fx 'OK (1 test)' device-results/instrumentation-hint.txt; fi
+            if [ "$VERIFY_SCOPE" != visual-narrowed ]; then test -s device-results/visual-compare/recycle-visual-source.png && test -s device-results/visual-compare/recycle-visual-candidate.png; fi
+            if [ "$VERIFY_SCOPE" != visual-collision ]; then grep -Fx 'OK (1 test)' device-results/instrumentation-visual-narrowed.txt && test -s device-results/visual-narrowed/partial-selection-recycle-visual-before-narrowing.png && test -s device-results/visual-narrowed/partial-selection-recycle-visual-narrowed.png; fi
       - name: Summarise
         if: always()
         run: |
