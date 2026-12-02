@@ -1,0 +1,124 @@
+name: Measure gallery entry on emulator
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/measure-gallery-entry.yml'
+      - 'tools/measure-gallery-entry.py'
+      - 'tools/run-gallery-entry-evidence.sh'
+      - 'app/src/androidTest/java/com/tabula/v3/GalleryEntryFixturePreflightTest.kt'
+      - 'gallery-fixture-publisher/**'
+      - 'settings.gradle.kts'
+  workflow_dispatch:
+    inputs:
+      workload:
+        description: 'Probe one 100-row round, or take three rounds at each matrix size'
+        type: choice
+        default: probe
+        options: [probe, matrix, preflight]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gallery-entry-${{ github.ref }}-${{ inputs.workload }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Build debug and fixture preflight APKs
+        run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:assembleDebug :app:assembleDebugAndroidTest :gallery-fixture-publisher:assembleDebug
+      - name: Record build revision and APK hashes
+        run: |
+          mkdir gallery-apks
+          cp app/build/outputs/apk/debug/app-debug.apk gallery-apks/
+          cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk gallery-apks/
+          cp gallery-fixture-publisher/build/outputs/apk/debug/gallery-fixture-publisher-debug.apk gallery-apks/
+          git rev-parse HEAD > gallery-apks/head.txt
+          cd gallery-apks
+          sha256sum app-debug.apk app-debug-androidTest.apk gallery-fixture-publisher-debug.apk > sha256.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gallery-entry-apks
+          path: gallery-apks/
+          if-no-files-found: error
+
+  measure:
+    name: Measure ${{ matrix.size }} rows, replicate ${{ matrix.replicate }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        size: ${{ fromJSON(inputs.workload == 'matrix' && '[100,1000]' || (inputs.workload == 'preflight' && '[1000]' || '[100]')) }}
+        replicate: ${{ fromJSON(inputs.workload == 'matrix' && '[1,2,3]' || '[1]') }}
+    env:
+      GALLERY_ROWS: ${{ matrix.size }}
+      GALLERY_REPLICATE: ${{ matrix.replicate }}
+      GALLERY_ROUNDS: '1'
+      GALLERY_PREFLIGHT_ONLY: ${{ inputs.workload == 'preflight' && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Record the independent job and replicate
+        run: |
+          mkdir gallery-evidence
+          printf '{"workflowRunId":"%s","workflowRunAttempt":"%s","job":"%s","checkout":"%s","libraryRows":%s,"replicate":%s}\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" "$(git rev-parse HEAD)" \
+            "$GALLERY_ROWS" "$GALLERY_REPLICATE" > gallery-evidence/replicate.json
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: gallery-entry-apks
+          path: gallery-apks/
+      - name: Verify and stage the exact build APKs
+        run: |
+          test "$(cat gallery-apks/head.txt)" = "$(git rev-parse HEAD)"
+          (cd gallery-apks && sha256sum -c sha256.txt)
+          cp gallery-apks/head.txt gallery-evidence/build-head.txt
+          cp gallery-apks/sha256.txt gallery-evidence/build-apk-sha256.txt
+          mkdir -p app/build/outputs/apk/debug app/build/outputs/apk/androidTest/debug
+          cp gallery-apks/app-debug.apk app/build/outputs/apk/debug/
+          cp gallery-apks/app-debug-androidTest.apk app/build/outputs/apk/androidTest/debug/
+          mkdir -p gallery-fixture-publisher/build/outputs/apk/debug
+          cp gallery-apks/gallery-fixture-publisher-debug.apk gallery-fixture-publisher/build/outputs/apk/debug/
+      - name: Prepare image library and KVM
+        run: |
+          python3 -m pip install --disable-pip-version-check Pillow==10.4.0
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Observe real launcher and staged cleanup
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 3072M
+          disk-size: 8G
+          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
+          disable-animations: true
+          script: bash tools/run-gallery-entry-evidence.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: gallery-entry-${{ inputs.workload || 'probe' }}-${{ matrix.size }}-replicate-${{ matrix.replicate }}
+          path: |
+            gallery-evidence/
+            !gallery-evidence/fixture-files/**
+          if-no-files-found: warn

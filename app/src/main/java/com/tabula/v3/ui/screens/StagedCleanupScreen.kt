@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -33,22 +34,30 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.tabula.v3.BuildConfig
 import com.tabula.v3.data.cleanup.StagedCleanupDayGroup
 import com.tabula.v3.data.cleanup.StagedCleanupRules
 import com.tabula.v3.data.cleanup.StagedCleanupSelection
@@ -57,6 +66,7 @@ import com.tabula.v3.data.cleanup.cleanupIdentityKey
 import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.di.CoilSetup
 import com.tabula.v3.ui.components.SubPageHeader
+import com.tabula.v3.ui.screens.StagedCleanupViewportProbe.register
 import com.tabula.v3.ui.theme.LocalIsDarkTheme
 import com.tabula.v3.ui.util.HapticFeedback
 import java.text.SimpleDateFormat
@@ -241,6 +251,10 @@ fun StagedCleanupSourcePickerContent(
 }
 
 /** 候选页：按存入日期分组，用户勾选后确认进回收站。 */
+internal const val STAGED_CLEANUP_VIEWPORT_TEST_TAG = "staged-cleanup-viewport"
+internal const val STAGED_CLEANUP_THUMBNAIL_TEST_TAG_PREFIX = "staged-cleanup-loaded:"
+
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun StagedCleanupCandidateContent(
     selection: StagedCleanupSelection,
@@ -378,13 +392,32 @@ fun StagedCleanupCandidateContent(
                 )
             }
         } else {
+            val listState = rememberLazyListState()
+            val probe = if (BuildConfig.DEBUG && StagedCleanupViewportProbe.enabled) {
+                val scope = rememberCoroutineScope()
+                val page = remember(listState, scope) { StagedCleanupViewportProbe.Page(listState, scope) }
+                DisposableEffect(page) {
+                    StagedCleanupViewportProbe.active = page
+                    onDispose {
+                        if (StagedCleanupViewportProbe.active === page) StagedCleanupViewportProbe.active = null
+                    }
+                }
+                page
+            } else null
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .then(if (BuildConfig.DEBUG) {
+                        Modifier.testTag(STAGED_CLEANUP_VIEWPORT_TEST_TAG)
+                            .semantics { testTagsAsResourceId = true }
+                    } else Modifier),
                 contentPadding = PaddingValues(bottom = 12.dp)
             ) {
+                val input = probe?.let { mutableListOf<StagedCleanupViewportProbe.Slot>() }
                 if (selection.oldGroups.isNotEmpty()) {
+                    input?.register("old_header")
                     item(key = "old_header") {
                         StagedCleanupSectionHeader(
                             title = "超过 ${StagedCleanupRules.DEFAULT_RETENTION_DAYS} 天（建议清理）",
@@ -394,7 +427,9 @@ fun StagedCleanupCandidateContent(
                         )
                     }
                     selection.oldGroups.forEach { group ->
-                        item(key = "old_day_${group.dayStartMillis}") {
+                        val key = "old_day_${group.dayStartMillis}"
+                        input?.register(key, group.images)
+                        item(key = key) {
                             StagedCleanupDaySection(
                                 group = group,
                                 selectedIdentityKeys = selectedIdentityKeys,
@@ -411,6 +446,7 @@ fun StagedCleanupCandidateContent(
                 }
 
                 if (selection.recentGroups.isNotEmpty()) {
+                    input?.register("recent_header")
                     item(key = "recent_header") {
                         StagedCleanupSectionHeader(
                             title = "最近 ${StagedCleanupRules.DEFAULT_RETENTION_DAYS} 天",
@@ -420,7 +456,9 @@ fun StagedCleanupCandidateContent(
                         )
                     }
                     selection.recentGroups.forEach { group ->
-                        item(key = "recent_day_${group.dayStartMillis}") {
+                        val key = "recent_day_${group.dayStartMillis}"
+                        input?.register(key, group.images)
+                        item(key = key) {
                             StagedCleanupDaySection(
                                 group = group,
                                 selectedIdentityKeys = selectedIdentityKeys,
@@ -437,6 +475,7 @@ fun StagedCleanupCandidateContent(
                 }
 
                 if (selection.unknownTimeImages.isNotEmpty()) {
+                    input?.register("unknown_header")
                     item(key = "unknown_header") {
                         StagedCleanupSectionHeader(
                             title = "存入时间未知",
@@ -445,6 +484,7 @@ fun StagedCleanupCandidateContent(
                             secondaryTextColor = secondaryTextColor
                         )
                     }
+                    input?.register("unknown_row", selection.unknownTimeImages)
                     item(key = "unknown_row") {
                         Text(
                             text = "这些照片相册没有记录存入时间，因此无法判断新旧。" +
@@ -467,6 +507,7 @@ fun StagedCleanupCandidateContent(
                         )
                     }
                 }
+                if (input != null) probe.registerInput(input)
             }
 
             // ========== 底部操作条 ==========
@@ -669,12 +710,21 @@ private fun StagedCleanupDaySection(
                 rowImages.forEach { image ->
                     val identityKey = cleanupIdentityKey(image)
                     val isSelected = identityKey in selectedIdentityKeys
+                    val thumbnailLoaded = if (BuildConfig.DEBUG) {
+                        remember(identityKey, image.uri) { mutableStateOf(false) }
+                    } else null
+                    val thumbnailDrawn = if (BuildConfig.DEBUG) {
+                        remember(identityKey, image.uri) { mutableStateOf(false) }
+                    } else null
                     Box(
                         modifier = Modifier
                             .weight(1f)
                             .aspectRatio(1f)
                             .clip(RoundedCornerShape(8.dp))
                             .background(cardColor)
+                            .then(if (thumbnailDrawn?.value == true) {
+                                Modifier.testTag(STAGED_CLEANUP_THUMBNAIL_TEST_TAG_PREFIX + identityKey)
+                            } else Modifier)
                             .clickable {
                                 HapticFeedback.lightTap(context)
                                 onToggleImage(image)
@@ -688,7 +738,21 @@ private fun StagedCleanupDaySection(
                             contentDescription = image.displayName,
                             imageLoader = imageLoader,
                             contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
+                            onLoading = {
+                                thumbnailLoaded?.value = false
+                                thumbnailDrawn?.value = false
+                            },
+                            onSuccess = { thumbnailLoaded?.value = true },
+                            onError = {
+                                thumbnailLoaded?.value = false
+                                thumbnailDrawn?.value = false
+                            },
+                            modifier = Modifier.fillMaxSize().then(if (BuildConfig.DEBUG) {
+                                Modifier.drawWithContent {
+                                    drawContent()
+                                    if (thumbnailLoaded?.value == true) thumbnailDrawn?.value = true
+                                }
+                            } else Modifier)
                         )
                         if (isSelected) {
                             Box(

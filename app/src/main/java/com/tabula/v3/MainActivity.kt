@@ -1845,13 +1845,13 @@ private fun TabulaApp(
                 val visibleByIdentity = if (checkVisibility) {
                     LocalImageRepository(context).loadAllData().allImages.associateBy { it.mediaIdentityKey() }
                 } else emptyMap()
+                val visibilityEnd = if (measureUndo) SystemClock.elapsedRealtime() else 0L
                 if (measureUndo) {
-                    val end = SystemClock.elapsedRealtime()
                     Log.i("SubmitUndoBenchmark", JSONObject()
                         .put("phase", "undo-in-call")
-                        .put("atElapsedMs", end)
+                        .put("atElapsedMs", visibilityEnd)
                         .put("verifyDeletionStateMs", verifyEnd - verifyStart)
-                        .put("restoreVisibilityQueryMs", if (checkVisibility) end - visibilityStart else -1L)
+                        .put("restoreVisibilityQueryMs", if (checkVisibility) visibilityEnd - visibilityStart else -1L)
                         .put("verifiableUris", verifiable.size)
                         .toString())
                 }
@@ -1869,6 +1869,14 @@ private fun TabulaApp(
                         RestoreDecision.DROP_MISSING -> missing += image
                         RestoreDecision.KEEP_UNKNOWN -> keptUnknown++
                     }
+                }
+                if (measureUndo && checkVisibility) {
+                    Log.i("SubmitUndoBenchmark", JSONObject()
+                        .put("phase", "undo-exact-media-query")
+                        .put("atElapsedMs", visibilityEnd)
+                        .put("receipt", undo?.records?.firstOrNull()?.deletedAt)
+                        .put("identityKeys", JSONArray(restorable.map { it.mediaIdentityKey() }.sorted()))
+                        .toString())
                 }
                 // 单一记录事务：只移除核验通过的条目；未知项原样保留。
                 val restored: List<ImageFile>
@@ -2203,6 +2211,14 @@ private fun TabulaApp(
                                 "intentSaving=$intentBatchSaving burstCommitting=$burstCommitting"
                         }
                         if (accepted) {
+                            if (BuildConfig.DEBUG && receipt != null) {
+                                Log.i("SubmitUndoBenchmark", JSONObject()
+                                    .put("phase", "intent-undo-accepted")
+                                    .put("atElapsedMs", SystemClock.elapsedRealtime())
+                                    .put("receipt", receipt)
+                                    .put("screen", currentScreen.name)
+                                    .toString())
+                            }
                             pendingBatchUndos -= undo
                             intentCommitUndos -= undo
                             restoreImagesInOneTransaction(undo.records, undo)
