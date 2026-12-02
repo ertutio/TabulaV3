@@ -38,17 +38,23 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.tabula.v3.BuildConfig
 import com.tabula.v3.data.cleanup.StagedCleanupDayGroup
 import com.tabula.v3.data.cleanup.StagedCleanupRules
 import com.tabula.v3.data.cleanup.StagedCleanupSelection
@@ -241,6 +247,10 @@ fun StagedCleanupSourcePickerContent(
 }
 
 /** 候选页：按存入日期分组，用户勾选后确认进回收站。 */
+internal const val STAGED_CLEANUP_VIEWPORT_TEST_TAG = "staged-cleanup-viewport"
+internal const val STAGED_CLEANUP_THUMBNAIL_TEST_TAG_PREFIX = "staged-cleanup-loaded:"
+
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun StagedCleanupCandidateContent(
     selection: StagedCleanupSelection,
@@ -381,7 +391,11 @@ fun StagedCleanupCandidateContent(
             LazyColumn(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .then(if (BuildConfig.DEBUG) {
+                        Modifier.testTag(STAGED_CLEANUP_VIEWPORT_TEST_TAG)
+                            .semantics { testTagsAsResourceId = true }
+                    } else Modifier),
                 contentPadding = PaddingValues(bottom = 12.dp)
             ) {
                 if (selection.oldGroups.isNotEmpty()) {
@@ -669,12 +683,21 @@ private fun StagedCleanupDaySection(
                 rowImages.forEach { image ->
                     val identityKey = cleanupIdentityKey(image)
                     val isSelected = identityKey in selectedIdentityKeys
+                    val thumbnailLoaded = if (BuildConfig.DEBUG) {
+                        remember(identityKey, image.uri) { mutableStateOf(false) }
+                    } else null
+                    val thumbnailDrawn = if (BuildConfig.DEBUG) {
+                        remember(identityKey, image.uri) { mutableStateOf(false) }
+                    } else null
                     Box(
                         modifier = Modifier
                             .weight(1f)
                             .aspectRatio(1f)
                             .clip(RoundedCornerShape(8.dp))
                             .background(cardColor)
+                            .then(if (thumbnailDrawn?.value == true) {
+                                Modifier.testTag(STAGED_CLEANUP_THUMBNAIL_TEST_TAG_PREFIX + identityKey)
+                            } else Modifier)
                             .clickable {
                                 HapticFeedback.lightTap(context)
                                 onToggleImage(image)
@@ -688,7 +711,21 @@ private fun StagedCleanupDaySection(
                             contentDescription = image.displayName,
                             imageLoader = imageLoader,
                             contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
+                            onLoading = {
+                                thumbnailLoaded?.value = false
+                                thumbnailDrawn?.value = false
+                            },
+                            onSuccess = { thumbnailLoaded?.value = true },
+                            onError = {
+                                thumbnailLoaded?.value = false
+                                thumbnailDrawn?.value = false
+                            },
+                            modifier = Modifier.fillMaxSize().then(if (BuildConfig.DEBUG) {
+                                Modifier.drawWithContent {
+                                    drawContent()
+                                    if (thumbnailLoaded?.value == true) thumbnailDrawn?.value = true
+                                }
+                            } else Modifier)
                         )
                         if (isSelected) {
                             Box(

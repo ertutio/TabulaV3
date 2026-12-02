@@ -30,10 +30,10 @@ on:
         default: false
 
       submit_undo_mode:
-        description: 'Run only #117 submit and undo device evidence'
+        description: 'Run only submit and undo evidence (viewport modes restore on staged cleanup)'
         type: choice
         default: 'off'
-        options: ['off', probe, matrix]
+        options: ['off', probe, matrix, viewport-probe, viewport-matrix]
       submit_undo_scan_evidence:
         description: 'Also verify commit and undo during an in-flight scan on the 100-row job'
         type: boolean
@@ -65,15 +65,15 @@ jobs:
     steps:
       - name: Choose submit and undo device jobs
         id: submit-undo-plan
-        if: inputs.submit_undo_mode == 'probe' || inputs.submit_undo_mode == 'matrix'
+        if: inputs.submit_undo_mode != '' && inputs.submit_undo_mode != 'off'
         env:
           SUBMIT_UNDO_MODE: ${{ inputs.submit_undo_mode }}
           SUBMIT_UNDO_SIZE: ${{ inputs.submit_undo_size }}
         run: |
           case "$SUBMIT_UNDO_MODE/$SUBMIT_UNDO_SIZE" in
-            probe/all|probe/100|matrix/100) sizes='[100]' ;;
-            matrix/1000) sizes='[1000]' ;;
-            matrix/all) sizes='[100,1000]' ;;
+            probe/all|probe/100|matrix/100|viewport-probe/all|viewport-probe/100|viewport-matrix/100) sizes='[100]' ;;
+            matrix/1000|viewport-matrix/1000) sizes='[1000]' ;;
+            matrix/all|viewport-matrix/all) sizes='[100,1000]' ;;
             *) echo "::error::Invalid submit and undo mode/size"; exit 1 ;;
           esac
           echo "sizes=$sizes" >> "$GITHUB_OUTPUT"
@@ -143,7 +143,7 @@ jobs:
           bash tools/run-ci-gradle.sh --no-daemon --stacktrace \
             :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Build APKs for the requested device test
-        if: inputs.submit_undo_mode == 'probe' || inputs.submit_undo_mode == 'matrix' || github.event.inputs.run_recovery_only == 'true'
+        if: (inputs.submit_undo_mode != '' && inputs.submit_undo_mode != 'off') || github.event.inputs.run_recovery_only == 'true'
         run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:assembleDebug :app:assembleDebugAndroidTest
       - name: OCR selection evidence
         if: (inputs.submit_undo_mode == '' || inputs.submit_undo_mode == 'off') && github.event.inputs.run_recovery_only != 'true'
@@ -569,7 +569,7 @@ jobs:
           if-no-files-found: warn
 
   submit-undo:
-    if: inputs.submit_undo_mode == 'probe' || inputs.submit_undo_mode == 'matrix'
+    if: inputs.submit_undo_mode != '' && inputs.submit_undo_mode != 'off'
     needs: build
     strategy:
       fail-fast: false

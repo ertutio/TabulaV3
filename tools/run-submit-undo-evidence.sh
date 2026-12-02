@@ -8,17 +8,28 @@ capture() {
     adb logcat -d -v threadtime > "$results/logcat.txt" 2>&1 || true
     adb logcat -d -v threadtime -s SubmitUndoBenchmark > "$results/logcat-submit-undo.txt" 2>&1 || true
     adb logcat -d -v threadtime -s IntentBatchBenchmark > "$results/logcat-intent-batch.txt" 2>&1 || true
-    for file in submit-undo-failure.xml submit-undo-failure.png; do
-        for package in com.tabula.v3.recyclebin.test com.tabula.v3; do
-            if adb shell -T run-as "$package" test -s "files/$file" 2>> "$results/diagnostics-capture.txt" &&
-               adb exec-out run-as "$package" cat "files/$file" > "$results/$file.part" 2>> "$results/diagnostics-capture.txt" &&
-               [[ -s "$results/$file.part" ]]; then
-                mv "$results/$file.part" "$results/$file"
-                break
-            fi
+    capture_file submit-undo-failure.xml
+    capture_file submit-undo-failure.png
+    if [[ "$SUBMIT_UNDO_MODE" == viewport-* ]]; then
+        for selected in 1 10; do
+            for round in 1 2 3; do
+                capture_file "submit-undo-viewport-${SUBMIT_UNDO_SIZE}-${selected}-${round}.png"
+            done
         done
-        rm -f "$results/$file.part"
+    fi
+}
+
+capture_file() {
+    local file=$1 package
+    for package in com.tabula.v3.recyclebin.test com.tabula.v3; do
+        if adb shell -T run-as "$package" test -s "files/$file" 2>> "$results/diagnostics-capture.txt" &&
+           adb exec-out run-as "$package" cat "files/$file" > "$results/$file.part" 2>> "$results/diagnostics-capture.txt" &&
+           [[ -s "$results/$file.part" ]]; then
+            mv "$results/$file.part" "$results/$file"
+            return
+        fi
     done
+    rm -f "$results/$file.part"
 }
 trap capture EXIT
 

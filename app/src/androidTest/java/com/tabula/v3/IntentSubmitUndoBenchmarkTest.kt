@@ -2,6 +2,7 @@ package com.tabula.v3
 
 import android.content.ContentValues
 import android.content.Context
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -21,6 +22,8 @@ import com.tabula.v3.data.repository.FileOperationManager
 import com.tabula.v3.data.repository.LocalImageRepository
 import com.tabula.v3.data.repository.RecycleBinManager
 import com.tabula.v3.data.repository.mediaIdentityKey
+import com.tabula.v3.ui.screens.STAGED_CLEANUP_THUMBNAIL_TEST_TAG_PREFIX
+import com.tabula.v3.ui.screens.STAGED_CLEANUP_VIEWPORT_TEST_TAG
 import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
@@ -280,6 +283,7 @@ class IntentSubmitUndoBenchmarkTest {
 
     private fun describeNode(node: AccessibilityNodeInfo): JSONObject = JSONObject()
         .put("class", node.className?.toString().orEmpty())
+        .put("resourceId", node.viewIdResourceName.orEmpty())
         .put("bounds", Rect().also(node::getBoundsInScreen).toShortString())
         .put("description", node.contentDescription?.toString().orEmpty())
         .put("clickable", node.isClickable)
@@ -314,16 +318,19 @@ class IntentSubmitUndoBenchmarkTest {
                 xml.endDocument()
             }
         }.onFailure { result.put("hierarchyCaptureError", it.toString()) }
-        runCatching {
-            val screenshot = requireNotNull(ins.uiAutomation.takeScreenshot())
-            try {
-                ctx.filesDir.resolve("submit-undo-failure.png").outputStream().use {
-                    check(screenshot.compress(Bitmap.CompressFormat.PNG, 100, it))
-                }
-            } finally {
-                screenshot.recycle()
+        runCatching { captureScreenshot("submit-undo-failure.png") }
+            .onFailure { result.put("screenshotCaptureError", it.toString()) }
+    }
+
+    private fun captureScreenshot(fileName: String) {
+        val screenshot = requireNotNull(ins.uiAutomation.takeScreenshot())
+        try {
+            ctx.filesDir.resolve(fileName).outputStream().use {
+                check(screenshot.compress(Bitmap.CompressFormat.PNG, 100, it))
             }
-        }.onFailure { result.put("screenshotCaptureError", it.toString()) }
+        } finally {
+            screenshot.recycle()
+        }
     }
 
     private val awaitValuePollMs = 50L
@@ -415,23 +422,13 @@ class IntentSubmitUndoBenchmarkTest {
     }
 
     private fun openIntentBatch(): Boolean {
-        var ok = false
-        // 1000 张图库下候选页列表合成与入口行渲染明显变慢（实测 30s 不够），放宽到 90s
-        val entryDeadline = now() + 90_000L
-        while (now() < entryDeadline && !ok) {
-            val target = find("按整理目的凑一批")
-            if (target != null) {
-                val b = android.graphics.Rect().also { target.getBoundsInScreen(it) }
-                if (!b.isEmpty) {
-                    shell("input tap ${b.centerX()} ${b.centerY()}")
-                    android.os.SystemClock.sleep(1200)
-                }
-            } else {
-                android.os.SystemClock.sleep(400)
-            }
-            ok = screenTexts().any { it.contains("只排序，处理由你确认") }
-        }
-        return ok
+        val bounds = awaitValue(90_000L) {
+            actionable("按整理目的凑一批")?.let { Rect().also(it::getBoundsInScreen) }
+        } ?: return false
+        shell("input tap ${bounds.centerX()} ${bounds.centerY()}")
+        return awaitValue(90_000L) {
+            true.takeIf { screenTexts().any { it.contains("只排序，处理由你确认") } }
+        } == true
     }
 
     private fun log(line: JSONObject) = android.util.Log.i("SubmitUndoBenchmark", line.toString())
@@ -444,7 +441,15 @@ class IntentSubmitUndoBenchmarkTest {
 
     private fun measureLibrary(librarySize: Int) {
         val mode = InstrumentationRegistry.getArguments().getString("submitUndoMode") ?: "matrix"
-        require(mode == "matrix" || mode == "probe" && librarySize == 100)
+        val viewportMode = mode == "viewport-probe" || mode == "viewport-matrix"
+        require(mode == "matrix" || mode == "viewport-matrix" ||
+            mode in setOf("probe", "viewport-probe") && librarySize == 100)
+        if (viewportMode) {
+            val automation = ins.uiAutomation
+            val services = automation.serviceInfo
+            services.flags = services.flags or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
+            automation.serviceInfo = services
+        }
         val repo = LocalImageRepository(ctx)
         val bin = RecycleBinManager.getInstance(ctx)
         val initialLibraryRows = runBlocking { repo.loadAllData().allImages.size }
@@ -483,16 +488,19 @@ class IntentSubmitUndoBenchmarkTest {
         prefs.hasStagedCleanupSourceChoice = true
         prefs.stagedCleanupSourceKeys = setOf("external_primary|" + candidatePath.trimEnd('/').lowercase(Locale.ROOT))
 
-        val rounds = if (mode == "probe") listOf(10 to 1, 10 to 2)
-            else listOf(1, 10).flatMap { select -> (1..3).map { round -> select to round } }
+        val rounds = when (mode) {
+            "probe" -> listOf(10 to 1, 10 to 2)
+            "viewport-probe" -> listOf(1 to 1)
+            else -> listOf(1, 10).flatMap { select -> (1..3).map { round -> select to round } }
+        }
         rounds.forEachIndexed { i, (select, round) ->
             val negative = mode == "probe" && i == 1
             val result = JSONObject().put("phase", "round").put("librarySize", librarySize)
                 .put("select", select).put("round", round).put("attemptNo", 1)
                 .put("negativeProbe", negative).put("valid", false)
             try {
-                measureRound(result, benchNames.take(select), candidateKeysByName, i == 0, negative)
-            } catch (failure: Exception) {
+                measureRound(result, benchNames.take(select), candidateKeysByName, i == 0, negative, viewportMode)
+            } catch (failure: Throwable) {
                 result.put("invalidStep", result.optString("currentStep", "unexpected"))
                     .put("invalidReason", failure.toString())
                 captureFirstFailure(result)
@@ -539,6 +547,147 @@ class IntentSubmitUndoBenchmarkTest {
                 !Rect().also(it::getBoundsInScreen).isEmpty
         }
     }
+
+    private data class StagedViewport(
+        val bounds: Rect,
+        val node: AccessibilityNodeInfo,
+        val thumbnails: Map<String, Rect>
+    )
+
+    private fun visibleBounds(node: AccessibilityNodeInfo): Rect =
+        Rect().also(node::getBoundsInScreen)
+
+    private fun stagedViewport(root: AccessibilityNodeInfo): StagedViewport? {
+        fun findViewport(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+            if (!node.isVisibleToUser) return null
+            if (node.viewIdResourceName == STAGED_CLEANUP_VIEWPORT_TEST_TAG) return node
+            for (index in 0 until node.childCount) {
+                node.getChild(index)?.let(::findViewport)?.let { return it }
+            }
+            return null
+        }
+        val viewport = findViewport(root) ?: return null
+        val bounds = visibleBounds(viewport)
+        if (bounds.isEmpty) return null
+        val photos = linkedMapOf<String, Rect>()
+        fun collect(node: AccessibilityNodeInfo) {
+            if (!node.isVisibleToUser) return
+            val resourceId = node.viewIdResourceName.orEmpty()
+            if (resourceId.startsWith(STAGED_CLEANUP_THUMBNAIL_TEST_TAG_PREFIX)) {
+                val intersection = visibleBounds(node)
+                if (intersection.intersect(bounds)) {
+                    photos[resourceId.removePrefix(STAGED_CLEANUP_THUMBNAIL_TEST_TAG_PREFIX)] = intersection
+                }
+            }
+            for (index in 0 until node.childCount) node.getChild(index)?.let(::collect)
+        }
+        collect(viewport)
+        return StagedViewport(bounds, viewport, photos)
+    }
+
+    private fun navigateToStagedUndo(result: JSONObject, selectedKeys: Set<String>): AccessibilityNodeInfo {
+        result.put("currentStep", "navigate-to-staged-undo")
+        val back = requireNotNull(actionable("返回")) { "凑一批返回按钮不可用" }
+        val bounds = visibleBounds(back)
+        val started = mono()
+        result.put("viewportNavigationStartElapsedMs", started)
+            .put("viewportNavigationBounds", bounds.toShortString())
+            .put("viewportNavigationInput", "tap")
+        shell("input tap ${bounds.centerX()} ${bounds.centerY()}")
+        val expectedReceipt = "已移入回收站 ${selectedKeys.size} 张"
+        return requireNotNull(awaitValue(2500L) {
+            val root = ins.uiAutomation.rootInActiveWindow ?: return@awaitValue null
+            if (findLabel(root, expectedReceipt)?.isVisibleToUser != true) return@awaitValue null
+            val undo = findLabel(root, "撤销")?.let(::actionableAncestor) ?: return@awaitValue null
+            val viewport = stagedViewport(root) ?: return@awaitValue null
+            val visible = viewport.thumbnails.keys.intersect(selectedKeys)
+            result.put("viewportPreUndoSelectedVisible", JSONArray(visible.sorted()))
+            if (visible.isNotEmpty()) return@awaitValue null
+            val observed = mono()
+            result.put("viewportNavigationEndElapsedMs", observed)
+                .put("viewportNavigationMs", observed - started)
+                .put("viewportPreUndoBounds", viewport.bounds.toShortString())
+                .put("viewportPreUndoThumbnailKeys", JSONArray(viewport.thumbnails.keys.sorted()))
+            undo
+        }) { "返回暂存清理后，未同时见到待处理清单、本轮撤销及已提交照片离开视口" }
+    }
+
+    private fun observeStagedViewport(result: JSONObject, selected: Set<String>, undoStart: Long) {
+        result.put("currentStep", "undo-staged-viewport")
+        val observations = JSONArray()
+        val scrolls = JSONArray()
+        result.put("viewportObservations", observations).put("viewportScrolls", scrolls)
+        val stationaryTimeout = 2_000L
+        val timeout = 25_000L
+        val expiresAt = undoStart + timeout
+        result.put("viewportStationaryTimeoutMs", stationaryTimeout).put("viewportTimeoutMs", timeout)
+        val seen = mutableSetOf<String>()
+        fun read(): StagedViewport? {
+            val root = ins.uiAutomation.rootInActiveWindow ?: return null
+            val viewport = stagedViewport(root) ?: return null
+            val at = mono()
+            for ((identity, bounds) in viewport.thumbnails) {
+                if (identity !in selected || !seen.add(identity)) continue
+                observations.put(JSONObject().put("identityKey", identity).put("atElapsedMs", at)
+                    .put("scrollsIssued", scrolls.length()).put("visibleBounds", bounds.toShortString())
+                    .put("viewportBounds", viewport.bounds.toShortString()))
+            }
+            return viewport
+        }
+        var viewport: StagedViewport? = null
+        do {
+            viewport = read() ?: viewport
+            if (seen == selected) break
+            android.os.SystemClock.sleep(awaitValuePollMs)
+        } while (mono() < undoStart + stationaryTimeout)
+        result.put("viewportStationaryEndElapsedMs", mono())
+
+        while (seen != selected && mono() < expiresAt && scrolls.length() < 12) {
+            val before = viewport ?: break
+            val at = mono()
+            val moved = before.node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+            val event = JSONObject().put("atElapsedMs", at).put("actionReturned", moved)
+                .put("beforeBoundsByIdentity", viewportBoundsByIdentity(before))
+            scrolls.put(event)
+            if (!moved) break
+            var last = before
+            var lastChanged = at
+            val next = awaitValue((expiresAt - mono()).coerceIn(0L, 1500L)) {
+                val current = read() ?: return@awaitValue null
+                val observed = mono()
+                if (current.thumbnails != last.thumbnails) {
+                    last = current
+                    lastChanged = observed
+                }
+                current.takeIf { seen == selected ||
+                    current.thumbnails != before.thumbnails && observed - lastChanged >= 150L }
+            }
+            viewport = next ?: last
+            event.put("endElapsedMs", mono())
+                .put("afterBoundsByIdentity", viewportBoundsByIdentity(viewport))
+            if (next == null) break
+        }
+        if (seen != selected && mono() < expiresAt) {
+            awaitValue(expiresAt - mono()) {
+                read()
+                true.takeIf { seen == selected }
+            }
+        }
+        val stationary = (0 until observations.length()).map(observations::getJSONObject)
+            .filter { it.getInt("scrollsIssued") == 0 }
+        result.put("viewportFirstThumbnailMs",
+            if (observations.length() > 0) observations.getJSONObject(0).getLong("atElapsedMs") - undoStart else -1L)
+            .put("viewportAllStationaryThumbnailsMs",
+                if (stationary.size == selected.size) stationary.last().getLong("atElapsedMs") - undoStart else -1L)
+            .put("undoPageRestoreMs",
+                if (seen == selected) observations.getJSONObject(observations.length() - 1)
+                    .getLong("atElapsedMs") - undoStart else -1L)
+            .put("viewportMissingIdentityKeys", JSONArray((selected - seen).sorted()))
+            .put("viewportTimedOut", seen != selected && mono() >= expiresAt)
+    }
+
+    private fun viewportBoundsByIdentity(viewport: StagedViewport): JSONObject =
+        JSONObject(viewport.thumbnails.mapValues { (_, bounds) -> bounds.toShortString() })
 
     private fun touchFreshUndo(first: AccessibilityNodeInfo, result: JSONObject, firstAt: Long): Long {
         val automation = ins.uiAutomation
@@ -610,7 +759,8 @@ class IntentSubmitUndoBenchmarkTest {
         names: List<String>,
         candidateKeysByName: Map<String, String>,
         firstRound: Boolean,
-        negative: Boolean
+        negative: Boolean,
+        viewportMode: Boolean
     ) {
         val repo = LocalImageRepository(ctx)
         val bin = RecycleBinManager.getInstance(ctx)
@@ -623,7 +773,7 @@ class IntentSubmitUndoBenchmarkTest {
         if (firstRound) {
             startApp()
             openStagedCleanupCandidates()
-        } else {
+        } else if (!viewportMode) {
             expect(tapByBounds("返回"), "没有找到凑一批的返回按钮")
             waitForTextContaining("换来源", timeout = 15000)
         }
@@ -689,15 +839,18 @@ class IntentSubmitUndoBenchmarkTest {
         } else null
 
         result.put("currentStep", "undo-record-removal")
-        val undo = requireNotNull(awaitValue(2500) {
+        val undo = if (viewportMode) navigateToStagedUndo(result, selectedKeys) else requireNotNull(awaitValue(2500) {
             if (screenTexts().any { it == "正在移入回收站…" }) null else actionable("撤销")
         }) { "撤销按钮不可点击" }
+        result.put("currentStep", "undo-input")
         val firstUndoAttempt = mono()
         val accepted = undo.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         result.put("undoFirstAttemptElapsedMs", firstUndoAttempt).put("undoActionClickReturned", accepted)
             .put("undoInput", "accessibility")
         val undoStart = if (accepted) firstUndoAttempt else touchFreshUndo(undo, result, firstUndoAttempt)
         result.put("undoStartElapsedMs", undoStart)
+        if (viewportMode) observeStagedViewport(result, selectedKeys, undoStart)
+        result.put("currentStep", "undo-record-removal")
         val after = requireNotNull(awaitValue(60000) {
             records().map { it.mediaIdentityKey() }.toSet().takeIf { keys -> keys.intersect(addedKeys).isEmpty() }
         }) { "撤销后仍有本轮回收站记录" }
@@ -714,8 +867,13 @@ class IntentSubmitUndoBenchmarkTest {
             (mono() - undoStart).takeIf { visibleKeys == expectedVisible }
         }
         result.put("libraryRows", libraryRows).put("galleryVisibleIdentityKeys", JSONArray(visibleKeys.sorted()))
-            .put("undoGalleryQueryVisibleMs", if (negative) -1 else galleryObserved ?: -1L)
-            .put("undoPageRestoreMs", -1)
+        if (viewportMode) {
+            result.put("postViewportExternalQueryObservedElapsedMs",
+                galleryObserved?.let { undoStart + it } ?: -1L)
+        } else {
+            result.put("undoGalleryQueryVisibleMs", if (negative) -1 else galleryObserved ?: -1L)
+                .put("undoPageRestoreMs", -1)
+        }
 
         val end = mono()
         val logLines = shell("logcat -d -v raw -s SubmitUndoBenchmark:I IntentBatchBenchmark:I '*:S'")
@@ -727,6 +885,7 @@ class IntentSubmitUndoBenchmarkTest {
         val submitWrite = operation("submit-bin-write", submitStart, undoStart)
         val inCall = operation("undo-in-call", firstUndoAttempt, end)
         val observedInCall = inCall.getLong("atElapsedMs")
+        if (viewportMode) result.put("undoGalleryQueryVisibleMs", observedInCall - undoStart)
         // The existing log is emitted after these spans. It provides an upper bound,
         // not the exact production callback start.
         val startLatest = observedInCall - inCall.getLong("verifyDeletionStateMs") -
@@ -767,6 +926,14 @@ class IntentSubmitUndoBenchmarkTest {
             result.put("invalidStep", "undo-gallery-query-visible")
                 .put("invalidReason", "expected ${selectedKeys.size} restored identities, observed ${restoredKeys.size}")
             return
+        }
+        if (viewportMode) {
+            result.put("currentStep", "undo-staged-viewport")
+            expect(result.getLong("undoPageRestoreMs") >= 0L,
+                "未在暂存清理视口观察到本轮全部恢复缩略图")
+            val file = "submit-undo-viewport-${result.getInt("librarySize")}-${names.size}-${result.getInt("round")}.png"
+            captureScreenshot(file)
+            result.put("viewportScreenshot", file)
         }
 
         // These calls replay the operations after all end-to-end clocks have stopped.

@@ -151,7 +151,7 @@ def verify_readiness(row, events):
             "missing or inconsistent first observation")
 
 
-def verify_round(row, production, negative):
+def verify_round(row, production, negative, viewport=False):
     size, count = row["librarySize"], row["select"]
     selected = identities(row, "selectedIdentityKeys")
     added = identities(row, "addedToBinIdentityKeys")
@@ -181,8 +181,12 @@ def verify_round(row, production, negative):
             require(is_integer(row.get(field), minimum), f"invalid test timing {field}")
         require(row["submitUndoReadyMs"] >= row["submitBinWriteMs"],
                 "undo-ready endpoint precedes submit bin write")
-        require(row["undoGalleryQueryVisibleMs"] >= row["undoRecordRemovalMs"],
-                "gallery query endpoint precedes undo record removal")
+        if viewport:
+            require(0 <= row["undoGalleryQueryVisibleMs"] <= row["undoRecordRemovalMs"]
+                    <= row["undoPageRestoreMs"], "unordered exact query, record removal, or viewport")
+        else:
+            require(row["undoGalleryQueryVisibleMs"] >= row["undoRecordRemovalMs"],
+                    "gallery query endpoint precedes undo record removal")
     require(restored == visible == selected - missing and identities(row, "missingIdentityKeys") == missing,
             "restored/gallery-visible/missing identity sets differ")
     return correlate(row, production, selected, added, removed, restored, missing)
@@ -254,6 +258,109 @@ def verify_probe_scroll(row):
                 "probe did not log distinct filenames before and after moving the candidate list")
 
 
+def contained_bounds(photo, viewport):
+    pattern = r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]"
+    pm = re.fullmatch(pattern, photo) if isinstance(photo, str) else None
+    vm = re.fullmatch(pattern, viewport) if isinstance(viewport, str) else None
+    if pm is None or vm is None:
+        return False
+    left, top, right, bottom = map(int, pm.groups())
+    vl, vt, vr, vb = map(int, vm.groups())
+    return vl <= left < right <= vr and vt <= top < bottom <= vb
+
+
+def verify_viewport(row, events, directory):
+    selected = identities(row, "selectedIdentityKeys")
+    undo = row["undoStartElapsedMs"]
+    first = row["undoFirstAttemptElapsedMs"]
+    nav_start, nav_end, nav_ms = (row.get(field) for field in (
+        "viewportNavigationStartElapsedMs", "viewportNavigationEndElapsedMs", "viewportNavigationMs"))
+    ready = row["submitStartElapsedMs"] + row["submitUndoReadyMs"]
+    back_bounds = row.get("viewportNavigationBounds")
+    require(all(is_integer(mark) for mark in (nav_start, nav_end, nav_ms))
+            and ready <= nav_start <= nav_end <= first and nav_end - nav_start == nav_ms
+            and row.get("viewportNavigationInput") == "tap" and contained_bounds(back_bounds, back_bounds),
+            "missing navigation marks for the staged-cleanup Undo")
+    require(not identities(row, "viewportPreUndoSelectedVisible")
+            and not (identities(row, "viewportPreUndoThumbnailKeys") & selected),
+            "selected photos remained visible before Undo")
+    screenshot = "submit-undo-viewport-{}-{}-{}.png".format(*round_key(row))
+    screenshot_path = directory / screenshot
+    require(row.get("viewportScreenshot") == screenshot and screenshot_path.is_file()
+            and screenshot_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"),
+            "missing staged-cleanup viewport screenshot")
+    receipt = row["production"]["submit-bin-write"]["receipt"]
+    removal_at = row["production"]["undo-record-removal"]["atElapsedMs"]
+    exact_at = row["production"]["undo-in-call"]["atElapsedMs"]
+    accepted = [event for event in events if event["phase"] == "intent-undo-accepted"
+                and event.get("receipt") == receipt]
+    queries = [event for event in events if event["phase"] == "undo-exact-media-query"
+               and event.get("receipt") == receipt]
+    require(len(accepted) == len(queries) == 1
+            and accepted[0].get("screen") == "STAGED_CLEANUP"
+            and is_integer(accepted[0].get("atElapsedMs"))
+            and undo <= accepted[0]["atElapsedMs"] <= exact_at <= removal_at,
+            "receipt did not produce one accepted Undo on staged cleanup")
+    require(queries[0].get("atElapsedMs") == exact_at == undo + row["undoGalleryQueryVisibleMs"]
+            and identities(queries[0], "identityKeys") == selected,
+            "production MediaStore query did not return the selected identities")
+    require(removal_at == undo + row["undoRecordRemovalMs"], "record-removal clock disagrees")
+
+    stationary_end = row.get("viewportStationaryEndElapsedMs")
+    observations = row.get("viewportObservations")
+    scrolls = row.get("viewportScrolls")
+    require(isinstance(observations, list) and len(observations) == len(selected)
+            and isinstance(scrolls, list) and is_integer(stationary_end),
+            "missing exact thumbnail observations, stationary boundary, or scroll evidence")
+    timeout = row.get("viewportTimeoutMs")
+    require(is_integer(timeout, 1) and row.get("viewportTimedOut") is False
+            and not identities(row, "viewportMissingIdentityKeys"), "viewport timed out or missed an identity")
+    limit = min(undo + timeout, row["measurementEndElapsedMs"])
+    scroll_times = []
+    boundary = stationary_end
+    for scroll in scrolls:
+        at, end = scroll.get("atElapsedMs"), scroll.get("endElapsedMs")
+        require(is_integer(at) and is_integer(end) and boundary <= at <= end <= limit,
+                "missing or unordered viewport scroll marks")
+        before, after = scroll.get("beforeBoundsByIdentity"), scroll.get("afterBoundsByIdentity")
+        require(scroll.get("actionReturned") is True and isinstance(before, dict)
+                and isinstance(after, dict) and before != after,
+                "viewport scroll did not move the thumbnails")
+        scroll_times.append(at)
+        boundary = end
+    seen, stationary = set(), []
+    previous = removal_at
+    for observation in observations:
+        key, at, count = (observation.get(field) for field in ("identityKey", "atElapsedMs", "scrollsIssued"))
+        require(key in selected - seen and is_integer(at) and previous <= at <= limit
+                and is_integer(count) and count <= len(scroll_times), "invalid thumbnail identity or marks")
+        require((count == 0 and at <= stationary_end or count > 0 and scroll_times[count - 1] <= at)
+                and (count == len(scroll_times) or at <= scroll_times[count]),
+                "thumbnail observation does not match the recorded scroll")
+        require(contained_bounds(observation.get("visibleBounds"), observation.get("viewportBounds")),
+                "thumbnail lacks positive visible area in the actual viewport")
+        if count == 0:
+            stationary.append(at)
+        seen.add(key)
+        previous = at
+    require(seen == selected and observations[0]["atElapsedMs"] - undo == row.get("viewportFirstThumbnailMs")
+            and previous - undo == row["undoPageRestoreMs"]
+            and row.get("viewportAllStationaryThumbnailsMs")
+            == (stationary[-1] - undo if len(stationary) == len(selected) else -1),
+            "incorrect derived viewport endpoints")
+
+
+def show_viewport_metrics(rows):
+    print("| Selected | Round | Undo input | Navigation (ms) | Exact MediaStore (ms) | Records removed (ms) | First thumbnail (ms) | All thumbnails (ms) | Scrolls |")
+    print("|---|---|---|---|---|---|---|---|---|")
+    for row in rows:
+        values = [row[field] for field in (
+            "select", "round", "undoInput", "viewportNavigationMs", "undoGalleryQueryVisibleMs",
+            "undoRecordRemovalMs", "viewportFirstThumbnailMs", "undoPageRestoreMs")]
+        values.append(len(row["viewportScrolls"]))
+        print("| " + " | ".join(map(str, values)) + " |")
+
+
 def verify(mode, size, directory, rounds, events, parse_problems, readiness=False):
     print(f"## Submit and undo {mode}, {size} indexed rows\n")
     print("Fresh emulator: API 36, google_apis, x86_64, pixel_6. "
@@ -284,8 +391,13 @@ def verify(mode, size, directory, rounds, events, parse_problems, readiness=Fals
         problems.append(str(error))
     production = {phase: [event for event in events if event["phase"] == phase]
                   for phase in PRODUCTION_FIELDS}
-    expects = ({(size, count, index): False for count in (1, 10) for index in (1, 2, 3)}
-               if mode == "matrix" else {(100, 10, 1): False, (100, 10, 2): True})
+    viewport = mode.startswith("viewport-")
+    if mode.endswith("matrix"):
+        expects = {(size, count, index): False for count in (1, 10) for index in (1, 2, 3)}
+    elif viewport:
+        expects = {(100, 1, 1): False}
+    else:
+        expects = {(100, 10, 1): False, (100, 10, 2): True}
     complete = {}
     touches = [event for event in events if event["phase"] == "undo-input"]
     for row in rounds:
@@ -300,10 +412,12 @@ def verify(mode, size, directory, rounds, events, parse_problems, readiness=Fals
                 require(selected <= candidate_keys, "round selected identities outside the twelve candidates")
                 if mode == "probe" and not expects[key]:
                     verify_probe_scroll(row)
-                row["production"] = verify_round(row, production, expects[key])
-                if readiness:
+                row["production"] = verify_round(row, production, expects[key], viewport)
+                if readiness or viewport:
                     verify_readiness(row, events)
                 verify_undo_input(row, touches)
+                if viewport:
+                    verify_viewport(row, events, directory)
                 complete[key] = row
                 if row["valid"]:
                     verified.append(row)
@@ -320,6 +434,9 @@ def verify(mode, size, directory, rounds, events, parse_problems, readiness=Fals
     if not problems and not parse_problems and mode == "matrix":
         print()
         show_metrics([row for row in verified if row.get("undoInput") != "touch"])
+    if viewport and verified:
+        print()
+        show_viewport_metrics(verified)
     for row in verified:
         if row.get("undoInput") == "touch":
             gap = row["undoTouchElapsedMs"] - row["undoFirstAttemptElapsedMs"]
@@ -349,13 +466,13 @@ def replay(rounds):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("probe", "matrix", "replay"))
+    parser.add_argument("mode", choices=("probe", "matrix", "viewport-probe", "viewport-matrix", "replay"))
     parser.add_argument("directory", type=Path, help="directory containing raw logcat/instrumentation")
     parser.add_argument("--size", type=int, choices=(100, 1000))
     parser.add_argument("--output", type=Path, help="destination for generated JSONL files")
     parser.add_argument("--readiness", action="store_true")
     args = parser.parse_args()
-    if args.mode != "replay" and (args.size is None or (args.mode == "probe" and args.size != 100)):
+    if args.mode != "replay" and (args.size is None or (args.mode.endswith("probe") and args.size != 100)):
         parser.error("matrix requires a size, and probe requires size 100")
 
     output = args.output or args.directory
