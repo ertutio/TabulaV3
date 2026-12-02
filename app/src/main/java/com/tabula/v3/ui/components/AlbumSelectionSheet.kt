@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -27,6 +28,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,6 +40,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -47,6 +50,7 @@ import coil.request.ImageRequest
 import coil.size.Precision
 import coil.size.Size
 import com.tabula.v3.R
+import com.tabula.v3.BuildConfig
 import com.tabula.v3.data.model.Album
 import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.data.repository.mediaIdentityKey
@@ -137,8 +141,20 @@ fun AlbumSelectionSheet(
                         .padding(horizontal = 20.dp, vertical = 8.dp)
                 )
 
+                val listState = rememberLazyListState()
+                if (BuildConfig.DEBUG && ArchiveSheetListProbe.enabled) {
+                    val modalView = LocalView.current
+                    DisposableEffect(modalView, listState) {
+                        val sheet = ArchiveSheetListProbe.Sheet(modalView, listState)
+                        ArchiveSheetListProbe.active = sheet
+                        onDispose {
+                            if (ArchiveSheetListProbe.active === sheet) ArchiveSheetListProbe.active = null
+                        }
+                    }
+                }
                 // 图集列表
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier
                         .testTag("archive_album_list")
                         .fillMaxWidth()

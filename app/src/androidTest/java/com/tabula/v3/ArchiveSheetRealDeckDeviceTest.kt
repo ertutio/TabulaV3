@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
+import android.os.IBinder
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.view.InputDevice
@@ -20,6 +21,7 @@ import com.tabula.v3.data.preferences.RecommendMode
 import com.tabula.v3.data.preferences.TagSelectionMode
 import com.tabula.v3.data.preferences.ThemeMode
 import com.tabula.v3.data.repository.AlbumManager
+import com.tabula.v3.ui.components.ArchiveSheetListProbe
 import kotlinx.coroutines.runBlocking
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -36,6 +38,7 @@ class ArchiveSheetRealDeckDeviceTest {
     private val albumPrefix = "Archive bench "
     private val sheetTitle = "选择相册"
     private val deckHint = "↓ 下滑选择图集"
+    private val observeNativeList = Build.VERSION.SDK_INT >= 35
 
     @Test
     fun realDeckArchiveEvidence() {
@@ -47,6 +50,7 @@ class ArchiveSheetRealDeckDeviceTest {
             "sdk=${Build.VERSION.SDK_INT}\nmode=${if (paired) "paired" else "probe"}\n" +
                 "requested=${if (paired) "off,on" else "off"}\neffectiveOn=${paired && Build.VERSION.SDK_INT >= 35}\n" +
                 "windowObservation=${if (Build.VERSION.SDK_INT >= 34) "clearCache" else "resetSameServiceInfo"}\n" +
+                "scrollObservation=${if (observeNativeList) "focusedModalLazyListState" else "freshAccessibilityTree"}\n" +
                 "scene=real Deck swipe to archive; opaque sheet; light paired frames; 25 fixture albums\n"
         )
         val serviceInfo = automation.serviceInfo
@@ -65,6 +69,7 @@ class ArchiveSheetRealDeckDeviceTest {
         val albumIds = mutableListOf<String>()
         var media: Uri? = null
         try {
+            instrumentation.runOnMainSync { ArchiveSheetListProbe.enabled = observeNativeList }
             prefs.hasCompletedOnboarding = true
             prefs.hasAcknowledgedDisclaimer = true
             prefs.tagSelectionMode = TagSelectionMode.LIST_POPUP
@@ -101,6 +106,10 @@ class ArchiveSheetRealDeckDeviceTest {
                 }
             }
         } finally {
+            instrumentation.runOnMainSync {
+                ArchiveSheetListProbe.enabled = false
+                ArchiveSheetListProbe.active = null
+            }
             val restoreInfo = automation.serviceInfo
             restoreInfo.flags = previousFlags
             automation.serviceInfo = restoreInfo
@@ -118,8 +127,11 @@ class ArchiveSheetRealDeckDeviceTest {
     private fun measure(label: String, enabled: Boolean, rounds: Int, prefs: AppPreferences): List<Int> {
         prefs.themeMode = ThemeMode.LIGHT
         prefs.liquidGlassLabEnabled = enabled
-        return ActivityScenario.launch(MainActivity::class.java).use {
+        return ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            var deckToken: IBinder? = null
+            if (observeNativeList) scenario.onActivity { deckToken = it.window.decorView.windowToken }
             var window = openSheet(label)
+            var measuredModal: NativeArchiveList? = null
             val pixels = screenshot(label, window)
             shell("dumpsys gfxinfo ${context.packageName} reset")
             try {
@@ -143,33 +155,86 @@ class ArchiveSheetRealDeckDeviceTest {
                     }
                     record("$label round=$round window=${window.window.id} list=$listBounds " +
                         "actions=${list.actionList.map { it.id }} swipe=$x,$from->$x,$to before=${rowPositions(before)}")
+                    val nativeBefore = if (observeNativeList) {
+                        requireNotNull(awaitNativeList("binding archive window ${window.window.id}") {
+                            it.snapshot.windowToken != requireNotNull(deckToken) && it.firstAlbum() == first.first
+                        }) { "archive list did not bind to focused modal ${window.window.id}" }
+                    } else null
+                    if (nativeBefore != null) record("$label round=$round native before=${nativeBefore.describe()}")
                     touchSwipe(x, from, to)
-                    val moved = observeRows(window.window.id, first.first, 6_000)
-                    record("$label round=$round after=${rowPositions(moved)}")
-                    if (moved.isEmpty() || moved.first().first <= first.first) {
-                        val sameWindow = targetWindow(sheetTitle, window.window.id)
-                        automation.takeScreenshot()?.let { save(it, "$label-physical-scroll-failure") }
-                        File(out, "$label-framestats.txt").writeText(shell("dumpsys gfxinfo ${context.packageName} framestats"))
-                        // A separate accessibility action distinguishes a blocked touch from an immovable list.
-                        val action = sameWindow?.let { scrollableList(it.root) }
-                            ?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) == true
-                        val diagnostic = if (action) observeRows(window.window.id, first.first, 3_000) else emptyList()
-                        record("$label round=$round diagnostic accessibility accepted=$action after=${rowPositions(diagnostic)}")
-                        error("$label round $round first visible fixture did not advance after touch: ${first.first} -> ${moved.map { it.first }}")
+                    val advancedTo = if (nativeBefore != null) {
+                        val moved = awaitNativeList("after physical swipe in window ${window.window.id}") {
+                            it.sameModal(nativeBefore) && it.snapshot.firstIndex > nativeBefore.snapshot.firstIndex &&
+                                (it.firstAlbum() ?: 0) > first.first
+                        }
+                        measuredModal = moved
+                        record("$label round=$round native after=${moved?.describe()}")
+                        moved?.firstAlbum()
+                    } else {
+                        val moved = observeRows(window.window.id, first.first, 6_000)
+                        record("$label round=$round after=${rowPositions(moved)}")
+                        moved.firstOrNull()?.first?.takeIf { it > first.first }
                     }
-                    File(out, "scrolls.txt").appendText("$label round=$round before=${first.first} after=${moved.first().first}\n")
+                    if (advancedTo == null) {
+                        automation.takeScreenshot()?.let { save(it, "$label-physical-scroll-failure") }
+                        error("$label round $round no verified album advance after physical scroll from ${first.first}")
+                    }
+                    File(out, "scrolls.txt").appendText("$label round=$round before=${first.first} after=$advancedTo\n")
                 }
             } finally {
                 val frames = File(out, "$label-framestats.txt")
                 if (!frames.isFile) frames.writeText(shell("dumpsys gfxinfo ${context.packageName} framestats"))
             }
-            check(targetWindow(sheetTitle, window.window.id) != null) { "archive modal changed after the measured scroll" }
+            val finalModal = measuredModal
+            val sameModal = if (finalModal != null) {
+                readNativeList()?.sameModal(finalModal) == true
+            } else {
+                targetWindow(sheetTitle, window.window.id) != null
+            }
+            check(sameModal) { "archive modal changed after the measured scroll" }
             save(requireNotNull(automation.takeScreenshot()), "$label-after-scroll")
             pixels
         }
     }
 
     private data class AppWindow(val window: AccessibilityWindowInfo, val root: AccessibilityNodeInfo)
+
+    private inner class NativeArchiveList(
+        val source: ArchiveSheetListProbe.Sheet,
+        val snapshot: ArchiveSheetListProbe.Snapshot
+    ) {
+        fun firstAlbum(): Int? = snapshot.visibleItems.sortedBy { it.index }.firstNotNullOfOrNull {
+            it.key.takeIf { key -> key.startsWith(albumPrefix) }?.removePrefix(albumPrefix)?.toIntOrNull()
+        }
+
+        fun sameModal(other: NativeArchiveList): Boolean =
+            source === other.source && snapshot.windowToken == other.snapshot.windowToken
+
+        fun describe(): String = "token=${snapshot.windowToken} firstIndex=${snapshot.firstIndex} " +
+            "offset=${snapshot.firstOffset} visible=${snapshot.visibleItems}"
+    }
+
+    private fun readNativeList(): NativeArchiveList? {
+        var result: NativeArchiveList? = null
+        instrumentation.runOnMainSync {
+            val sheet = ArchiveSheetListProbe.active
+            val snapshot = sheet?.snapshot()
+            if (sheet != null && snapshot != null) result = NativeArchiveList(sheet, snapshot)
+        }
+        return result
+    }
+
+    private fun awaitNativeList(label: String, matches: (NativeArchiveList) -> Boolean): NativeArchiveList? {
+        val end = SystemClock.uptimeMillis() + 6_000
+        var last: NativeArchiveList? = null
+        while (SystemClock.uptimeMillis() < end) {
+            last = readNativeList()
+            if (last != null && matches(last)) return last
+            SystemClock.sleep(150)
+        }
+        record("$label timed out; last native observation=${last?.describe()}")
+        return null
+    }
 
     private fun openSheet(stage: String): AppWindow {
         val deck = waitForWindow("$stage Deck", deckHint)
