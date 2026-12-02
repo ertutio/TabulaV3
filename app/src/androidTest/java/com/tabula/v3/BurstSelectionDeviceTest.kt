@@ -1,5 +1,6 @@
 package com.tabula.v3
 
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
@@ -43,7 +44,7 @@ class BurstSelectionDeviceTest {
     private val ins = InstrumentationRegistry.getInstrumentation()
     private val ctx = ins.targetContext
     private lateinit var prefs: AppPreferences
-    private val inserted = mutableListOf<Uri>()
+    private val inserted = mutableListOf<CloudFixtureCleanup.Fixture>()
 
     @get:Rule
     val testName = TestName()
@@ -61,11 +62,22 @@ class BurstSelectionDeviceTest {
     @After
     fun cleanUp(): Unit = runBlocking {
         try {
-            inserted.forEach { runCatching { ctx.contentResolver.delete(it, null, null) } }
-            val cleanup = runCatching { RecycleBinManager.getInstance(ctx).clearRecycleBin() }
-            BurstCommitTestHook.traceUndo {
-                "test-cleanup method=${testName.methodName} fixtureUris=$inserted clearBin=${cleanup.isSuccess}"
+            val cleanup = CloudFixtureCleanup(ctx, ins)
+            val removed = mutableSetOf<Uri>()
+            val errors = mutableListOf<String>()
+            for (fixture in inserted) {
+                runCatching { cleanup.removeFixture(fixture) }
+                    .onSuccess { removed += fixture.uri }
+                    .onFailure { errors += "${fixture.uri}: $it" }
             }
+            val bin = RecycleBinManager.getInstance(ctx)
+            val ownedRecords = bin.loadRecycleBin().filter { it.uri in removed }
+            if (ownedRecords.isNotEmpty()) bin.removeAllFromRecycleBin(ownedRecords)
+            BurstCommitTestHook.traceUndo {
+                "test-cleanup method=${testName.methodName} fixtureUris=${inserted.map { it.uri }} " +
+                    "verifiedAbsent=$removed errors=$errors"
+            }
+            assertTrue("测试照片未清理：$errors", errors.isEmpty())
         } finally {
             BurstCommitTestHook.traceUndo = false
         }
@@ -82,6 +94,12 @@ class BurstSelectionDeviceTest {
         java.io.FileInputStream(p.fileDescriptor).use { it.readBytes().toString(Charsets.UTF_8) }
     }
 
+    private fun recordFixture(uri: Uri, name: String, relativePath: String) {
+        inserted += CloudFixtureCleanup.Fixture(
+            uri, MediaStore.VOLUME_EXTERNAL_PRIMARY, ContentUris.parseId(uri), name, relativePath
+        )
+    }
+
     private fun insertPhoto(path: String = "DCIM/Camera"): Uri {
         val name = "burst-" + UUID.randomUUID().toString().take(8) + ".jpg"
         val uri = requireNotNull(
@@ -95,7 +113,7 @@ class BurstSelectionDeviceTest {
                 }
             )
         )
-        inserted += uri
+        recordFixture(uri, name, "Pictures/$path/")
         val bmp = Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888)
         try {
             bmp.eraseColor(name.hashCode() or -0x1000000)
@@ -153,7 +171,7 @@ class BurstSelectionDeviceTest {
                 }
             )
         )
-        inserted += uri
+        recordFixture(uri, name, "Pictures/DCIM/Camera/")
         val bmp = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
         try {
             bmp.eraseColor(0xFF3366CC.toInt())
@@ -686,7 +704,7 @@ class BurstSelectionDeviceTest {
                 }
             )
         )
-        inserted += uri
+        recordFixture(uri, name, "Pictures/DCIM/Camera/")
         val bmp = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
         try {
             bmp.eraseColor(color)
