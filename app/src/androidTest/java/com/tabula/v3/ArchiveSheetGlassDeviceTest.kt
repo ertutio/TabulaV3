@@ -6,6 +6,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.semantics.SemanticsProperties
+import org.junit.Assert.assertTrue
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.test.swipeDown
@@ -68,26 +74,56 @@ class ArchiveSheetGlassDeviceTest {
         fun shell(command: String): String = ins.uiAutomation.executeShellCommand(command).use { p ->
             FileInputStream(p.fileDescriptor).use { it.readBytes().toString(Charsets.UTF_8) }
         }
+        fun pixels(label: String, icon: Boolean): List<Float> {
+            val node = if (icon) rule.onNodeWithContentDescription("新建", useUnmergedTree = true)
+                else rule.onNodeWithText("选择相册")
+            node.assertIsDisplayed()
+            val image = node.captureToImage().toPixelMap()
+            val values = (0 until image.height).flatMap { y ->
+                (0 until image.width).map { x -> image[x, y].luminance() }
+            }
+            assertTrue("$label should contain visible foreground pixels", values.max() - values.min() > 0.12f)
+            return values
+        }
+        var offTitle: List<Float>? = null
+        var offIcon: List<Float>? = null
+        val scrollEvidence = StringBuilder()
         for (enabled in listOf(false, true)) {
             rule.runOnIdle { requested = enabled }
             rule.waitForIdle()
-            rule.onNodeWithText("选择相册").assertIsDisplayed()
             rule.onNodeWithTag("archive_album_list").performScrollToIndex(0)
             rule.waitForIdle()
+            rule.onNodeWithText("选择相册").assertIsDisplayed()
+            rule.onNodeWithText("Fixture album 01").assertIsDisplayed()
             val label = if (enabled) "on" else "off"
+            val titlePixels = pixels("title", icon = false)
+            val iconPixels = pixels("add icon", icon = true)
+            if (!enabled) { offTitle = titlePixels; offIcon = iconPixels }
+            else if (Build.VERSION.SDK_INT < 35) {
+                assertEquals("API 31 fallback title pixels changed", offTitle, titlePixels)
+                assertEquals("API 31 fallback icon pixels changed", offIcon, iconPixels)
+            }
             requireNotNull(ins.uiAutomation.takeScreenshot()).let { screenshot ->
                 try { File(out, "$label.png").outputStream().use { screenshot.compress(Bitmap.CompressFormat.PNG, 100, it) } }
                 finally { screenshot.recycle() }
             }
             shell("dumpsys gfxinfo ${ctx.packageName} reset")
-            repeat(3) {
-                rule.onNodeWithTag("archive_album_list").performTouchInput { swipeUp() }
-                rule.onNodeWithTag("archive_album_list").performTouchInput { swipeDown() }
+            repeat(3) { round ->
+                val list = rule.onNodeWithTag("archive_album_list")
+                list.performScrollToIndex(0)
+                rule.waitForIdle()
+                val before = list.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
+                list.performTouchInput { swipeUp() }
+                rule.waitForIdle()
+                val after = list.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
+                assertTrue("$label round $round: scroll did not move: $before -> $after", after > before)
+                scrollEvidence.append("$label round=$round before=$before after=$after\n")
             }
             rule.waitForIdle()
             File(out, "$label-framestats.txt").writeText(shell("dumpsys gfxinfo ${ctx.packageName} framestats"))
         }
-        File(out, "conditions.txt").writeText("sdk=${Build.VERSION.SDK_INT}\nrequested=off,on\neffectiveOn=${Build.VERSION.SDK_INT >= 35}\nscene=direct-composable-sheet; light; 25 identical album rows; 3 swipe pairs\n")
+        File(out, "scrolls.txt").writeText(scrollEvidence.toString())
+        File(out, "conditions.txt").writeText("sdk=${Build.VERSION.SDK_INT}\nrequested=off,on\neffectiveOn=${Build.VERSION.SDK_INT >= 35}\nscene=direct-composable-sheet; light; 25 identical album rows; 3 verified upward swipes, reset to top before each\n")
     }
 
 }

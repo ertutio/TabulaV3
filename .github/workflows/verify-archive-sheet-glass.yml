@@ -82,6 +82,8 @@ jobs:
             test -s evidence/measurements/on-framestats.txt
             test -s evidence/measurements/off.png
             test -s evidence/measurements/on.png
+            test "$(grep -c "^off round=" evidence/measurements/scrolls.txt)" -eq 3
+            test "$(grep -c "^on round=" evidence/measurements/scrolls.txt)" -eq 3
       - name: Summarize effective frame rows
         if: always()
         run: |
