@@ -1042,19 +1042,7 @@ GitHub 的缓存按 ref 隔离（[Dependency caching 参考](https://docs.github
 
 #### 7.3.1 拿到"本次"run ID：URL 优先，轮询兜底
 
-**首选：直接读 dispatch 的返回值。** `gh workflow run` 在 github.com 上会拿到
-`200 + html_url`，并把 URL 打到 stdout（`cli/cli` v2.102 的 `pkg/cmd/workflow/run/run.go`：
-`if response.HtmlURL != "" { fmt.Fprintln(opts.IO.Out, response.HtmlURL) }`，
-且该分支不区分 TTY）。所以：
-
-```bash
-url=$(gh workflow run warm-gradle-cache.yml --repo ertutio/TabulaV3 --ref "$BR")
-RUN_ID=$(sed -n 's#.*/actions/runs/\([0-9][0-9]*\).*#\1#p' <<< "$url" | head -1)
-```
-
-`gh 2.102` 还支持 `gh run view` 用的 `--json`，但没有"按 dispatch 返回值取 ID"的开关，
-所以 URL 解析就是当前 gh 的确切支持方式。旧 GHE（≤3.20）会回 204 无 body，
-此时 `$url` 为空、`$RUN_ID` 也为空——**必须走下面的兜底，不能拿空值去 watch**。
+新版本 gh 可直接返回本次运行链接。下方命令统一处理返回链接和空输出两种情况。
 
 **兜底：dispatch 前记快照，之后有界轮询。** 四个筛选条件缺一不可：
 
@@ -1112,38 +1100,30 @@ REPO=${REPO:?}; WF=${WF:?}; BR=${BR:?}
 SHA=$(git rev-parse HEAD)          # 完整 40 位，不用短 SHA
 MAX=${MAX:-30}; SLEEP=${SLEEP:-5}
 
-before=$(gh run list --repo "$REPO" --workflow "$WF" --branch "$BR" --limit 100 \
-           --json databaseId -q '.[].databaseId' | sort -u || true)
+before=$(gh run list --repo "$REPO" --workflow "$WF" --branch "$BR" --event workflow_dispatch --limit 100 \
+           --json databaseId -q '.[].databaseId')
 
-gh workflow run "$WF" --repo "$REPO" --ref "$BR"
-RUN_ID=""
-for i in $(seq 1 "$MAX"); do
-  sleep "$SLEEP"
-  RUN_ID=$(gh run list --repo "$REPO" --workflow "$WF" --branch "$BR" \
-             --event workflow_dispatch --limit 100 \
-             --json databaseId,headSha,headBranch,event \
-           | BEFORE_IDS="$before" TARGET_BRANCH="$BR" TARGET_SHA="$SHA" \
-             python3 select_run.py)
-  [ -n "$RUN_ID" ] && break
-done
-[ -n "$RUN_ID" ] || { echo "FAIL: 轮询 $MAX 次仍未看到本次 run" >&2; exit 1; }
+url=$(gh workflow run "$WF" --repo "$REPO" --ref "$BR")
+RUN_ID=$(sed -n 's#.*/actions/runs/\([0-9][0-9]*\)$#\1#p' <<< "$url")
+if [ -z "$RUN_ID" ]; then
+  for i in $(seq 1 "$MAX"); do
+    sleep "$SLEEP"
+    RUN_ID=$(gh run list --repo "$REPO" --workflow "$WF" --branch "$BR" \
+               --event workflow_dispatch --limit 100 \
+               --json databaseId,headSha,headBranch,event \
+             | BEFORE_IDS="$before" TARGET_BRANCH="$BR" TARGET_SHA="$SHA" python3 select_run.py)
+    [ -n "$RUN_ID" ] && break
+  done
+fi
+[ -n "$RUN_ID" ] || { echo "FAIL: 未找到本次预热" >&2; exit 1; }
+gh run watch "$RUN_ID" --repo "$REPO" --exit-status
+gh workflow run verify-intent-cache-reopen.yml --repo "$REPO" --ref "$BR"
 ```
 
 `select_run.py` 的核心判定就是那四条筛选：命中 0 条打空行（继续轮询），命中 1 条打 ID，
 **命中多条直接 `exit 3`**（连点两次 dispatch 时不能随便挑一个）。
 
-#### 7.3.2 只有唯一确认之后才 watch
-
-```bash
-gh run watch "$RUN_ID" --repo ertutio/TabulaV3 --exit-status
-# 非 0 立刻停下：预热没成功时下游只会拿到冷缓存，红的原因会归错
-gh workflow run verify-intent-cache-reopen.yml --repo ertutio/TabulaV3 --ref "$BR"
-```
-
-`--exit-status` 是 `gh run watch` 的开关（`gh run watch --help`：`--exit-status
-Exit with non-zero status if run fails`），没有它 watch 永远返回 0，第 2 步等于没等。
-
-#### 7.3.3 选取逻辑的本地验证
+#### 7.3.2 选取逻辑的本地验证
 
 用固定 JSON 夹具喂 `select_run.py`，覆盖"旧绿灯先出现"与"新旧 run 同 SHA"两种坑：
 
