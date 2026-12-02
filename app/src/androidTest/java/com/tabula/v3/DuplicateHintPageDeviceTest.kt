@@ -678,7 +678,8 @@ class DuplicateHintPageDeviceTest {
         }
         assertTrue("复核通过后必须出现系统删除确认框", systemDeleteDialogFocused())
         assertTrue("必须在系统删除确认框点击 Deny", tapByBounds("Deny"))
-        waitFor("已选 1 项")
+        waitFor("1 项待处理")
+        waitFor(source.displayName, contentDescriptionOnly = true)
         assertFalse("下一条用例开始前系统删除框必须关闭", systemDeleteDialogFocused())
         assertEquals(ctx.packageName, ins.uiAutomation.rootInActiveWindow?.packageName?.toString())
         assertEquals(

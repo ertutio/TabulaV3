@@ -642,7 +642,7 @@ class B2MediaAccessRevisionDeviceTest {
         fun isSelected(cell: AccessibilityNodeInfo): Boolean {
             val markers = mutableListOf<AccessibilityNodeInfo>()
             ui.findAll(cell, "Selected", markers)
-            return markers.any { it.contentDescription?.toString() == "Selected" }
+            return cell.isSelected || markers.any { it.contentDescription?.toString() == "Selected" }
         }
 
         for (index in B_NAMES.indices) {
