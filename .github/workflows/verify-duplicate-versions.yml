@@ -125,13 +125,20 @@ jobs:
             adb shell wm density >> device-results/display.txt || true
             adb shell cmd uimode night yes >> device-results/display.txt || true
             cat device-results/display.txt
-            # 两个测试类分别运行、分别保存输出
+            # 测试类分别运行、分别保存输出
             timeout 900s adb shell am instrument -w -r -e class com.tabula.v3.DuplicateVersionsDeviceTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-dup.txt 2>&1 || true
             cat device-results/instrumentation-dup.txt
             timeout 900s adb shell am instrument -w -r -e class com.tabula.v3.DuplicateDeleteGateDeviceTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-gate.txt 2>&1 || true
             cat device-results/instrumentation-gate.txt
             timeout 900s adb shell am instrument -w -r -e class com.tabula.v3.DuplicateHintPageDeviceTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-hint.txt 2>&1 || true
             cat device-results/instrumentation-hint.txt
+            adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/recycle-visual-evidence device-results/visual-compare || true
+            adb shell pm clear com.tabula.v3.recyclebin.test
+            adb shell content query --uri content://media/external/images/media --projection _id > device-results/media-before-narrowing.txt 2>&1
+            grep -Fx 'No result found.' device-results/media-before-narrowing.txt
+            timeout 480s adb shell am instrument -w -r -e allowSyntheticMediaProbe true -e b2MediaAccessScenario recycle-visual-narrowed -e class 'com.tabula.v3.B2MediaAccessRevisionDeviceTest#partialToFullUpgradeViaInSessionGrantRerunsScanAndConsumesFullPool' com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-visual-narrowed.txt 2>&1 || true
+            cat device-results/instrumentation-visual-narrowed.txt
+            adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/cloud-ui-failures device-results/visual-narrowed || true
             grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-dup.txt > device-results/summary.txt
             cat device-results/summary.txt
             # 精确断言：不接受任意 "OK (N tests)"。
@@ -141,7 +148,10 @@ jobs:
             # 永久删除前用新算摘要复核），6 → 9。
             grep -Fx 'OK (9 tests)' device-results/instrumentation-dup.txt
             grep -Fx 'OK (4 tests)' device-results/instrumentation-gate.txt
-            grep -Fx 'OK (4 tests)' device-results/instrumentation-hint.txt
+            grep -Fx 'OK (6 tests)' device-results/instrumentation-hint.txt
+            grep -Fx 'OK (1 test)' device-results/instrumentation-visual-narrowed.txt
+            test -s device-results/visual-compare/recycle-visual-source.png
+            test -s device-results/visual-compare/recycle-visual-candidate.png
       - name: Summarise
         if: always()
         run: |

@@ -2568,6 +2568,8 @@ private fun TabulaApp(
             // 只做提示，不拦删除——用户仍可全部删掉。
             duplicateCounts = duplicateCounts,
             duplicateDetails = duplicateDetails,
+            visualComparisonLibrary = allImages,
+            visualComparisonMediaRevision = mediaAccessRevision,
             onRestore = { image ->
                 restoreImagesInOneTransaction(listOf(image))
             },

@@ -2,6 +2,7 @@ package com.tabula.v3
 
 import android.Manifest
 import android.content.Context
+import android.graphics.Rect
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
@@ -15,6 +16,7 @@ import com.tabula.v3.data.preferences.SwipeStyle
 import com.tabula.v3.FullPartialFullStateContract.visibleDisplayNameList
 import com.tabula.v3.FullPartialFullStateContract.visibleDisplayNameListOrNull
 import com.tabula.v3.data.intent.IntentVerdictCache
+import com.tabula.v3.data.repository.LocalImageRepository
 import com.tabula.v3.data.repository.RecycleBinManager
 import com.tabula.v3.permission.MediaPermissionPolicy
 import kotlinx.coroutines.runBlocking
@@ -140,6 +142,7 @@ class B2MediaAccessRevisionDeviceTest {
     // ==================== 夹具契约（shell 身份，Pictures/B2MediaAccessRevisionFixtures/） ====================
 
     private val scenario = InstrumentationRegistry.getArguments().getString("b2MediaAccessScenario")
+    private val narrowRecycleVisualScenario = scenario == "recycle-visual-narrowed"
     private val narrowPartialOcrScenario = scenario == "partial-ocr-narrowed"
     private val partialOcrScenario = scenario == "partial-ocr" || narrowPartialOcrScenario
     private val FIXTURE_DIR = if (partialOcrScenario) {
@@ -536,26 +539,7 @@ class B2MediaAccessRevisionDeviceTest {
             ui.waitFor("已选 ${index + 1} 张")
         }
 
-        ui.launchSettingsPhotosPage()
-        ui.tapWithNavigationVerify(
-            listOf("Permissions", "权限"),
-            goneMarkers = listOf("Force stop", "Storage & cache"),
-            tag = "partial-ocr-narrow-app-permissions",
-            verifyPkgs = ui.PERMISSIONS_PAGE_PKGS
-        )
-        assertTrue(
-            "系统照片权限页必须可达",
-            ui.tapAnyScrollableToMarker(
-                ui.SETTINGS_PHOTOS_ENTRY_CANDIDATES,
-                verifyMarker = "Allow limited access",
-                tag = "partial-ocr-narrow-photos-permission"
-            )
-        )
-        ui.tapSettingsSelectionGear()
-        // 网格顺序 [g3, b2, b1, g2, g1, n1, s1]，只保留 b1。
-        ui.driveCheckedCells(expected = setOf(2), tileColors = GRID_TILE_COLORS)
-        ui.confirmSelection()
-        awaitCollectionFace(setOf(B1_NAME), timeoutMs = 20000, tag = "partial-ocr-narrow-ground-truth")
+        narrowSelectionToB1("partial-ocr-narrow")
         ui.launch()
         ui.waitFor("只排序，处理由你确认")
         assertEquals("收窄授权后必须返回同进程的批次页", pid, appPid())
@@ -586,6 +570,65 @@ class B2MediaAccessRevisionDeviceTest {
         })
         assertEquals("提交只写回收站记录，不删除系统媒体", storeRows, shellStoreRows())
         Log.i(TAG, "PARTIAL OCR narrowing verified: visible=1 submitted=1 removed=0")
+    }
+
+    private fun narrowSelectionToB1(tag: String) {
+        ui.launchSettingsPhotosPage()
+        ui.tapWithNavigationVerify(
+            listOf("Permissions", "权限"),
+            goneMarkers = listOf("Force stop", "Storage & cache"),
+            tag = "$tag-app-permissions",
+            verifyPkgs = ui.PERMISSIONS_PAGE_PKGS
+        )
+        assertTrue(
+            "系统照片权限页必须可达",
+            ui.tapAnyScrollableToMarker(
+                ui.SETTINGS_PHOTOS_ENTRY_CANDIDATES,
+                verifyMarker = "Allow limited access",
+                tag = "$tag-photos-permission"
+            )
+        )
+        ui.tapSettingsSelectionGear()
+        // 网格顺序 [g3, b2, b1, g2, g1, n1, s1]，只保留 b1。
+        ui.driveCheckedCells(expected = setOf(2), tileColors = GRID_TILE_COLORS)
+        ui.confirmSelection()
+        awaitCollectionFace(setOf(B1_NAME), timeoutMs = 20000, tag = "$tag-ground-truth")
+    }
+
+    private fun verifyNarrowedRecycleVisual(storeRows: Map<String, String>) {
+        val pid = appPid()
+        val recycleBin = RecycleBinManager.getInstance(ctx)
+        val source = runBlocking { LocalImageRepository(ctx).getAllImages().single { it.displayName == B1_NAME } }
+        ui.shell("input keyevent KEYCODE_HOME")
+        runBlocking {
+            assertTrue("独立验收的回收站初始应为空", recycleBin.loadRecycleBin().isEmpty())
+            recycleBin.addToRecycleBin(source)
+        }
+        try {
+            ui.launch()
+            ui.tap("回收站")
+            val bounds = Rect().apply { ui.waitFor(B1_NAME).getBoundsInScreen(this) }
+            ui.shell("input swipe ${bounds.centerX()} ${bounds.centerY()} ${bounds.centerX()} ${bounds.centerY()} 1200")
+            ui.waitFor("已选 1 项")
+            ui.tap("可能是其他版本")
+            ui.waitFor("回收站照片")
+            ui.tap("下一张")
+            ui.waitFor(B2_NAME)
+
+            narrowSelectionToB1("recycle-visual-narrow")
+            ui.launch()
+            ui.waitFor("已选 1 项")
+            assertEquals("收窄授权后必须返回原进程的回收站", pid, appPid())
+            ui.awaitGone(B2_NAME, timeoutMs = 2000)
+            ui.tap("可能是其他版本")
+            ui.waitFor("在日期最接近的图库照片中未找到可能的版本")
+            assertEquals(listOf(source.id), runBlocking { recycleBin.loadRecycleBin().map { it.id } })
+            assertEquals("授权刷新不得改动系统媒体", storeRows, shellStoreRows())
+            ui.dumpTree("recycle-visual-narrowed")
+            ui.saveScreenshot("recycle-visual-narrowed")
+        } finally {
+            runBlocking { recycleBin.removeFromRecycleBin(source) }
+        }
     }
 
     // ==================== 测试主体（单方法，probe OK(1) 精确门） ====================
@@ -665,6 +708,13 @@ class B2MediaAccessRevisionDeviceTest {
         val pid0 = android.os.Process.myPid()
         assertEquals("应用必须运行在 instrumentation 同进程（pidof 恒等）", pid0, appPid())
         Log.i(TAG, "step1 PARTIAL(B) established: visible={b1,b2}, deck rendered, pid=$pid0")
+
+        if (narrowRecycleVisualScenario) {
+            verifyNarrowedRecycleVisual(storeAfterSeed)
+            val residual = cleanupAllFixtures()
+            assertTrue("比对权限夹具必须全部删除：residual=$residual", residual.isEmpty())
+            return
+        }
 
         if (partialOcrScenario) {
             verifyPartialOcr(storeAfterSeed)
