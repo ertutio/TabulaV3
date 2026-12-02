@@ -139,7 +139,7 @@ class ArchiveSheetRealDeckDeviceTest {
                     var after = emptyList<Int>()
                     while (SystemClock.uptimeMillis() < end) {
                         val current = targetWindow(sheetTitle)
-                        if (current != null) {
+                        if (current?.window?.id == window.window.id) {
                             after = visibleRows(current.root).sortedBy { bounds(it.second).centerY() }.map { it.first }
                             if (after.isNotEmpty() && after.first() > first.first) break
                         }
