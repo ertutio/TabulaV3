@@ -11,13 +11,16 @@ import shlex
 import subprocess
 import time
 import xml.etree.ElementTree as ET
+from zipfile import ZIP_STORED, ZipFile
 
 from PIL import Image, ImageDraw
 
 
 PACKAGE = "com.tabula.v3.recyclebin.test"
-PREFLIGHT_TEST = "com.tabula.v3.GalleryEntryFixturePreflightTest#captureProductionInventory"
+FIXTURE_TEST = "com.tabula.v3.GalleryEntryFixturePreflightTest"
 PREFLIGHT_REPORT = "gallery-entry-fixture-preflight.json"
+FIXTURE_ARCHIVE = "gallery-entry-fixtures.zip"
+PRIMARY_IMAGES = "content://media/external_primary/images/media"
 SOURCE_A, SOURCE_B, BULK = "TabulaBenchA", "TabulaBenchB", "TabulaBenchBulk"
 OBSERVATION_TIMEOUT_MS = 40_000
 COMMAND_TIMEOUT_S = 8
@@ -31,6 +34,10 @@ ROW_PATTERN = re.compile(
     r" volume_name=([^,]+), date_added=(\d+)$", re.MULTILINE
 )
 APP_ACTIVITY = f"{PACKAGE}/com.tabula.v3.MainActivity"
+SENTINEL_PATTERN = re.compile(
+    r"^Row: 0 _id=(\d+), _display_name=([^,]+), relative_path=([^,]+), volume_name=([^,]+),"
+    r" owner_package_name=([^,]+), is_pending=([01]), _data=([^\n]+)$"
+)
 
 
 def tick():
@@ -253,29 +260,38 @@ def reset_prefs(path):
                    input=path.read_bytes(), stdout=subprocess.DEVNULL, timeout=8, check=True)
 
 
-def verify_preflight(out, inventory):
+def write_device_file(source, command, timeout=60):
+    with source.open("rb") as stream:
+        subprocess.run(["adb", "shell", "-T", command], stdin=stream, stdout=subprocess.DEVNULL,
+                       timeout=timeout, check=True)
+
+
+def seed_and_verify_preflight(out, fixtures, archive):
     shell_inventory = media_store()
     (out / "shell-inventory-after-reset.json").write_text(
         json.dumps(shell_inventory, indent=2), encoding="utf-8",
     )
+    assert not shell_inventory, "each round requires an empty MediaStore before fixture insertion"
     (out / "media-appops.txt").write_text(
         shell("cmd", "appops", "get", PACKAGE, "READ_MEDIA_IMAGES"), encoding="utf-8",
     )
+    shell("run-as", PACKAGE, "mkdir", "-p", "files")
+    write_device_file(archive, shlex.join(("run-as", PACKAGE, "tee", f"files/{FIXTURE_ARCHIVE}")))
     status = shell(
-        "am", "instrument", "-w", "-r", "-e", "class", PREFLIGHT_TEST,
-        f"{PACKAGE}.test/androidx.test.runner.AndroidJUnitRunner", timeout=120,
+        "am", "instrument", "-w", "-r", "-e", "class", f"{FIXTURE_TEST}#captureProductionInventory",
+        f"{PACKAGE}.test/androidx.test.runner.AndroidJUnitRunner", timeout=300,
     )
     (out / "fixture-preflight-instrumentation.txt").write_text(status, encoding="utf-8")
     raw = adb("exec-out", "run-as", PACKAGE, "cat", f"files/{PREFLIGHT_REPORT}", raw=True)
     (out / PREFLIGHT_REPORT).write_bytes(raw)
     report = json.loads(raw)
-    assert shell_inventory == inventory, "shell MediaStore inventory changed after clearing application data"
     assert (
         "OK (1 test)" in status and "INSTRUMENTATION_STATUS_CODE: 0" in status
         and "captureProductionInventory" in status
     ), f"production-query preflight failed: {report.get('queryError', 'see instrumentation')}"
     assert report["package"] == PACKAGE and report["processUid"] == report["appUid"], report
     assert report["permission"] == "FULL", f"preflight media permission is {report['permission']}"
+    inventory = exact_inventory(fixtures)
     expected_rows = {}
     for name, fixture in inventory.items():
         volume, media_id = fixture["identity"].split("|")
@@ -291,21 +307,65 @@ def verify_preflight(out, inventory):
         f"Missing names: {sorted(expected_rows.keys() - observed_rows.keys())[:10]}. "
         f"Wrong identities or paths: {sorted(mismatch)[:10]}."
     )
-    return {"shellRows": len(shell_inventory), "appRows": len(observed_rows), "permission": report["permission"]}
+    assert sorted(report["seedUris"]) == sorted(row["uri"] for row in expected_rows.values()), (
+        "published fixture URIs differ from the production and shell inventory"
+    )
+    (out / "fixture-inventory.json").write_text(json.dumps(
+        {name: {**entry, **inventory[name]} for name, entry in fixtures.items()}, indent=2), encoding="utf-8")
+    return inventory, {"shellRows": len(inventory), "appRows": len(observed_rows), "permission": report["permission"]}
 
 
-def scan_file(source, name):
-    path = f"/sdcard/Pictures/{source}/{name}"
-    shell("am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", "file://" + path)
+def sentinel_state(out, name, pending):
+    uri = f"{PRIMARY_IMAGES}?includePending=1" if pending else PRIMARY_IMAGES
+    data = shell("content", "query", "--uri", uri,
+                 "--projection", "_id:_display_name:relative_path:volume_name:owner_package_name:is_pending:_data",
+                 "--where", f"_display_name='{name}'")
+    (out / f"sentinel-{'pending' if pending else 'published'}-row.txt").write_text(data, encoding="utf-8")
+    match = SENTINEL_PATTERN.fullmatch(data)
+    assert match, f"expected exactly one explicit-owner sentinel row: {data}"
+    media_id, display_name, path, volume, owner, is_pending, file = match.groups()
+    assert (display_name, path, volume, owner, int(is_pending)) == (
+        name, f"Pictures/{SOURCE_A}/", "external_primary", PACKAGE, int(pending)
+    ), f"sentinel owner, path, identity or publish state did not match: {data}"
+    assert Path(file).parent.as_posix().endswith(f"/Pictures/{SOURCE_A}"), data
+    return {"uri": f"{PRIMARY_IMAGES}/{media_id}", "owner": owner, "path": file}
 
 
-def run_round(out, fixtures, inventory, fixture_root, late, pref_file, row):
+def insert_sentinel(out, jpeg, fixture, trace):
+    name = fixture["name"]
+    insert_result = shell("content", "insert", "--uri", PRIMARY_IMAGES, "--bind", f"_display_name:s:{name}",
+                          "--bind", "mime_type:s:image/jpeg", "--bind", f"relative_path:s:Pictures/{SOURCE_A}/",
+                          "--bind", f"owner_package_name:s:{PACKAGE}", "--bind", "is_pending:i:1")
+    (out / "sentinel-insert.txt").write_text(insert_result, encoding="utf-8")
+    pending = sentinel_state(out, name, pending=True)
+    trace["pending"] = pending
+    write_device_file(jpeg, f"cat > {shlex.quote(pending['path'])}")
+    digest = shell("sha256sum", pending["path"]).split()[0]
+    assert digest == fixture["sha256"], "external sentinel bytes differ from the source fixture"
+    trace["writeSha256"] = digest
+    shell("content", "update", "--uri", pending["uri"], "--bind", "is_pending:i:0")
+    published = sentinel_state(out, name, pending=False)
+    trace["published"] = published
+    assert published["uri"] == pending["uri"], "sentinel changed MediaStore identity on publish"
+    assert shell("sha256sum", published["path"]).split()[0] == digest, "published sentinel bytes changed"
+
+
+def clean_round(out, sentinel):
+    status = shell("am", "instrument", "-w", "-r", "-e", "class", f"{FIXTURE_TEST}#cleanPublishedFixtures",
+                   "-e", "sentinelName", sentinel, f"{PACKAGE}.test/androidx.test.runner.AndroidJUnitRunner",
+                   timeout=120)
+    (out / "fixture-cleanup-instrumentation.txt").write_text(status, encoding="utf-8")
+    assert "OK (1 test)" in status and "INSTRUMENTATION_STATUS_CODE: 0" in status, status
+    assert not media_store(), "fixture cleanup left MediaStore rows"
+
+
+def run_round(out, fixtures, archive, fixture_root, late, pref_file, row):
     a = next(name for name, entry in fixtures.items() if entry["source"] == SOURCE_A)
     b = next(name for name, entry in fixtures.items() if entry["source"] == SOURCE_B)
     sentinel = late["name"]
     row["step"] = "fixture-preflight"
     reset_prefs(pref_file)
-    row["fixturePreflight"] = verify_preflight(out, inventory)
+    inventory, row["fixturePreflight"] = seed_and_verify_preflight(out, fixtures, archive)
     row["step"] = "cold-launch"
     shell("input", "keyevent", "KEYCODE_HOME")
     shell("am", "force-stop", PACKAGE)
@@ -329,12 +389,13 @@ def run_round(out, fixtures, inventory, fixture_root, late, pref_file, row):
     setup_started = tick()
     shell("input", "keyevent", "KEYCODE_HOME")
     row["foregroundWhileInserting"] = wait_background(live)
-    adb("push", "-a", str(fixture_root / SOURCE_A / sentinel),
-        f"/sdcard/Pictures/{SOURCE_A}/{sentinel}")
-    scan_file(SOURCE_A, sentinel)
+    row["externalSentinel"] = {}
+    insert_sentinel(out, fixture_root / SOURCE_A / sentinel, late, row["externalSentinel"])
     warm_fixtures = {**fixtures, sentinel: late}
     warm_inventory = exact_inventory(warm_fixtures)
     assert all(warm_inventory[name] == order for name, order in inventory.items()), "baseline MediaStore rows changed"
+    warm_volume, warm_id = warm_inventory[sentinel]["identity"].split("|")
+    assert warm_volume == "external_primary" and f"{PRIMARY_IMAGES}/{warm_id}" == row["externalSentinel"]["published"]["uri"]
     assert warm_inventory[sentinel]["order"] > warm_inventory[a]["order"], "sentinel must lead source A"
     row["sentinelIndexedMs"] = tick()
     row["foregroundFixtureSetupMs"] = row["sentinelIndexedMs"] - setup_started
@@ -398,15 +459,11 @@ def main():
         save_fixture(fixture_root, SOURCE_A if i == 0 else SOURCE_B if i == 1 else BULK, i)
         for i in range(args.size)
     )}
-    for source in (SOURCE_A, SOURCE_B, BULK):
-        shell("mkdir", "-p", f"/sdcard/Pictures/{source}")
-        adb("push", "-a", str(fixture_root / source) + "/.", f"/sdcard/Pictures/{source}/", timeout=120)
-        shell("sh", "-c", f'for f in /sdcard/Pictures/{source}/*.jpg; do '
-              'am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://$f" >/dev/null; done',
-              timeout=360)
-    inventory = exact_inventory(fixtures)
-    (out / "fixture-inventory.json").write_text(json.dumps(
-        {name: {**entry, **inventory[name]} for name, entry in fixtures.items()}, indent=2), encoding="utf-8")
+    archive = fixture_root / FIXTURE_ARCHIVE
+    with ZipFile(archive, "w", compression=ZIP_STORED) as bundle:
+        for name, fixture in fixtures.items():
+            path = f"{fixture['source']}/{name}"
+            bundle.write(fixture_root / path, path)
     for index in range(1, args.rounds + 1):
         folder = out / f"round-{index}"
         folder.mkdir()
@@ -415,7 +472,7 @@ def main():
         late = save_fixture(fixture_root, SOURCE_A, args.size + index)
         row = {"round": index, "baselineLibraryRows": args.size, "valid": False}
         try:
-            run_round(folder, fixtures, inventory, fixture_root, late, prefs, row)
+            run_round(folder, fixtures, archive, fixture_root, late, prefs, row)
             row["valid"] = True
         except Exception as error:
             row["invalidReason"] = f"{type(error).__name__}: {error}"
@@ -427,14 +484,10 @@ def main():
             with (out / "rounds.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(row, ensure_ascii=False) + "\n")
             print(json.dumps(row, ensure_ascii=False), flush=True)
-            file = f"/sdcard/Pictures/{SOURCE_A}/{late['name']}"
-            shell("rm", "-f", file)
-            late_row = media_store().get(late["name"])
-            if late_row is not None:
-                media_id = late_row["identity"].split("|", 1)[1]
-                shell("content", "delete", "--uri", f"content://media/external_primary/images/media/{media_id}")
-            scan_file(SOURCE_A, late["name"])
-            inventory = exact_inventory(fixtures)
+            if index < args.rounds and row["valid"]:
+                clean_round(folder, late["name"])
+        if not row["valid"]:
+            break
     return any(not json.loads(line)["valid"] for line in (out / "rounds.jsonl").read_text().splitlines())
 
 

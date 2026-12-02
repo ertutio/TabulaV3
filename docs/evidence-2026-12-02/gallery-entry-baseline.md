@@ -13,3 +13,5 @@
 产物记录实际检出的 Git SHA 和安装的 APK SHA-256。模拟器包版本从 SDK 的 `source.properties` 读取，缺失时显示 `unknown`。前两轮在记录模拟器版本时分别因命令路径和宿主动态库缺失中止，夹具和界面步骤均未开始。 [首次探测](https://github.com/ertutio/TabulaV3/actions/runs/46906095303) · [第二次探测](https://github.com/ertutio/TabulaV3/actions/runs/46907797559)
 
 第三次探测已从 Launcher 进入 Deck，但加载结束后页面显示无照片。该次只有清除应用数据前由 shell 查到的 100 张记录。后续先保留清除数据后的 shell 清单、媒体权限状态和 AppOps，再由测试 APK 使用应用身份执行正式图库查询，逐条对照卷、ID、URI 和来源。读回结束后强制停止应用进程，随后从 Launcher 输入独立计时。文件与系统服务缓存可能已被预检使用。 [第三次探测](https://github.com/ertutio/TabulaV3/actions/runs/46909222673)
+
+第四次探测中，清除数据后 shell 仍能查到全部 100 张。同 UID 的应用查询报告完整许可，结果为 0 张，测量在计时前中止。此后由测试 APK 在应用 UID 下写入并发布初始图库。只有写入回执、shell 清单和正式查询的逐条身份一致才启动计时。暖启动夹具由外部 shell 在应用退到后台且 PID 未变时新建，显式绑定媒体归属，检查写入及发布后的 SHA-256、归属和 URI，再在同一 PID 回到前台。整个暖启动阶段不运行 instrumentation。 [第四次探测](https://github.com/ertutio/TabulaV3/actions/runs/46911851352)
