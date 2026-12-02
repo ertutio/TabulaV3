@@ -379,7 +379,11 @@ def run_round(out, fixtures, archive, fixture_root, late, pref_file, row):
     row["pidAfterCold"] = live
 
     row["step"] = "navigate-to-staging"
+    settings = wait_control(out, "设置")
+    settings_started = tick()
+    tap(settings)
     nav = wait_control(out, "暂存清理")
+    row["settingsNavigationMs"] = tick() - settings_started
     start = tick()
     tap(nav)
     before = observe(out, "staging-a", start, fixtures, {a}, "暂存清理", forbidden={b})
