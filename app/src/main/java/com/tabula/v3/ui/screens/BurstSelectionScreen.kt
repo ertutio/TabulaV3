@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -42,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -408,18 +410,18 @@ private fun BurstPhotoComparison(photos: List<ImageFile>, onClose: () -> Unit) {
         onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
-        Column(Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
+        Column(
+            Modifier.heightIn(max = LocalConfiguration.current.screenHeightDp.dp)
+                .fillMaxSize()
+                .background(Color.Black)
+                .safeDrawingPadding()
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onClose) {
                     Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回连拍选片", tint = Color.White)
                 }
                 Text("照片比对", color = Color.White, fontSize = 18.sp)
             }
-            PhotoComparisonImage(
-                image = photos[index],
-                state = state,
-                modifier = Modifier.weight(1f).fillMaxWidth()
-            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
@@ -433,6 +435,11 @@ private fun BurstPhotoComparison(photos: List<ImageFile>, onClose: () -> Unit) {
                     Text("下一张", color = if (index < photos.lastIndex) Color.White else Color.Gray)
                 }
             }
+            PhotoComparisonImage(
+                image = photos[index],
+                state = state,
+                modifier = Modifier.weight(1f).fillMaxWidth()
+            )
         }
     }
 }

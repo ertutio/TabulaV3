@@ -975,13 +975,13 @@ class BurstSelectionDeviceTest {
         }
         captureBatchUndoEvidence(ins, ctx, "burst-compare-first")
 
-        tap("下一张")
+        tapComparisonControl("下一张", viewport)
         waitFor("2 / 2")
         val next = awaitComparisonMarker(photoBounds(second), markers.getValue(second.uri))
         assertMarkerAlignment(panned, next, viewport)
         captureBatchUndoEvidence(ins, ctx, "burst-compare-next")
 
-        tap("上一张")
+        tapComparisonControl("上一张", photoBounds(second))
         waitFor("1 / 2")
         val returned = awaitComparisonMarker(photoBounds(first), firstColor)
         assertMarkerAlignment(panned, returned, viewport)
@@ -1003,6 +1003,18 @@ class BurstSelectionDeviceTest {
         tap("撤销整批", timeout = 2500)
         waitForBinUris(bin, binBefore)
         assertTrue("撤销后应恢复确认移入的照片", library().any { it.uri == discarded.uri })
+    }
+
+    private fun tapComparisonControl(label: String, photoViewport: Rect) {
+        val control = requireNotNull(find(label)) { "Missing comparison control: $label" }
+        val controlBounds = Rect().also(control::getBoundsInScreen)
+        val screenshot = requireNotNull(ins.uiAutomation.takeScreenshot())
+        val display = Rect(0, 0, screenshot.width, screenshot.height)
+        screenshot.recycle()
+        val testContext = "control=$label bounds=$controlBounds viewport=$photoViewport display=$display"
+        assertTrue(testContext, control.isVisibleToUser && !controlBounds.isEmpty &&
+            display.contains(controlBounds) && !Rect.intersects(photoViewport, controlBounds))
+        shell("input tap ${controlBounds.centerX()} ${controlBounds.centerY()}")
     }
 
     private fun photoBounds(photo: ImageFile): Rect {
