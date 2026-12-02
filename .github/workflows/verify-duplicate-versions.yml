@@ -147,8 +147,8 @@ jobs:
             cat device-results/summary.txt
             if [ "$VERIFY_SCOPE" = full ]; then grep -Fx 'OK (9 tests)' device-results/instrumentation-dup.txt && grep -Fx 'OK (4 tests)' device-results/instrumentation-gate.txt && grep -Fx 'OK (6 tests)' device-results/instrumentation-hint.txt; fi
             if [ "$VERIFY_SCOPE" = visual-collision ]; then grep -Fx 'OK (1 test)' device-results/instrumentation-hint.txt; fi
-            if [ "$VERIFY_SCOPE" != visual-narrowed ]; then test -s device-results/visual-compare/recycle-visual-source.png && test -s device-results/visual-compare/recycle-visual-candidate.png; fi
-            if [ "$VERIFY_SCOPE" != visual-collision ]; then grep -Fx 'OK (1 test)' device-results/instrumentation-visual-narrowed.txt && test -s device-results/visual-narrowed/partial-selection-recycle-visual-before-narrowing.png && test -s device-results/visual-narrowed/partial-selection-recycle-visual-narrowed.png; fi
+            if [ "$VERIFY_SCOPE" != visual-narrowed ]; then test -s device-results/visual-compare/recycle-visual-source.png && test -s device-results/visual-compare/recycle-visual-candidate.png && test -s device-results/visual-compare/recycle-visual-deny-before.png && test -s device-results/visual-compare/recycle-visual-deny-returned.png; fi
+            if [ "$VERIFY_SCOPE" != visual-collision ]; then grep -Fx 'OK (1 test)' device-results/instrumentation-visual-narrowed.txt && test -s device-results/visual-narrowed/partial-selection-recycle-visual-source-ready.png && test -s device-results/visual-narrowed/partial-selection-recycle-visual-next-immediate.png && test -s device-results/visual-narrowed/partial-selection-recycle-visual-before-narrowing.png && test -s device-results/visual-narrowed/partial-selection-recycle-visual-after-resume.png && test -s device-results/visual-narrowed/partial-selection-recycle-visual-narrowed.png; fi
       - name: Summarise
         if: always()
         run: |

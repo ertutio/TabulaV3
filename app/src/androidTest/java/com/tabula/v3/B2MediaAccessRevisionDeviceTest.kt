@@ -714,18 +714,12 @@ class B2MediaAccessRevisionDeviceTest {
         ui.waitFor("已选 1 项")
         ui.tap("可能是其他版本")
         ui.waitFor("回收站照片")
-        ui.tap("下一张")
-        val candidateBounds = Rect()
-        ui.await("recycle visual candidate bitmap $B2_NAME", condition = {
-            val nodes = mutableListOf<AccessibilityNodeInfo>()
-            ui.findAll(ui.ins.uiAutomation.rootInActiveWindow, B2_NAME, nodes)
-            nodes.firstOrNull { it.contentDescription?.toString() == B2_NAME }
-                ?.getBoundsInScreen(candidateBounds)
-            !candidateBounds.isEmpty
-        })
+        awaitRecycleVisualFrame(B1_NAME, "回收站照片", "recycle-visual-source-ready")
+        advanceRecycleVisualComparison()
+        val candidateBounds = awaitRecycleVisualFrame(
+            B2_NAME, "图库照片", "recycle-visual-before-narrowing"
+        )
         val candidateColor = visualColors.getValue(B2_NAME)
-        val beforeHits = saveVisualPixelEvidence("recycle-visual-before-narrowing", candidateBounds, candidateColor)
-        assertTrue("收窄前应实际渲染 B2 特有颜色，采样命中 $beforeHits", beforeHits >= 16)
 
         narrowSelectionToB1("recycle-visual-narrow")
         assertEquals(
@@ -739,6 +733,8 @@ class B2MediaAccessRevisionDeviceTest {
         ui.waitFor("已选 1 项")
         assertEquals("收窄授权后必须返回原进程的回收站", pid, appPid())
         ui.awaitGone(B2_NAME, timeoutMs = 2000)
+        val resumedHits = saveVisualPixelEvidence("recycle-visual-after-resume", candidateBounds, candidateColor)
+        assertEquals("收窄授权返回后不得显示旧候选颜色", 0, resumedHits)
         ui.tap("可能是其他版本")
         ui.waitFor("在已检查的图库照片中未找到可能的版本")
         ui.awaitGone(B2_NAME, timeoutMs = 2000)
@@ -748,18 +744,69 @@ class B2MediaAccessRevisionDeviceTest {
         ui.dumpTree("recycle-visual-narrowed")
         val afterHits = saveVisualPixelEvidence("recycle-visual-narrowed", candidateBounds, candidateColor)
         assertEquals("重开比对后旧候选画布不得残留 B2 特有颜色", 0, afterHits)
-        Log.i(TAG, "recycle visual pixels before=$beforeHits after=$afterHits")
+        Log.i(TAG, "recycle visual B2 pixels after-resume=$resumedHits after-reopen=$afterHits")
     }
 
-    private fun saveVisualPixelEvidence(tag: String, region: Rect, color: Int): Int {
+    private fun awaitRecycleVisualFrame(name: String, role: String, tag: String): Rect {
+        val color = visualColors.getValue(name)
+        var renderedBounds: Rect? = null
+        ui.await("recycle visual rendered $name", condition = {
+            val root = ui.ins.uiAutomation.rootInActiveWindow
+            if (root == null || root.packageName?.toString() != ctx.packageName ||
+                ui.find(root, "返回回收站") == null || ui.find(root, role) == null
+            ) return@await false
+            val nodes = mutableListOf<AccessibilityNodeInfo>()
+            ui.findAll(root, name, nodes)
+            val canvas = nodes.firstOrNull { it.contentDescription?.toString() == name }
+                ?: return@await false
+            val bounds = Rect().also(canvas::getBoundsInScreen)
+            if (bounds.isEmpty) return@await false
+            val hits = saveVisualPixelEvidence(tag, bounds, color, saveAtLeast = 16)
+            if (hits < 16) return@await false
+            renderedBounds = bounds
+            Log.i(TAG, "recycle visual frame: name=$name window=${root.windowId} bounds=$bounds hits=$hits")
+            true
+        })
+        ui.dumpTree(tag)
+        return checkNotNull(renderedBounds)
+    }
+
+    private fun advanceRecycleVisualComparison() {
+        var next: AccessibilityNodeInfo? = null
+        ui.await("recycle visual enabled next in source dialog", condition = {
+            val root = ui.ins.uiAutomation.rootInActiveWindow
+            if (root == null || root.packageName?.toString() != ctx.packageName ||
+                ui.find(root, "返回回收站") == null || ui.find(root, "回收站照片") == null
+            ) return@await false
+            val label = ui.find(root, "下一张")?.takeIf {
+                it.text?.toString() == "下一张" || it.contentDescription?.toString() == "下一张"
+            }
+            next = generateSequence(label) { it.parent }.take(4)
+                .takeWhile { it.windowId == root.windowId && it.packageName?.toString() == ctx.packageName }
+                .firstOrNull { it.isVisibleToUser && it.isEnabled && it.isClickable }
+            next != null
+        })
+        val button = checkNotNull(next)
+        val bounds = Rect().also(button::getBoundsInScreen)
+        val window = button.windowId
+        Log.i(TAG, "recycle visual Next: window=$window package=${button.packageName} " +
+            "class=${button.className} id=${button.viewIdResourceName} bounds=$bounds")
+        val clicked = button.refresh() && ui.ins.uiAutomation.rootInActiveWindow?.windowId == window &&
+            button.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        val after = ui.ins.uiAutomation.rootInActiveWindow
+        Log.i(TAG, "recycle visual after Next: actionClick=$clicked window=${after?.windowId} package=${after?.packageName} " +
+            "dialog=${ui.find(after, "返回回收站") != null} candidate=${ui.find(after, "图库照片") != null}")
+        ui.saveScreenshot("recycle-visual-next-immediate")
+        ui.dumpTree("recycle-visual-next-immediate")
+        assertTrue("真实比较窗口内的下一张必须接收 ACTION_CLICK", clicked)
+    }
+
+    private fun saveVisualPixelEvidence(tag: String, region: Rect, color: Int, saveAtLeast: Int = 0): Int {
         val bytes = ui.shellBytes("screencap -p")
         val screen = checkNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size))
         try {
             val clipped = Rect(region)
             check(clipped.intersect(0, 0, screen.width, screen.height)) { "候选画布超出设备截图：$region" }
-            val directory = File(checkNotNull(ctx.getExternalFilesDir(null)), "cloud-ui-failures")
-            check(directory.isDirectory || directory.mkdirs())
-            File(directory, "partial-selection-$tag.png").writeBytes(bytes)
             var hits = 0
             for (y in clipped.top until clipped.bottom step 12) {
                 for (x in clipped.left until clipped.right step 12) {
@@ -769,6 +816,11 @@ class B2MediaAccessRevisionDeviceTest {
                         abs(Color.blue(pixel) - Color.blue(color)) < 16
                     ) hits++
                 }
+            }
+            if (hits >= saveAtLeast) {
+                val directory = File(checkNotNull(ctx.getExternalFilesDir(null)), "cloud-ui-failures")
+                check(directory.isDirectory || directory.mkdirs())
+                File(directory, "partial-selection-$tag.png").writeBytes(bytes)
             }
             return hits
         } finally {

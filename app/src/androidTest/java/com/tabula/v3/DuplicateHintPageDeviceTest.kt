@@ -347,6 +347,56 @@ class DuplicateHintPageDeviceTest {
             ?.contains("providers.media") == true
     }
 
+    private fun denyVisualCollisionDelete(sourceName: String) {
+        val deadline = now() + 20_000
+        var denyWindow: Int? = null
+        while (now() < deadline) {
+            val root = ins.uiAutomation.rootInActiveWindow
+            val provider = root?.packageName?.toString()
+            if (root != null && provider?.contains(".providers.media") == true) {
+                val label = find("Deny")?.takeIf { it.isVisibleToUser && it.isEnabled }
+                val button = generateSequence(label) { it.parent }.take(4)
+                    .takeWhile { it.windowId == root.windowId && it.packageName?.toString() == provider }
+                    .firstOrNull { it.isVisibleToUser && it.isEnabled && it.isClickable }
+                if (button != null && find(sourceName)?.windowId == root.windowId) {
+                    val bounds = android.graphics.Rect().also(button::getBoundsInScreen)
+                    android.util.Log.i(
+                        "DupHintPage", "system Deny: window=${root.windowId} package=$provider " +
+                            "class=${button.className} id=${button.viewIdResourceName} bounds=$bounds"
+                    )
+                    saveVisualEvidence("recycle-visual-deny-before")
+                    check(button.refresh() && ins.uiAutomation.rootInActiveWindow?.windowId == root.windowId) {
+                        "MediaProvider 窗口在 Deny 操作前已改变"
+                    }
+                    assertTrue(
+                        "系统删除框内的 Deny 必须接收 ACTION_CLICK",
+                        button.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
+                    )
+                    denyWindow = root.windowId
+                    break
+                }
+            }
+            android.os.SystemClock.sleep(150)
+        }
+        assertTrue("须找到当前 MediaProvider 系统删除框的可操作 Deny", denyWindow != null)
+        val returnDeadline = now() + 20_000
+        while (now() < returnDeadline) {
+            val root = ins.uiAutomation.rootInActiveWindow
+            if (root != null && root.windowId != denyWindow && root.packageName?.toString() == ctx.packageName &&
+                find("1 项待处理")?.windowId == root.windowId &&
+                find(sourceName, contentDescriptionOnly = true)?.windowId == root.windowId
+            ) {
+                android.util.Log.i("DupHintPage", "system Deny returned: window=${root.windowId} package=${root.packageName}")
+                saveVisualEvidence("recycle-visual-deny-returned")
+                return
+            }
+            android.os.SystemClock.sleep(150)
+        }
+        saveVisualEvidence("recycle-visual-deny-return-timeout")
+        val root = ins.uiAutomation.rootInActiveWindow
+        error("Deny 后未返回原照片所在回收站：window=${root?.windowId} package=${root?.packageName} screen=${screenTexts()}")
+    }
+
     // ==================== 用例 ====================
 
     /**
@@ -672,14 +722,7 @@ class DuplicateHintPageDeviceTest {
         assertTrue(verdict.passed)
         assertTrue(verdict.invalidatedKeys.isEmpty())
         assertEquals(0, verdict.remainingHintKeys)
-        val dialogDeadline = now() + 20_000
-        while (!systemDeleteDialogFocused() && now() < dialogDeadline) {
-            android.os.SystemClock.sleep(150)
-        }
-        assertTrue("复核通过后必须出现系统删除确认框", systemDeleteDialogFocused())
-        assertTrue("必须在系统删除确认框点击 Deny", tapByBounds("Deny"))
-        waitFor("1 项待处理")
-        waitFor(source.displayName, contentDescriptionOnly = true)
+        denyVisualCollisionDelete(source.displayName)
         assertFalse("下一条用例开始前系统删除框必须关闭", systemDeleteDialogFocused())
         assertEquals(ctx.packageName, ins.uiAutomation.rootInActiveWindow?.packageName?.toString())
         assertEquals(
