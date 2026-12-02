@@ -17,4 +17,6 @@ GitHub Actions 的 **Verify intent batch on emulator** 支持：
 - `submit_undo_mode=viewport-probe`、`submit_undo_size=100`，100 张图库、选 1 张、测一轮。
 - `submit_undo_mode=viewport-matrix`、`submit_undo_size=all`，100 / 1000 张图库，各选 1 / 10 张，每格三轮。
 
-下载对应设备作业的产物。原始 `logcat-submit-undo.txt`、`instrumentation.txt`、截图及验收输出 `report-input.jsonl` 同包。验证器要求完整运行状态、回执、身份、时序及截图均吻合。仅运行完毕且符合条件的轮次进入读数。
+下载对应设备作业的产物。生产事件保存在 `logcat-submit-undo.txt`，测试事件原样写入 `submit-undo-test-events.jsonl`，避免 Android 截断长日志。两份事件、`instrumentation.txt`、截图及验收输出 `report-input.jsonl` 同包。验证器要求完整运行状态、回执、身份、时序及截图均吻合。仅运行完毕且符合条件的轮次进入读数。
+
+首次 [100 张单轮探测](https://github.com/ertutio/TabulaV3/actions/runs/46902269341) 验证了视口路径。首次 [矩阵尝试](https://github.com/ertutio/TabulaV3/actions/runs/46904039094) 的 100 张任务中，三轮选 1 张证据完整，三轮选 10 张的测试日志在约 4 KB 处被截断，保留为证据缺失。测试事件改用独立文件后的设备运行用于完整矩阵。

@@ -1,3 +1,4 @@
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -7,6 +8,9 @@ import unittest
 
 
 VERIFIER = Path(__file__).resolve().parents[1] / "verify-submit-undo-evidence.py"
+SPEC = importlib.util.spec_from_file_location("verify_submit_undo_evidence", VERIFIER)
+EVIDENCE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(EVIDENCE)
 KEYS = [f"external_primary|{i}" for i in range(101, 113)]
 
 
@@ -132,6 +136,40 @@ class SubmitUndoEvidenceTest(unittest.TestCase):
             result = self.run_verifier("probe", 100, events, test_status=-2)
             self.assertEqual(result.returncode, 1)
             self.assertIn("unexpected AndroidJUnit test status sequence", result.stderr)
+
+    def test_viewport_reads_the_complete_test_rows_and_production_from_their_own_files(self):
+        production = {"phase": "undo-record-removal", "restoredIdentityKeys": KEYS[:10]}
+        rows = [
+            {"phase": "round", "select": count, "viewportObservations": [
+                {"identityKey": key, "visibleBounds": "[42,876][366,1200]"} for key in KEYS[:count]
+            ], "scrollDiagnostics": "diagnostic" * (500 if count == 10 else 0)}
+            for count in (1, 10)
+        ]
+        self.assertGreater(len(json.dumps(rows[1]).encode()), 4130)
+        log = self.directory / "logcat-submit-undo.txt"
+        log.write_text(f"{EVIDENCE.TAG}{json.dumps(production)}\n", encoding="utf-8")
+        sidecar = self.directory / EVIDENCE.TEST_EVENT_FILE
+        EVIDENCE.write_jsonl(sidecar, rows)
+        events, problems = EVIDENCE.read_evidence(self.directory, "viewport-matrix")
+        self.assertFalse(problems)
+        self.assertEqual(events, [production, *rows])
+
+        EVIDENCE.write_jsonl(sidecar, [*rows, production])
+        events, problems = EVIDENCE.read_evidence(self.directory, "viewport-matrix")
+        self.assertIn("Unexpected phase in instrumentation evidence", problems[0])
+        self.assertEqual(events, [production, *rows])
+
+    def test_viewport_matrix_requires_sidecar_and_historical_probe_still_reads_logcat(self):
+        row = {"phase": "round", "select": 1}
+        log = self.directory / "logcat-submit-undo.txt"
+        log.write_text(f"{EVIDENCE.TAG}{json.dumps(row)}\n", encoding="utf-8")
+        events, problems = EVIDENCE.read_evidence(self.directory, "viewport-matrix")
+        self.assertEqual(events, [row])
+        self.assertTrue(any(EVIDENCE.TEST_EVENT_FILE in problem for problem in problems))
+
+        self.assertEqual(EVIDENCE.read_evidence(self.directory, "viewport-probe"), ([row], []))
+        _, problems = EVIDENCE.read_evidence(self.directory, "viewport-probe", require_test_events=True)
+        self.assertTrue(any(EVIDENCE.TEST_EVENT_FILE in problem for problem in problems))
 
 
 if __name__ == "__main__":

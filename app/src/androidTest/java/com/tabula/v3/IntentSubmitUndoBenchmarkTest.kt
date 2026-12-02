@@ -45,6 +45,9 @@ class IntentSubmitUndoBenchmarkTest {
 
     private val ins = InstrumentationRegistry.getInstrumentation()
     private val ctx = ins.targetContext
+    private val mode = InstrumentationRegistry.getArguments().getString("submitUndoMode") ?: "matrix"
+    private val viewportMode = mode == "viewport-probe" || mode == "viewport-matrix"
+    private val testEvents by lazy { ctx.filesDir.resolve("submit-undo-test-events.jsonl") }
     private val inserted = mutableListOf<Uri>()
     private val prefs = AppPreferences(ctx)
 
@@ -57,6 +60,7 @@ class IntentSubmitUndoBenchmarkTest {
 
     @Before
     fun setUp() {
+        if (viewportMode) testEvents.writeText("")
         prefs.hasCompletedOnboarding = true
         prefs.hasAcknowledgedDisclaimer = true
         prefs.hasStagedCleanupSourceChoice = false
@@ -431,7 +435,14 @@ class IntentSubmitUndoBenchmarkTest {
         } == true
     }
 
-    private fun log(line: JSONObject) = android.util.Log.i("SubmitUndoBenchmark", line.toString())
+    private fun log(line: JSONObject) {
+        val payload = line.toString()
+        if (viewportMode) {
+            testEvents.appendText(payload + "\n")
+        } else {
+            android.util.Log.i("SubmitUndoBenchmark", payload)
+        }
+    }
 
     @Test
     fun measuresSubmitAndUndoOn100RowLibrary() = measureLibrary(100)
@@ -440,8 +451,6 @@ class IntentSubmitUndoBenchmarkTest {
     fun measuresSubmitAndUndoOn1000RowLibrary() = measureLibrary(1000)
 
     private fun measureLibrary(librarySize: Int) {
-        val mode = InstrumentationRegistry.getArguments().getString("submitUndoMode") ?: "matrix"
-        val viewportMode = mode == "viewport-probe" || mode == "viewport-matrix"
         require(mode == "matrix" || mode == "viewport-matrix" ||
             mode in setOf("probe", "viewport-probe") && librarySize == 100)
         if (viewportMode) {

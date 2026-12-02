@@ -610,7 +610,7 @@ jobs:
       - name: Verify submit and undo evidence
         if: always()
         run: |
-          python3 tools/verify-submit-undo-evidence.py "$SUBMIT_UNDO_MODE" device-results --readiness --size "$SUBMIT_UNDO_SIZE" >> "$GITHUB_STEP_SUMMARY"
+          python3 tools/verify-submit-undo-evidence.py "$SUBMIT_UNDO_MODE" device-results --readiness --require-test-events --size "$SUBMIT_UNDO_SIZE" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

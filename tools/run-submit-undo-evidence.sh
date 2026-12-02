@@ -11,6 +11,7 @@ capture() {
     capture_file submit-undo-failure.xml
     capture_file submit-undo-failure.png
     if [[ "$SUBMIT_UNDO_MODE" == viewport-* ]]; then
+        capture_file submit-undo-test-events.jsonl
         for selected in 1 10; do
             for round in 1 2 3; do
                 capture_file "submit-undo-viewport-${SUBMIT_UNDO_SIZE}-${selected}-${round}.png"

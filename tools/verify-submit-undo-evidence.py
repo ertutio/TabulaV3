@@ -10,6 +10,8 @@ import sys
 
 
 TAG = "SubmitUndoBenchmark: "
+TEST_EVENT_FILE = "submit-undo-test-events.jsonl"
+TEST_PHASES = {"setup", "fixtures", "round", "selection-scroll", "undo-input", "intent-undo-observed"}
 OCR_FIELDS = ("rebuildAfterSubmitMs", "rebuildAfterUndoMs")
 TEST_FIELDS = (
     "submitUndoReadyMs",
@@ -35,13 +37,13 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def read_events(log):
+def read_events(log, marker=TAG):
     events, problems = [], []
     if not log.is_file():
         return events, [f"Missing benchmark log: {log}"]
     for number, line in enumerate(log.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-        _, marker, payload = line.partition(TAG)
-        if marker:
+        _, matched, payload = line.partition(marker) if marker else ("", True, line)
+        if matched:
             try:
                 event = json.loads(payload)
                 require(isinstance(event, dict) and isinstance(event.get("phase"), str),
@@ -49,6 +51,23 @@ def read_events(log):
                 events.append(event)
             except ValueError as error:
                 problems.append(f"Malformed benchmark event on line {number}: {error}")
+    return events, problems
+
+
+def read_evidence(directory, mode, require_test_events=False):
+    events, problems = read_events(directory / "logcat-submit-undo.txt")
+    if not mode.startswith("viewport-"):
+        return events, problems
+
+    sidecar = directory / TEST_EVENT_FILE
+    if mode == "viewport-matrix" or require_test_events or sidecar.is_file():
+        test_events, test_problems = read_events(sidecar, marker=None)
+        problems.extend(test_problems)
+        if any(event["phase"] not in TEST_PHASES for event in test_events):
+            problems.append(f"Unexpected phase in instrumentation evidence: {sidecar}")
+        if any(event["phase"] in TEST_PHASES for event in events):
+            problems.append("Unexpected instrumentation evidence in production logcat")
+        events.extend(event for event in test_events if event["phase"] in TEST_PHASES)
     return events, problems
 
 
@@ -471,12 +490,13 @@ def main():
     parser.add_argument("--size", type=int, choices=(100, 1000))
     parser.add_argument("--output", type=Path, help="destination for generated JSONL files")
     parser.add_argument("--readiness", action="store_true")
+    parser.add_argument("--require-test-events", action="store_true")
     args = parser.parse_args()
     if args.mode != "replay" and (args.size is None or (args.mode.endswith("probe") and args.size != 100)):
         parser.error("matrix requires a size, and probe requires size 100")
 
     output = args.output or args.directory
-    events, parse_problems = read_events(args.directory / "logcat-submit-undo.txt")
+    events, parse_problems = read_evidence(args.directory, args.mode, args.require_test_events)
     write_jsonl(output / "benchmark-raw.jsonl", events)
     rounds = [
         {**event, **{field: event.get(field, -1) for field in OCR_FIELDS}}
