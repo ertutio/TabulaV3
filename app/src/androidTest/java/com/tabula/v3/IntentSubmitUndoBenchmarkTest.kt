@@ -481,17 +481,20 @@ class IntentSubmitUndoBenchmarkTest {
         val allImages = runBlocking { repo.loadAllData().allImages }
         val candidates = allImages.filter { it.uri in candidateUris }
         val candidateKeysByName = candidates.associate { it.displayName to it.mediaIdentityKey() }
+        val candidateOrder = candidates.sortedByDescending { it.dateAdded }
         val binBefore = runBlocking { bin.loadRecycleBin().size }
         log(JSONObject().put("phase", "fixtures").put("librarySize", librarySize)
             .put("background", backgroundCount).put("indexedRows", indexedRows)
             .put("libraryRows", allImages.size).put("expectedRows", librarySize)
             .put("candidateNames", JSONArray(candidateKeysByName.keys.sorted()))
             .put("candidateIdentityKeys", JSONArray(candidateKeysByName.values.sorted()))
+            .put("candidateIdentityOrder", JSONArray(candidateOrder.map { it.mediaIdentityKey() }))
             .put("binRows", binBefore))
         assertEquals("夹具必须全部可查询", librarySize, indexedRows)
         assertEquals("图库行数", librarySize, allImages.size)
         assertEquals("候选文件名", benchNames.toSet(), candidateKeysByName.keys)
         assertEquals("候选媒体身份", benchNames.size, candidateKeysByName.values.toSet().size)
+        if (viewportMode) assertEquals("暂存清理的夹具日期顺序", benchNames, candidateOrder.map { it.displayName })
         assertEquals("初始回收站", 0, binBefore)
 
         prefs.hasStagedCleanupSourceChoice = true
@@ -621,7 +624,12 @@ class IntentSubmitUndoBenchmarkTest {
         }) { "返回暂存清理后，未同时见到待处理清单、本轮撤销及已提交照片离开视口" }
     }
 
-    private fun observeStagedViewport(result: JSONObject, selected: Set<String>, undoStart: Long) {
+    private fun observeStagedViewport(
+        result: JSONObject,
+        selected: Set<String>,
+        undoStart: Long,
+        candidateRank: Map<String, Int>
+    ) {
         result.put("currentStep", "undo-staged-viewport")
         val observations = JSONArray()
         val scrolls = JSONArray()
@@ -651,14 +659,28 @@ class IntentSubmitUndoBenchmarkTest {
         } while (mono() < undoStart + stationaryTimeout)
         result.put("viewportStationaryEndElapsedMs", mono())
 
+        var backwardAttempts = 0
+        var canScrollBackward = true
         while (seen != selected && mono() < expiresAt && scrolls.length() < 12) {
             val before = viewport ?: break
+            val firstVisibleRank = before.thumbnails.keys.mapNotNull(candidateRank::get).minOrNull()
+            val goBackward = canScrollBackward && backwardAttempts < 3 && firstVisibleRank != null &&
+                (selected - seen).any { candidateRank.getValue(it) < firstVisibleRank }
+            if (goBackward) backwardAttempts++ else canScrollBackward = false
             val at = mono()
-            val moved = before.node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+            val action = if (goBackward) AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                else AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            val moved = before.node.performAction(action)
             val event = JSONObject().put("atElapsedMs", at).put("actionReturned", moved)
+                .put("direction", if (goBackward) "backward" else "forward")
                 .put("beforeBoundsByIdentity", viewportBoundsByIdentity(before))
             scrolls.put(event)
-            if (!moved) break
+            if (!moved) {
+                event.put("endElapsedMs", mono()).put("afterBoundsByIdentity", viewportBoundsByIdentity(before))
+                if (!goBackward) break
+                canScrollBackward = false
+                continue
+            }
             var last = before
             var lastChanged = at
             val next = awaitValue((expiresAt - mono()).coerceIn(0L, 1500L)) {
@@ -795,6 +817,9 @@ class IntentSubmitUndoBenchmarkTest {
         expect(beforeKeys.isEmpty(), "本轮开始时回收站应为空")
         expect(selectCandidates(names, result), "选图或滚动失败")
         val selectedKeys = names.map { candidateKeysByName.getValue(it) }.toSet()
+        val candidateRank = if (viewportMode) benchNames.mapIndexed { rank, name ->
+            candidateKeysByName.getValue(name) to rank
+        }.toMap() else emptyMap()
         result.put("selectedNames", JSONArray(names)).put("selectedCount", names.size)
             .put("selectedIdentityKeys", JSONArray(selectedKeys.sorted()))
 
@@ -858,7 +883,7 @@ class IntentSubmitUndoBenchmarkTest {
             .put("undoInput", "accessibility")
         val undoStart = if (accepted) firstUndoAttempt else touchFreshUndo(undo, result, firstUndoAttempt)
         result.put("undoStartElapsedMs", undoStart)
-        if (viewportMode) observeStagedViewport(result, selectedKeys, undoStart)
+        if (viewportMode) observeStagedViewport(result, selectedKeys, undoStart, candidateRank)
         result.put("currentStep", "undo-record-removal")
         val after = requireNotNull(awaitValue(60000) {
             records().map { it.mediaIdentityKey() }.toSet().takeIf { keys -> keys.intersect(addedKeys).isEmpty() }

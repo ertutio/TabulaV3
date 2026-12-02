@@ -171,6 +171,23 @@ class SubmitUndoEvidenceTest(unittest.TestCase):
         _, problems = EVIDENCE.read_evidence(self.directory, "viewport-probe", require_test_events=True)
         self.assertTrue(any(EVIDENCE.TEST_EVENT_FILE in problem for problem in problems))
 
+    def test_backward_scroll_requires_an_unseen_earlier_identity_and_upward_search(self):
+        ranks = {key: index for index, key in enumerate(KEYS)}
+        before = {KEYS[1]: "[42,876][366,1200]", KEYS[2]: "[42,1349][366,1673]"}
+        after = {KEYS[0]: "[42,876][366,1200]", KEYS[1]: "[42,1349][366,1673]"}
+        scroll = dict(direction="backward", actionReturned=True,
+                      beforeBoundsByIdentity=before, afterBoundsByIdentity=after)
+        EVIDENCE.verify_scroll_direction(scroll, ranks, {KEYS[0]})
+        with self.assertRaisesRegex(ValueError, "no unobserved fixture above"):
+            EVIDENCE.verify_scroll_direction(scroll, ranks, {KEYS[3]})
+        with self.assertRaisesRegex(ValueError, "moved against the input direction"):
+            EVIDENCE.verify_scroll_direction({**scroll, "direction": "forward"}, ranks, {KEYS[0]})
+        EVIDENCE.verify_scroll_direction(
+            {**scroll, "actionReturned": False, "afterBoundsByIdentity": before}, ranks, {KEYS[0]}
+        )
+        with self.assertRaisesRegex(ValueError, "rejected viewport input reports movement"):
+            EVIDENCE.verify_scroll_direction({**scroll, "actionReturned": False}, ranks, {KEYS[0]})
+
 
 if __name__ == "__main__":
     unittest.main()

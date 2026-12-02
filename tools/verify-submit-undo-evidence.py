@@ -288,7 +288,34 @@ def contained_bounds(photo, viewport):
     return vl <= left < right <= vr and vt <= top < bottom <= vb
 
 
-def verify_viewport(row, events, directory):
+def verify_scroll_direction(scroll, ranks, unobserved):
+    before, after = scroll["beforeBoundsByIdentity"], scroll["afterBoundsByIdentity"]
+    direction = scroll.get("direction")
+    require(direction in ("forward", "backward"), "missing viewport scroll direction")
+    require(all(key in ranks and contained_bounds(bounds, bounds)
+                for window in (before, after) for key, bounds in window.items()),
+            "invalid fixture identity or bounds in viewport scroll")
+    if direction == "backward":
+        require(before and any(ranks[key] < min(ranks[visible] for visible in before)
+                               for key in unobserved), "backward scroll has no unobserved fixture above it")
+    if scroll["actionReturned"] is False:
+        require(before == after, "rejected viewport input reports movement")
+        return
+    require(before and after and before != after, "viewport scroll did not move the thumbnails")
+    sign = 1 if direction == "backward" else -1
+    common = before.keys() & after.keys()
+    if common:
+        def top(bounds):
+            return int(bounds.split(",", 1)[1].split("]", 1)[0])
+
+        require(any(sign * (top(after[key]) - top(before[key])) > 0 for key in common),
+                "viewport bounds moved against the input direction")
+    else:
+        require(sign * (min(ranks[key] for key in before) - min(ranks[key] for key in after)) > 0,
+                "viewport identities moved against the input direction")
+
+
+def verify_viewport(row, events, directory, ranks=None):
     selected = identities(row, "selectedIdentityKeys")
     undo = row["undoStartElapsedMs"]
     first = row["undoFirstAttemptElapsedMs"]
@@ -342,9 +369,14 @@ def verify_viewport(row, events, directory):
         require(is_integer(at) and is_integer(end) and boundary <= at <= end <= limit,
                 "missing or unordered viewport scroll marks")
         before, after = scroll.get("beforeBoundsByIdentity"), scroll.get("afterBoundsByIdentity")
-        require(scroll.get("actionReturned") is True and isinstance(before, dict)
-                and isinstance(after, dict) and before != after,
-                "viewport scroll did not move the thumbnails")
+        require(type(scroll.get("actionReturned")) is bool and isinstance(before, dict) and isinstance(after, dict),
+                "missing viewport scroll input or bounds")
+        if ranks is None:
+            require(scroll["actionReturned"] and before != after, "viewport scroll did not move the thumbnails")
+        else:
+            seen_before_scroll = {item.get("identityKey") for item in observations
+                                  if is_integer(item.get("scrollsIssued")) and item["scrollsIssued"] <= len(scroll_times)}
+            verify_scroll_direction(scroll, ranks, selected - seen_before_scroll)
         scroll_times.append(at)
         boundary = end
     seen, stationary = set(), []
@@ -370,17 +402,19 @@ def verify_viewport(row, events, directory):
 
 
 def show_viewport_metrics(rows):
-    print("| Selected | Round | Undo input | Navigation (ms) | Exact MediaStore (ms) | Records removed (ms) | First thumbnail (ms) | All thumbnails (ms) | Scrolls |")
-    print("|---|---|---|---|---|---|---|---|---|")
+    print("| Selected | Round | Undo input | Navigation (ms) | Exact MediaStore (ms) | Records removed (ms) | First thumbnail (ms) | First thumbnail required scroll | All thumbnails (ms) | Scrolls |")
+    print("|---|---|---|---|---|---|---|---|---|---|")
     for row in rows:
         values = [row[field] for field in (
             "select", "round", "undoInput", "viewportNavigationMs", "undoGalleryQueryVisibleMs",
-            "undoRecordRemovalMs", "viewportFirstThumbnailMs", "undoPageRestoreMs")]
-        values.append(len(row["viewportScrolls"]))
+            "undoRecordRemovalMs", "viewportFirstThumbnailMs")]
+        values.extend(("yes" if row["viewportObservations"][0]["scrollsIssued"] else "no",
+                       row["undoPageRestoreMs"], len(row["viewportScrolls"])))
         print("| " + " | ".join(map(str, values)) + " |")
 
 
 def verify(mode, size, directory, rounds, events, parse_problems, readiness=False):
+    viewport = mode.startswith("viewport-")
     print(f"## Submit and undo {mode}, {size} indexed rows\n")
     print("Fresh emulator: API 36, google_apis, x86_64, pixel_6. "
           "Timings can vary by runner. OCR rebuild -1 means unavailable.\n")
@@ -390,6 +424,7 @@ def verify(mode, size, directory, rounds, events, parse_problems, readiness=Fals
     except ValueError as error:
         problems.append(str(error))
     candidate_keys = set()
+    ranks = None
     try:
         setups = [event for event in events if event["phase"] == "setup"]
         require(len(setups) == 1 and setups[0].get("librarySize") == size and
@@ -406,11 +441,14 @@ def verify(mode, size, directory, rounds, events, parse_problems, readiness=Fals
                 "fixture did not produce the expected candidate filenames")
         candidate_keys = identities(fixtures[0], "candidateIdentityKeys")
         require(len(candidate_keys) == 12, "fixture did not produce twelve candidate identities")
+        if viewport and "candidateIdentityOrder" in fixtures[0]:
+            require(identities(fixtures[0], "candidateIdentityOrder") == candidate_keys,
+                    "viewport fixture order has different identities from the indexed candidates")
+            ranks = {key: rank for rank, key in enumerate(fixtures[0]["candidateIdentityOrder"])}
     except ValueError as error:
         problems.append(str(error))
     production = {phase: [event for event in events if event["phase"] == phase]
                   for phase in PRODUCTION_FIELDS}
-    viewport = mode.startswith("viewport-")
     if mode.endswith("matrix"):
         expects = {(size, count, index): False for count in (1, 10) for index in (1, 2, 3)}
     elif viewport:
@@ -436,7 +474,7 @@ def verify(mode, size, directory, rounds, events, parse_problems, readiness=Fals
                     verify_readiness(row, events)
                 verify_undo_input(row, touches)
                 if viewport:
-                    verify_viewport(row, events, directory)
+                    verify_viewport(row, events, directory, ranks)
                 complete[key] = row
                 if row["valid"]:
                     verified.append(row)
