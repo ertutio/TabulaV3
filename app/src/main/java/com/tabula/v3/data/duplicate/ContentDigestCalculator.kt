@@ -1,6 +1,8 @@
 package com.tabula.v3.data.duplicate
 
 import android.content.ContentResolver
+import android.net.Uri
+import com.tabula.v3.BuildConfig
 import com.tabula.v3.data.model.ImageFile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -23,10 +25,19 @@ import java.security.MessageDigest
  * - 取消立即生效（协程取消点 + 流关闭由 use 处理）。
  * - 失败返回 [Result.failure]，调用方据此**放弃提示**而不是猜。
  */
-class ContentDigestCalculator(
+class ContentDigestCalculator private constructor(
     private val contentResolver: ContentResolver,
-    private val bufferSize: Int = DEFAULT_BUFFER_SIZE
+    private val bufferSize: Int,
+    private val readObserver: ((Uri, Boolean, Long) -> Unit)?
 ) {
+    constructor(contentResolver: ContentResolver, bufferSize: Int = DEFAULT_BUFFER_SIZE) :
+        this(contentResolver, bufferSize, null)
+
+    internal constructor(contentResolver: ContentResolver, stage: DuplicateDigestReadProbe.Stage) :
+        this(
+            contentResolver, DEFAULT_BUFFER_SIZE,
+            if (BuildConfig.DEBUG) DuplicateDigestReadProbe.observer(stage) else null
+        )
 
     sealed interface Result {
         data class Success(val version: DuplicateRules.ContentVersion) : Result
@@ -39,10 +50,12 @@ class ContentDigestCalculator(
      * [DuplicateRules.ContentVersion.isMeaningful] 判定。
      */
     suspend fun digest(image: ImageFile): Result = withContext(Dispatchers.IO) {
+        var opened = false
+        var total = 0L
         try {
             val digest = MessageDigest.getInstance("SHA-256")
-            var total = 0L
             contentResolver.openInputStream(image.uri)?.use { stream ->
+                opened = true
                 val buffer = ByteArray(bufferSize)
                 while (true) {
                     // 每块之间响应取消，避免大图把用户操作卡住
@@ -68,6 +81,8 @@ class ContentDigestCalculator(
             Result.Failed("permission denied")
         } catch (e: Exception) {
             Result.Failed(e.message ?: "digest failed")
+        } finally {
+            readObserver?.invoke(image.uri, opened, total)
         }
     }
 
