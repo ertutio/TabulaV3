@@ -8,6 +8,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import androidx.test.core.app.ActivityScenario
@@ -128,31 +130,37 @@ class ArchiveSheetRealDeckDeviceTest {
                         window = openSheet("$label-$round")
                     }
                     val before = visibleRows(window.root).sortedBy { bounds(it.second).centerY() }
+                    check(before.size >= 4) { "too few real fixture rows to swipe inside the list" }
                     val first = before.first()
-                    val last = before.last()
-                    val from = bounds(last.second)
-                    val to = bounds(first.second)
-                    check(from.centerY() - to.centerY() > 120) { "too little visible list for a real swipe" }
-                    record("$label round=$round swipe from=$from to=$to visible=${before.map { it.first }}")
-                    shell("input swipe ${from.centerX()} ${from.centerY()} ${from.centerX()} ${to.centerY()} 450")
-                    val end = SystemClock.uptimeMillis() + 6_000
-                    var after = emptyList<Int>()
-                    while (SystemClock.uptimeMillis() < end) {
-                        val current = targetWindow(sheetTitle)
-                        if (current?.window?.id == window.window.id) {
-                            after = visibleRows(current.root).sortedBy { bounds(it.second).centerY() }.map { it.first }
-                            if (after.isNotEmpty() && after.first() > first.first) break
-                        }
-                        SystemClock.sleep(180)
+                    val list = requireNotNull(scrollableList(window.root)) { "archive list did not expose a scrollable node" }
+                    val listBounds = bounds(list)
+                    val from = bounds(before[before.lastIndex - 1].second).centerY()
+                    val to = bounds(before[1].second).centerY()
+                    val x = listBounds.centerX()
+                    check(from - to > 120 && listBounds.contains(x, from) && listBounds.contains(x, to)) {
+                        "too little visible list for a real swipe"
                     }
-                    record("$label round=$round after=$after")
-                    check(after.isNotEmpty() && after.first() > first.first) {
-                        "$label round $round first visible fixture did not advance: ${first.first} -> $after"
+                    record("$label round=$round window=${window.window.id} list=$listBounds " +
+                        "actions=${list.actionList.map { it.id }} swipe=$x,$from->$x,$to before=${rowPositions(before)}")
+                    touchSwipe(x, from, to)
+                    val moved = observeRows(window.window.id, first.first, 6_000)
+                    record("$label round=$round after=${rowPositions(moved)}")
+                    if (moved.isEmpty() || moved.first().first <= first.first) {
+                        val sameWindow = targetWindow(sheetTitle)?.takeIf { it.window.id == window.window.id }
+                        automation.takeScreenshot()?.let { save(it, "$label-physical-scroll-failure") }
+                        File(out, "$label-framestats.txt").writeText(shell("dumpsys gfxinfo ${context.packageName} framestats"))
+                        // A separate accessibility action distinguishes a blocked touch from an immovable list.
+                        val action = sameWindow?.let { scrollableList(it.root) }
+                            ?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) == true
+                        val diagnostic = if (action) observeRows(window.window.id, first.first, 3_000) else emptyList()
+                        record("$label round=$round diagnostic accessibility accepted=$action after=${rowPositions(diagnostic)}")
+                        error("$label round $round first visible fixture did not advance after touch: ${first.first} -> ${moved.map { it.first }}")
                     }
-                    File(out, "scrolls.txt").appendText("$label round=$round before=${first.first} after=${after.first()}\n")
+                    File(out, "scrolls.txt").appendText("$label round=$round before=${first.first} after=${moved.first().first}\n")
                 }
             } finally {
-                File(out, "$label-framestats.txt").writeText(shell("dumpsys gfxinfo ${context.packageName} framestats"))
+                val frames = File(out, "$label-framestats.txt")
+                if (!frames.isFile) frames.writeText(shell("dumpsys gfxinfo ${context.packageName} framestats"))
             }
             pixels
         }
@@ -210,6 +218,48 @@ class ArchiveSheetRealDeckDeviceTest {
                 ?: return@mapNotNull null
             if (!node.isVisibleToUser || bounds(node).isEmpty) null else index to node
         }.distinctBy { it.first }.toList()
+
+    private fun scrollableList(root: AccessibilityNodeInfo) = allNodes(root).firstOrNull { node ->
+        node.isVisibleToUser && node.isScrollable && visibleRows(node).size >= 3
+    }
+
+    private fun rowPositions(rows: List<Pair<Int, AccessibilityNodeInfo>>) =
+        rows.map { (index, node) -> "$index@${bounds(node).top}" }
+
+    private fun observeRows(windowId: Int, previousFirst: Int, timeoutMs: Long): List<Pair<Int, AccessibilityNodeInfo>> {
+        val end = SystemClock.uptimeMillis() + timeoutMs
+        var rows = emptyList<Pair<Int, AccessibilityNodeInfo>>()
+        while (SystemClock.uptimeMillis() < end) {
+            val current = targetWindow(sheetTitle)
+            if (current?.window?.id == windowId) {
+                rows = visibleRows(current.root).sortedBy { bounds(it.second).centerY() }
+                if (rows.firstOrNull()?.first?.let { it > previousFirst } == true) break
+            }
+            SystemClock.sleep(150)
+        }
+        return rows
+    }
+
+    private fun touchSwipe(x: Int, fromY: Int, toY: Int) {
+        val downTime = SystemClock.uptimeMillis()
+        for (step in 0..16) {
+            val action = when (step) {
+                0 -> MotionEvent.ACTION_DOWN
+                16 -> MotionEvent.ACTION_UP
+                else -> MotionEvent.ACTION_MOVE
+            }
+            val y = fromY + (toY - fromY) * step / 16f
+            val event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, x.toFloat(), y, 0)
+            try {
+                event.source = InputDevice.SOURCE_TOUCHSCREEN
+                check(automation.injectInputEvent(event, true)) { "archive touch injection rejected: step=$step y=$y" }
+            } finally {
+                event.recycle()
+            }
+            SystemClock.sleep(25)
+        }
+        record("archive touch injection accepted all 17 events")
+    }
 
     private fun albumName(index: Int) = "$albumPrefix${index.toString().padStart(2, '0')}"
     private fun bounds(node: AccessibilityNodeInfo): Rect = Rect().also(node::getBoundsInScreen)
