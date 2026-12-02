@@ -32,6 +32,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -62,7 +64,8 @@ fun UndoSnackbar(
     onUndo: () -> Unit,
     onDismiss: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
-    animate: Boolean = true
+    animate: Boolean = true,
+    onActionLayout: (() -> Unit)? = null
 ) {
     val isDarkTheme = LocalIsDarkTheme.current
 
@@ -133,6 +136,12 @@ fun UndoSnackbar(
                         ) {
                             onUndo()
                         }
+                        .then(
+                            if (onActionLayout == null) Modifier else Modifier.onGloballyPositioned {
+                                val bounds = it.boundsInWindow()
+                                if (it.isAttached && bounds.width > 0 && bounds.height > 0) onActionLayout()
+                            }
+                        )
                         .padding(vertical = 4.dp, horizontal = 8.dp)
                 )
             }

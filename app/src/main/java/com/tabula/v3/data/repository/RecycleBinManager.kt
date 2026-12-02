@@ -2,6 +2,8 @@ package com.tabula.v3.data.repository
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
+import android.util.Log
 import android.util.AtomicFile
 import com.tabula.v3.BuildConfig
 import com.tabula.v3.data.preferences.AppPreferences
@@ -132,7 +134,14 @@ class RecycleBinManager internal constructor(
             }
         }
         if (needsMigration || added.isNotEmpty()) saveUnlocked(items)
-        if (added.isNotEmpty()) lastInsertionTime = now
+        if (added.isNotEmpty()) {
+            lastInsertionTime = now
+            if (BuildConfig.DEBUG && claimIfCurrent != null) {
+                Log.i("SubmitUndoBenchmark", JSONObject()
+                    .put("phase", "intent-bin-persisted").put("receipt", now)
+                    .put("atElapsedMs", SystemClock.elapsedRealtime()).toString())
+            }
+        }
         BatchAddition(added, items)
     }
 

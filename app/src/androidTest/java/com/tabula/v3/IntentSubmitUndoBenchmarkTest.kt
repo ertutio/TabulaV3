@@ -326,11 +326,13 @@ class IntentSubmitUndoBenchmarkTest {
         }.onFailure { result.put("screenshotCaptureError", it.toString()) }
     }
 
+    private val awaitValuePollMs = 50L
+
     private fun <T : Any> awaitValue(timeoutMs: Long, read: () -> T?): T? {
         val deadline = now() + timeoutMs
         do {
             read()?.let { return it }
-            android.os.SystemClock.sleep(50)
+            android.os.SystemClock.sleep(awaitValuePollMs)
         } while (now() < deadline)
         return null
     }
@@ -510,8 +512,28 @@ class IntentSubmitUndoBenchmarkTest {
         }
     }
 
-    private fun actionable(label: String): AccessibilityNodeInfo? {
-        val node = find(label) ?: return null
+    private fun observedUndo(): AccessibilityNodeInfo? {
+        val root = ins.uiAutomation.rootInActiveWindow ?: return null
+        var saving = false
+        var undo: AccessibilityNodeInfo? = null
+        fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 30 || saving) return
+            val labels = listOf(node.text?.toString(), node.contentDescription?.toString())
+            if ("正在移入回收站…" in labels) {
+                saving = true
+                return
+            }
+            if (undo == null && "撤销" in labels) undo = actionableAncestor(node)
+            for (index in 0 until node.childCount) walk(node.getChild(index), depth + 1)
+        }
+        walk(root, 0)
+        return undo.takeUnless { saving }
+    }
+
+    private fun actionable(label: String): AccessibilityNodeInfo? =
+        find(label)?.let(::actionableAncestor)
+
+    private fun actionableAncestor(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         return generateSequence(node) { it.parent }.firstOrNull {
             it.isVisibleToUser && it.isEnabled && it.isClickable &&
                 !Rect().also(it::getBoundsInScreen).isEmpty
@@ -623,10 +645,30 @@ class IntentSubmitUndoBenchmarkTest {
         result.put("submitStartElapsedMs", submitStart)
         expect(submit.performAction(AccessibilityNodeInfo.ACTION_CLICK), "提交按钮拒绝点击")
 
+        var polls = 0
+        var previousPollEnd = -1L
+        var successfulPollStart = -1L
+        var successfulPollEnd = -1L
         val readyMs = requireNotNull(awaitValue(60000) {
-            if (screenTexts().any { it == "正在移入回收站…" }) null
-            else actionable("撤销")?.let { mono() - submitStart }
+            val started = mono()
+            polls++
+            val button = observedUndo()
+            val finished = mono()
+            if (button == null) {
+                previousPollEnd = finished
+                null
+            } else {
+                successfulPollStart = started
+                successfulPollEnd = finished
+                finished - submitStart
+            }
         }) { "撤销未就绪" }
+        log(JSONObject().put("phase", "intent-undo-observed")
+            .put("atElapsedMs", successfulPollEnd).put("submitStartElapsedMs", submitStart)
+            .put("pollSleepMs", awaitValuePollMs).put("pollCount", polls).put("rootQueriesPerPoll", 1)
+            .put("lastMissEndElapsedMs", previousPollEnd)
+            .put("successfulPollStartElapsedMs", successfulPollStart))
+
         val afterSubmit = records()
         val added = afterSubmit.filter { it.mediaIdentityKey() !in beforeKeys }
         val addedKeys = added.map { it.mediaIdentityKey() }.toSet()

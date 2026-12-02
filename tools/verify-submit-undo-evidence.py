@@ -127,6 +127,30 @@ def correlate(row, production, selected, added, removed, restored, missing):
     return correlated
 
 
+def verify_readiness(row, events):
+    start = row["submitStartElapsedMs"]
+    observed = start + row["submitUndoReadyMs"]
+    write = row["production"]["submit-bin-write"]
+    receipt = write.get("receipt")
+    require(is_integer(receipt), "missing receipt on persisted write")
+    marks = {}
+    for phase in ("intent-bin-persisted", "intent-undo-published", "intent-undo-enabled", "intent-undo-layout"):
+        matches = [e for e in events if e["phase"] == phase and e.get("receipt") == receipt
+                   and is_integer(e.get("atElapsedMs")) and start <= e["atElapsedMs"] <= observed]
+        require(matches, f"missing {phase} before observation for receipt {receipt}")
+        first = min(matches, key=lambda e: e["atElapsedMs"])
+        marks[phase] = first["atElapsedMs"]
+        if phase == "intent-undo-published":
+            require(identities(first, "identityKeys") == identities(row, "selectedIdentityKeys"),
+                    "published undo identities differ from selection")
+    require(marks["intent-bin-persisted"] <= write["atElapsedMs"] <= marks["intent-undo-published"]
+            <= min(marks["intent-undo-enabled"], marks["intent-undo-layout"]), "unordered readiness evidence")
+    observations = [e for e in events if e["phase"] == "intent-undo-observed"
+                    and e.get("submitStartElapsedMs") == start]
+    require(len(observations) == 1 and observations[0].get("atElapsedMs") == observed,
+            "missing or inconsistent first observation")
+
+
 def verify_round(row, production, negative):
     size, count = row["librarySize"], row["select"]
     selected = identities(row, "selectedIdentityKeys")
@@ -230,7 +254,7 @@ def verify_probe_scroll(row):
                 "probe did not log distinct filenames before and after moving the candidate list")
 
 
-def verify(mode, size, directory, rounds, events, parse_problems):
+def verify(mode, size, directory, rounds, events, parse_problems, readiness=False):
     print(f"## Submit and undo {mode}, {size} indexed rows\n")
     print("Fresh emulator: API 36, google_apis, x86_64, pixel_6. "
           "Timings can vary by runner. OCR rebuild -1 means unavailable.\n")
@@ -277,6 +301,8 @@ def verify(mode, size, directory, rounds, events, parse_problems):
                 if mode == "probe" and not expects[key]:
                     verify_probe_scroll(row)
                 row["production"] = verify_round(row, production, expects[key])
+                if readiness:
+                    verify_readiness(row, events)
                 verify_undo_input(row, touches)
                 complete[key] = row
                 if row["valid"]:
@@ -327,6 +353,7 @@ def main():
     parser.add_argument("directory", type=Path, help="directory containing raw logcat/instrumentation")
     parser.add_argument("--size", type=int, choices=(100, 1000))
     parser.add_argument("--output", type=Path, help="destination for generated JSONL files")
+    parser.add_argument("--readiness", action="store_true")
     args = parser.parse_args()
     if args.mode != "replay" and (args.size is None or (args.mode == "probe" and args.size != 100)):
         parser.error("matrix requires a size, and probe requires size 100")
@@ -341,7 +368,7 @@ def main():
     if args.mode == "replay":
         problems = replay(rounds)
     else:
-        problems = verify(args.mode, args.size, args.directory, rounds, events, parse_problems)
+        problems = verify(args.mode, args.size, args.directory, rounds, events, parse_problems, args.readiness)
         for row in rounds:
             row["includedInNewMedians"] = (
                 args.mode == "matrix" and not (problems or parse_problems) and
