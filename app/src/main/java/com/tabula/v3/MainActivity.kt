@@ -162,6 +162,7 @@ import com.tabula.v3.data.repository.BatchDeleteSummary
 import com.tabula.v3.data.repository.mediaDeletionMessage
 import com.tabula.v3.data.repository.resolveImagesByIdentitySelection
 import com.tabula.v3.data.duplicate.ContentDigestCalculator
+import com.tabula.v3.data.duplicate.DuplicateDigestReadProbe
 import com.tabula.v3.data.duplicate.DuplicateReverify
 import com.tabula.v3.data.duplicate.DuplicateRules
 import com.tabula.v3.data.duplicate.DuplicateScanCandidates
@@ -1037,7 +1038,9 @@ private fun TabulaApp(
         evidence: Map<String, List<ImageFile>> = duplicateDetails
     ): Boolean {
         val libraryKeys = allImages.map { it.mediaIdentityKey() }.toSet()
-        val calculator = ContentDigestCalculator(context.contentResolver)
+        val calculator = ContentDigestCalculator(
+            context.contentResolver, DuplicateDigestReadProbe.Stage.DELETE_RECHECK
+        )
 
         // #88 四轮：可控时序闸门（仅 DEBUG）。让测试在"已点删除、尚未读摘要"
         // 这个真实存在的窗口里插入后台扫描，验证复核确实核对的是快照。
@@ -1097,7 +1100,9 @@ private fun TabulaApp(
             duplicateDetails = emptyMap()
             return@LaunchedEffect
         }
-        val calculator = ContentDigestCalculator(context.contentResolver)
+        val calculator = ContentDigestCalculator(
+            context.contentResolver, DuplicateDigestReadProbe.Stage.HINT_SCAN
+        )
 
         // 审计意见（#88）：要回答的是"图库里还剩哪一份"，因此候选必须包含
         // **当前可访问且在库里的照片**，而不是只比回收站内部。

@@ -7,28 +7,35 @@ import android.os.SystemClock
 
 /** Screenshots are optional and only written when the test runner requests evidence. */
 internal fun captureBatchUndoEvidence(instrumentation: Instrumentation, context: Context, name: String) {
-    if (androidx.test.platform.app.InstrumentationRegistry.getArguments()
-            .getString("captureBatchUndo") != "true"
-    ) return
+    if (!batchUndoEvidenceRequested()) return
 
     // The snackbar enters with a slide and fade; capture after the entrance settles.
     SystemClock.sleep(250)
     val bitmap = requireNotNull(instrumentation.uiAutomation.takeScreenshot())
     try {
-        val directory = requireNotNull(context.getExternalFilesDir(null)).resolve("batch-undo-evidence")
-        check(directory.isDirectory || directory.mkdirs())
-        directory.resolve("$name.png").outputStream().use { output ->
-            check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
-        }
+        writeBatchUndoEvidence(context, name, bitmap)
     } finally {
         bitmap.recycle()
     }
 }
 
+internal fun saveBatchUndoEvidence(context: Context, name: String, bitmap: Bitmap) {
+    if (batchUndoEvidenceRequested()) writeBatchUndoEvidence(context, name, bitmap)
+}
+
+private fun batchUndoEvidenceRequested(): Boolean =
+    androidx.test.platform.app.InstrumentationRegistry.getArguments().getString("captureBatchUndo") == "true"
+
+private fun writeBatchUndoEvidence(context: Context, name: String, bitmap: Bitmap) {
+    val directory = requireNotNull(context.getExternalFilesDir(null)).resolve("batch-undo-evidence")
+    check(directory.isDirectory || directory.mkdirs())
+    directory.resolve("$name.png").outputStream().use { output ->
+        check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
+    }
+}
+
 internal fun captureScanAllEvidence(instrumentation: Instrumentation, context: Context, name: String) {
-    if (androidx.test.platform.app.InstrumentationRegistry.getArguments()
-            .getString("captureBatchUndo") != "true"
-    ) return
+    if (!batchUndoEvidenceRequested()) return
 
     captureBatchUndoEvidence(instrumentation, context, name)
     val directory = requireNotNull(context.getExternalFilesDir(null)).resolve("batch-undo-evidence")
