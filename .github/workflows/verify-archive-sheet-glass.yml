@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Single real Deck probe or both paired API validations
+        description: API 35 probe, paired API 31/35, or API 36 paired alternative
         type: choice
-        options: [probe, paired]
+        options: [probe, paired, paired-api36]
         default: probe
   pull_request:
     branches: [master]
@@ -46,11 +46,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
-      ARCHIVE_MODE: ${{ inputs.mode || 'probe' }}
+      ARCHIVE_MODE: ${{ inputs.mode == 'paired-api36' && 'paired' || inputs.mode || 'probe' }}
     strategy:
       fail-fast: false
       matrix:
-        api: ${{ fromJSON(inputs.mode == 'paired' && '[31,35]' || '[35]') }}
+        api: ${{ fromJSON(inputs.mode == 'paired-api36' && '[36]' || inputs.mode == 'paired' && '[31,35]' || '[35]') }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
