@@ -106,7 +106,7 @@ class SimilarGroupBaselineDeviceTest {
     }
 
     @Test
-    fun restartedDeckUsesPersistedHashes() = runBlocking {
+    fun restartedDeckUsesPersistedHashes(): Unit = runBlocking {
         val rows = awaitRows(LocalImageRepository(ctx))
         try {
             assertEquals(RecommendMode.SIMILAR, AppPreferences(ctx).recommendMode)
