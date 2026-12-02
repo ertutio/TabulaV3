@@ -43,7 +43,7 @@ class GalleryEntryFixturePreflightTest {
             check(runBlocking { repository.loadAllData().allImages.isEmpty() })
             val seeded = JSONArray()
             report.put("seedUris", seeded)
-            publishFixtures(context, seeded)
+            publishFixtures(context, seeded, report)
             val deadline = SystemClock.elapsedRealtime() + 30_000
             var visible = runBlocking { repository.loadAllData().allImages }
             while (visible.size < seeded.length() && SystemClock.elapsedRealtime() < deadline) {
@@ -80,7 +80,7 @@ class GalleryEntryFixturePreflightTest {
         rows.forEach { check(context.contentResolver.delete(it.uri, null, null) == 1) }
     }
 
-    private fun publishFixtures(context: Context, published: JSONArray) {
+    private fun publishFixtures(context: Context, published: JSONArray, report: JSONObject) {
         val resolver = context.contentResolver
         val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         ZipFile(context.filesDir.resolve("gallery-entry-fixtures.zip")).use { archive ->
@@ -96,13 +96,32 @@ class GalleryEntryFixturePreflightTest {
                     put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/$source/")
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }))
+                val detail = JSONObject().put("uri", item.toString()).put("name", name)
+                report.put("currentPublish", detail)
+                fun pending(): Int? = resolver.query(item, arrayOf(MediaStore.MediaColumns.IS_PENDING), null, null, null)?.use {
+                    if (it.moveToFirst()) it.getInt(0) else null
+                }
                 try {
+                    detail.put("pendingBefore", pending())
+                    detail.put("bytesWritten", 0L)
                     archive.getInputStream(entry).use { file ->
-                        requireNotNull(resolver.openOutputStream(item, "w")).use { output -> file.copyTo(output) }
+                        requireNotNull(resolver.openOutputStream(item, "w")).use { output ->
+                            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                            var bytes = 0L
+                            while (true) {
+                                val count = file.read(buffer)
+                                if (count < 0) break
+                                output.write(buffer, 0, count)
+                                bytes += count
+                                detail.put("bytesWritten", bytes)
+                            }
+                        }
                     }
-                    check(resolver.update(item, ContentValues().apply {
+                    val count = resolver.update(item, ContentValues().apply {
                         put(MediaStore.MediaColumns.IS_PENDING, 0)
-                    }, null, null) == 1)
+                    }, null, null)
+                    detail.put("updateCount", count).put("pendingAfter", pending())
+                    check(count == 1 && detail.optInt("pendingAfter", -1) == 0)
                 } catch (failure: Exception) {
                     runCatching { resolver.delete(item, null, null) }
                     throw failure

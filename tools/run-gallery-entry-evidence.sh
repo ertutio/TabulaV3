@@ -22,5 +22,12 @@ printf 'Installed emulator package revision: %s\n' "${emulator_revision:-unknown
 adb version > "$results/adb-version.txt"
 adb install -r "$apk"
 adb install -r "$test_apk"
+helper_apk=gallery-fixture-publisher/build/outputs/apk/debug/gallery-fixture-publisher-debug.apk
+sha256sum "$helper_apk" > "$results/publisher-apk-sha256.txt"
+adb install -r "$helper_apk"
 adb logcat -c
-python3 tools/measure-gallery-entry.py "$GALLERY_ROWS" "$GALLERY_ROUNDS" "$results"
+if [[ "${GALLERY_PREFLIGHT_ONLY:-0}" == 1 ]]; then
+    python3 tools/measure-gallery-entry.py "$GALLERY_ROWS" "$GALLERY_ROUNDS" "$results" --preflight-only
+else
+    python3 tools/measure-gallery-entry.py "$GALLERY_ROWS" "$GALLERY_ROUNDS" "$results"
+fi

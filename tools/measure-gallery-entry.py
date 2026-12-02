@@ -325,7 +325,7 @@ def sentinel_state(out, name, pending):
     assert match, f"expected exactly one explicit-owner sentinel row: {data}"
     media_id, display_name, path, volume, owner, is_pending, file = match.groups()
     assert (display_name, path, volume, owner, int(is_pending)) == (
-        name, f"Pictures/{SOURCE_A}/", "external_primary", PACKAGE, int(pending)
+        name, f"Pictures/{SOURCE_A}/", "external_primary", "com.tabula.fixturepublisher", int(pending)
     ), f"sentinel owner, path, identity or publish state did not match: {data}"
     assert Path(file).parent.as_posix().endswith(f"/Pictures/{SOURCE_A}"), data
     return {"uri": f"{PRIMARY_IMAGES}/{media_id}", "owner": owner, "path": file}
@@ -333,21 +333,35 @@ def sentinel_state(out, name, pending):
 
 def insert_sentinel(out, jpeg, fixture, trace):
     name = fixture["name"]
-    insert_result = shell("content", "insert", "--uri", PRIMARY_IMAGES, "--bind", f"_display_name:s:{name}",
-                          "--bind", "mime_type:s:image/jpeg", "--bind", f"relative_path:s:Pictures/{SOURCE_A}/",
-                          "--bind", f"owner_package_name:s:{PACKAGE}", "--bind", "is_pending:i:1")
-    (out / "sentinel-insert.txt").write_text(insert_result, encoding="utf-8")
-    pending = sentinel_state(out, name, pending=True)
-    trace["pending"] = pending
-    write_device_file(jpeg, f"cat > {shlex.quote(pending['path'])}")
-    digest = shell("sha256sum", pending["path"]).split()[0]
-    assert digest == fixture["sha256"], "external sentinel bytes differ from the source fixture"
-    trace["writeSha256"] = digest
-    shell("content", "update", "--uri", pending["uri"], "--bind", "is_pending:i:0")
+    helper = "com.tabula.fixturepublisher"
+    shell("run-as", helper, "mkdir", "-p", "files")
+    write_device_file(jpeg, shlex.join(("run-as", helper, "tee", "files/sentinel.jpg")))
+    shell("run-as", helper, "rm", "-f", "files/result.json")
+    response = shell("am", "broadcast", "-n", helper + "/.PublishReceiver", "--es", "name", name)
+    (out / "sentinel-broadcast.txt").write_text(response, encoding="utf-8")
+    raw = adb("exec-out", "run-as", helper, "cat", "files/result.json", raw=True)
+    (out / "sentinel-publisher.json").write_bytes(raw)
+    result = json.loads(raw)
+    uid_lines = {}
+    for package in (helper, PACKAGE):
+        line = shell("cmd", "package", "list", "packages", "-U", package)
+        uid_lines[package] = line
+    (out / "sentinel-package-uids.json").write_text(json.dumps(uid_lines, indent=2), encoding="utf-8")
+    def package_uid(package):
+        matches = re.findall(r"^package:" + re.escape(package) + r"\s+uid:(\d+)\s*$", uid_lines[package], re.MULTILINE)
+        assert len(matches) == 1, uid_lines[package]
+        return int(matches[0])
+    helper_uid, target_uid = package_uid(helper), package_uid(PACKAGE)
+    assert result.get("uid") == helper_uid and result.get("owner") == helper and helper_uid != target_uid, uid_lines
+    trace["packageUids"] = {helper: helper_uid, PACKAGE: target_uid}
+    trace["publisher"] = result
+    assert result.get("ok") and result.get("bytesWritten") == jpeg.stat().st_size, result
     published = sentinel_state(out, name, pending=False)
+    assert published["uri"] == result["uri"], "publisher and MediaStore identity differ"
+    digest = shell("sha256sum", published["path"]).split()[0]
+    assert digest == fixture["sha256"], "published sentinel bytes differ"
+    trace["writeSha256"] = digest
     trace["published"] = published
-    assert published["uri"] == pending["uri"], "sentinel changed MediaStore identity on publish"
-    assert shell("sha256sum", published["path"]).split()[0] == digest, "published sentinel bytes changed"
 
 
 def clean_round(out, sentinel):
@@ -441,6 +455,7 @@ def main():
     parser.add_argument("size", type=int, choices=(100, 1000))
     parser.add_argument("rounds", type=int, choices=(1, 3))
     parser.add_argument("output", type=Path)
+    parser.add_argument("--preflight-only", action="store_true")
     args = parser.parse_args()
     out = args.output
     out.mkdir(parents=True, exist_ok=True)
@@ -476,7 +491,12 @@ def main():
         late = save_fixture(fixture_root, SOURCE_A, args.size + index)
         row = {"round": index, "baselineLibraryRows": args.size, "valid": False}
         try:
-            run_round(folder, fixtures, archive, fixture_root, late, prefs, row)
+            if args.preflight_only:
+                reset_prefs(prefs)
+                row["step"] = "fixture-preflight"
+                _, row["fixturePreflight"] = seed_and_verify_preflight(folder, fixtures, archive)
+            else:
+                run_round(folder, fixtures, archive, fixture_root, late, prefs, row)
             row["valid"] = True
         except Exception as error:
             row["invalidReason"] = f"{type(error).__name__}: {error}"

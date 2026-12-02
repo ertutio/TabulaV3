@@ -23,3 +23,5 @@ dependencyResolutionManagement {
 
 rootProject.name = "TabulaV3"
 include(":app")
+
+include(":gallery-fixture-publisher")
