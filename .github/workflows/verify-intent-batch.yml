@@ -303,9 +303,10 @@ jobs:
             adb logcat -c || true
             timeout 1500s adb shell am instrument -w -r -e captureBatchUndo true -e class com.tabula.v3.IntentBatchPageFlowTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-page.txt 2>&1 || true
             cat device-results/instrumentation-page.txt
-            adb logcat -d -s System.out IntentBatchCache > device-results/stdout-page.txt || true
+            adb logcat -d -s System.out IntentBatchCache SubmitUndoBenchmark > device-results/stdout-page.txt || true
             grep -E 'INSTRUMENTATION_STATUS: test=|INSTRUMENTATION_STATUS_CODE:|OK \(|FAILURES' device-results/instrumentation-page.txt > device-results/summary-page.txt || true
             cat device-results/summary-page.txt
+            adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/batch-undo-evidence device-results/regular-page-ui || true
             # 26 条：三段扫描期间的后台恢复、分段检查、上一段结果在继续检查时的可见性，以及实际入口的冷暖用时、进度、停止与迟到返回，以及入口、辅助默认关闭、订单截图不进推荐、
             # 真实交互提交→回收站→大图浮层恢复、三种「世界变了」不得提交、
             # 授权不随批次重建存活、Key 落盘
@@ -324,7 +325,6 @@ jobs:
             grep -E 'IntentBatchCache.*apply thread=main main=true existing=1199 incoming=8 evicted=7 elapsedUs=[0-9]+' device-results/stdout-page.txt
             grep -E 'IntentBatchCache.*prepare thread=.* main=false existing=1200 incoming=24 evicted=16 elapsedUs=[0-9]+' device-results/stdout-page.txt
             grep -E 'IntentBatchCache.*apply thread=main main=true existing=1200 incoming=24 evicted=16 elapsedUs=[0-9]+' device-results/stdout-page.txt
-            adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/batch-undo-evidence device-results/regular-page-ui || true
             grep -F '[ocr-ui-benchmark] ' device-results/stdout-page.txt > device-results/ocr-ui-benchmark.txt
             test "$(wc -l < device-results/ocr-ui-benchmark.txt)" -eq 2
             # #105 大批量 OCR 基线（96 张夹具 + 410 张容量边界）：只在显式开启时跑。
@@ -378,11 +378,6 @@ jobs:
             adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/batch-undo-evidence device-results/ui || true
             grep -F '[intent-scan-all-ui] ' device-results/logcat-scan-all-96.txt > device-results/scan-all-96.jsonl || true
             grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-scan-all-page.txt > device-results/summary-scan-all-page.txt || true
-            grep -Fx '36' device-results/sdk.txt
-            grep -Fx 'OK (7 tests)' device-results/instrumentation-scan-all-page.txt
-            grep -Fx 'OK (1 test)' device-results/instrumentation-scan-all-96.txt
-            test "$(wc -l < device-results/scan-all-96.jsonl)" -eq 2
-            for state in benchmark-manual-complete benchmark-auto-complete first-checkpoint zero-candidates running stopped resumed-manual-checkpoint submit-undo; do test -s "device-results/ui/scan-all-$state.png" && test -s "device-results/ui/scan-all-$state.xml" || exit 1; done
             adb logcat -c
             timeout 600s adb shell am instrument -w -r -e captureBatchUndo true -e class com.tabula.v3.IntentBatchPageFlowTest#earlyFirstSegmentCanStopWithMixedCacheAndPreserveSelection,com.tabula.v3.IntentBatchPageFlowTest#earlyFirstSegmentSubmitRechecksFrozenSelection,com.tabula.v3.IntentBatchPageFlowTest#earlyFirstSegmentKeepsScanningWhenFirstEightAreProtected,com.tabula.v3.IntentBatchPageFlowTest#earlyPublicationEvictsOldestAtCacheCapacity com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-first-publication-page.txt 2>&1 || true
             cat device-results/instrumentation-first-publication-page.txt
@@ -393,6 +388,11 @@ jobs:
             adb logcat -d -s IntentBatchBenchmark System.out > device-results/logcat-first-publication-96.txt
             adb exec-out run-as com.tabula.v3.recyclebin.test cat files/intent-first-publication.jsonl > device-results/first-publication-96.jsonl || true
             adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/batch-undo-evidence device-results/first-publication-ui || true
+            grep -Fx '36' device-results/sdk.txt
+            grep -Fx 'OK (7 tests)' device-results/instrumentation-scan-all-page.txt
+            grep -Fx 'OK (1 test)' device-results/instrumentation-scan-all-96.txt
+            test "$(wc -l < device-results/scan-all-96.jsonl)" -eq 2
+            for state in benchmark-manual-complete benchmark-auto-complete first-checkpoint zero-candidates running stopped resumed-manual-checkpoint submit-undo; do test -s "device-results/ui/scan-all-$state.png" && test -s "device-results/ui/scan-all-$state.xml" || exit 1; done
             grep -Fx 'OK (4 tests)' device-results/instrumentation-first-publication-page.txt
             grep -E 'IntentBatchCache.*prepare thread=.* main=false existing=1199 incoming=8 evicted=7 elapsedUs=[0-9]+' device-results/logcat-first-publication-page.txt
             grep -E 'IntentBatchCache.*apply thread=main main=true existing=1199 incoming=8 evicted=7 elapsedUs=[0-9]+' device-results/logcat-first-publication-page.txt

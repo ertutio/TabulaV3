@@ -481,26 +481,24 @@ class IntentBatchPageFlowTest {
         )
     }
 
-    /** Enter via the enabled staged-cleanup row and verify the batch-only heading. */
-    private fun openIntentBatch() {
+    private fun awaitIntentBatchEntryBounds(): android.graphics.Rect {
         val deadline = now() + 30000
-        var semanticClickTried = false
         while (now() < deadline) {
-            if (screenTexts().any { it.contains("只排序，处理由你确认") }) return
             val target = find("按整理目的凑一批")
-            if (target?.isVisibleToUser != true || !target.isEnabled || !target.isClickable) {
-                android.os.SystemClock.sleep(250)
-                continue
-            }
-            val clicked = !semanticClickTried && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            semanticClickTried = true
-            if (!clicked) {
+            if (target?.isVisibleToUser == true && target.isEnabled && target.isClickable) {
                 val row = android.graphics.Rect().also(target::getBoundsInScreen)
-                if (!row.isEmpty) shell("input tap ${row.centerX()} ${row.centerY()}")
+                if (!row.isEmpty) return row
             }
-            android.os.SystemClock.sleep(1200)
+            android.os.SystemClock.sleep(50)
         }
-        error("没能进入凑一批页（屏幕：${screenTexts()}）")
+        error("暂存清理的凑一批入口不可用（屏幕：${screenTexts()}）")
+    }
+
+    /** Dispatch one tap because the batch can cover the staging row before its heading is visible. */
+    private fun openIntentBatch() {
+        val row = awaitIntentBatchEntryBounds()
+        shell("input tap ${row.centerX()} ${row.centerY()}")
+        waitForTextContaining("只排序，处理由你确认")
     }
 
     @Test
@@ -566,7 +564,7 @@ class IntentBatchPageFlowTest {
         prefs.stagedCleanupSourceKeys = setOf("external_primary|${oldPath.trimEnd('/').lowercase()}")
         val entered = java.util.concurrent.CountDownLatch(1)
         val release = java.util.concurrent.CountDownLatch(1)
-        val oldReturned = java.util.concurrent.atomic.AtomicBoolean(false)
+        val oldReturned = CountDownLatch(1)
         val calls = java.util.concurrent.atomic.AtomicInteger()
         val fake = object : com.tabula.v3.data.intent.TextRecognizer {
             override val isAvailable = true
@@ -575,7 +573,7 @@ class IntentBatchPageFlowTest {
                 if (calls.getAndIncrement() == 0) {
                     entered.countDown()
                     check(release.await(180, java.util.concurrent.TimeUnit.SECONDS))
-                    oldReturned.set(true)
+                    oldReturned.countDown()
                 }
                 return com.tabula.v3.data.intent.OcrResult.Empty
             }
@@ -640,16 +638,16 @@ class IntentBatchPageFlowTest {
             assertTrue("新来源必须被选中", prefs.stagedCleanupSourceKeys.any { it.contains("new-$fixture") })
             assertFalse("旧来源不得保留", prefs.stagedCleanupSourceKeys.any { it.contains("old-$fixture") })
             openIntentBatch()
-            waitForAnalysisSettled()
-            assertFalse("切换期间旧识别必须仍在等待", oldReturned.get())
+            assertEquals("旧识别返回前新批次必须等待读取识别器", 1, calls.get())
             release.countDown()
-            val returnedDeadline = now() + 10000
-            while (!oldReturned.get() && now() < returnedDeadline) android.os.SystemClock.sleep(50)
-            assertTrue("旧识别必须实际返回", oldReturned.get())
-            android.os.SystemClock.sleep(1500)
+            assertTrue("旧识别必须实际返回", oldReturned.await(10, TimeUnit.SECONDS))
+            waitForAnalysisSettled()
+            assertEquals("新来源必须实际识别一次", 2, calls.get())
             assertTrue("旧结果返回后新批次仍应完成", screenTexts().any { it.startsWith("候选 ") || it.contains("没有找到足够明确的候选") })
-            val oldKey = "intent_verdict_external_primary|${android.content.ContentUris.parseId(old)}"
-            assertFalse("旧来源的迟到结果不得写缓存", ctx.getSharedPreferences("tabula_intent_verdicts", android.content.Context.MODE_PRIVATE).contains(oldKey))
+            val oldKey = "external_primary|${android.content.ContentUris.parseId(old)}"
+            val newIdentity = "external_primary|${android.content.ContentUris.parseId(fresh)}"
+            val cache = IntentVerdictCache(ctx.getSharedPreferences("tabula_intent_verdicts", android.content.Context.MODE_PRIVATE))
+            assertEquals("仅新来源的判定可写入缓存（旧来源为 $oldKey）", setOf(newIdentity), cache.retainedIdentityKeys())
         } finally {
             release.countDown()
             com.tabula.v3.data.intent.IntentTesseractFactory.override(null)
@@ -670,10 +668,7 @@ class IntentBatchPageFlowTest {
         openStagedCleanupCandidates(hasSelectedSource = true)
 
         for (pass in listOf("cold", "warm")) {
-            waitForTextContaining("按整理目的凑一批")
-            val target = checkNotNull(find("按整理目的凑一批"))
-            val bounds = android.graphics.Rect().also { target.getBoundsInScreen(it) }
-            assertTrue("凑一批入口必须可见", !bounds.isEmpty)
+            val bounds = awaitIntentBatchEntryBounds()
             val started = now()
             shell("input tap ${bounds.centerX()} ${bounds.centerY()}")
             val deadline = started + 180_000L

@@ -1933,8 +1933,15 @@ private fun TabulaApp(
                     if (restored.isNotEmpty()) {
                         when (currentScreen) {
                             AppScreen.INTENT_BATCH, AppScreen.STAGED_CLEANUP -> {
-                                recomputeStagedCleanupSelection()
-                                if (currentScreen == AppScreen.INTENT_BATCH) rebuildIntentBatch()
+                                val intentGeneration = intentBatchGeneration.get()
+                                    .takeIf { currentScreen == AppScreen.INTENT_BATCH }
+                                recomputeStagedCleanupSelection {
+                                    if (intentGeneration == intentBatchGeneration.get() &&
+                                        currentScreen == AppScreen.INTENT_BATCH
+                                    ) {
+                                        rebuildIntentBatch()
+                                    }
+                                }
                             }
                             AppScreen.BURST_SELECTION -> {
                                 val original = burstOriginalGroup
