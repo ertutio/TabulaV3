@@ -124,16 +124,19 @@ jobs:
             if [ "$TRACE_BURST_UNDO" = true ]; then adb shell getprop ro.build.fingerprint > device-results/undo-environment.txt; sha256sum device-apks/*.apk >> device-results/undo-environment.txt; fi
             if [ "$TRACE_BURST_UNDO" = true ]; then adb logcat -c; timeout 900s adb shell am instrument -w -r -e traceBurstUndo true -e class 'com.tabula.v3.BurstSelectionDeviceTest#twoBurstSubmissionsKeepIndependentUndoActions' com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-undo-isolated.txt 2>&1 || true; adb logcat -d -s BurstUndoTrace:I CardStackDebug:D TabulaApp:E > device-results/undo-isolated.log; adb shell pm clear com.tabula.v3.recyclebin.test; adb logcat -c; fi
             # 两个测试类分别运行、分别保存输出
-            timeout 900s adb shell am instrument -w -r -e traceBurstUndo "$TRACE_BURST_UNDO" -e class com.tabula.v3.BurstSelectionDeviceTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-burst.txt 2>&1 || true
+            timeout 900s adb shell am instrument -w -r -e traceBurstUndo "$TRACE_BURST_UNDO" -e captureBatchUndo true -e class com.tabula.v3.BurstSelectionDeviceTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-burst.txt 2>&1 || true
             cat device-results/instrumentation-burst.txt
+            adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/batch-undo-evidence device-results/comparison-ui || true
             if [ "$TRACE_BURST_UNDO" = true ]; then adb logcat -d -s BurstUndoTrace:I CardStackDebug:D TabulaApp:E > device-results/undo-suite.log; fi
             timeout 900s adb shell am instrument -w -r -e class com.tabula.v3.BurstSelectionScreenComposeTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-screen.txt 2>&1 || true
             cat device-results/instrumentation-screen.txt
             grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-burst.txt > device-results/summary.txt
             cat device-results/summary.txt
-            # 精确断言：burst 类 15 条（含 #87 三轮两条 + 四轮一条定向回归）、screen 类 6 条，不接受任意 "OK (N tests)"
-            grep -Fx 'OK (15 tests)' device-results/instrumentation-burst.txt
+            # 精确断言：burst 类 16 条（含真实入口的比对与撤销）、screen 类 6 条。
+            grep -Fx 'OK (16 tests)' device-results/instrumentation-burst.txt
             grep -Fx 'OK (6 tests)' device-results/instrumentation-screen.txt
+            test -s device-results/comparison-ui/burst-compare-first.png
+            test -s device-results/comparison-ui/burst-compare-next.png
             if [ "$TRACE_BURST_UNDO" = true ]; then grep -Fx 'OK (1 test)' device-results/instrumentation-undo-isolated.txt; fi
       - name: Summarise
         if: always()

@@ -4,8 +4,17 @@ import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Rect
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.MediaStore
+import android.view.InputDevice
+import android.view.MotionEvent
+import androidx.exifinterface.media.ExifInterface
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tabula.v3.data.burst.BurstCommit
@@ -27,6 +36,7 @@ import org.junit.Test
 import org.junit.rules.TestName
 import org.junit.runner.RunWith
 import java.util.UUID
+import kotlin.math.abs
 
 /**
  * #87 审计：连拍选片的真实状态链路。
@@ -158,7 +168,61 @@ class BurstSelectionDeviceTest {
      *
      * 这正是本测试要的：不靠运气，真实检测器每次都能产出同一个组。
      */
-    private fun insertIdenticalPhoto(): Uri {
+    private fun insertIdenticalPhoto(): Uri = insertBurstJpeg { uri ->
+        val bitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        try {
+            bitmap.eraseColor(0xFF3366CC.toInt())
+            for (x in 0 until 64 step 8) {
+                bitmap.setPixel(x, 0, Color.BLACK)
+                bitmap.setPixel(x, 63, Color.WHITE)
+            }
+            writeBurstJpeg(uri, bitmap)
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    private fun insertComparisonPhoto(marker: Int, rotateExif: Boolean): Uri = insertBurstJpeg { uri ->
+        val photo = Bitmap.createBitmap(900, 650, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(photo)
+        val paint = Paint()
+        // A common luminance gradient gives the production dHash a stable shape for both photos.
+        // The small markers have different hues and nearly identical luminance.
+        for (column in 0 until 18) {
+            val shade = 42 + column * 5
+            paint.color = Color.rgb(shade, shade, shade)
+            canvas.drawRect(column * 50f, 0f, (column + 1) * 50f, 650f, paint)
+        }
+        paint.color = marker
+        canvas.drawRect(504f, 250f, 612f, 328f, paint)
+        val encoded = if (rotateExif) {
+            Bitmap.createBitmap(photo, 0, 0, photo.width, photo.height, Matrix().apply {
+                setRotate(-90f)
+            }, false)
+        } else photo
+        try {
+            writeBurstJpeg(uri, encoded)
+            if (rotateExif) {
+                requireNotNull(ctx.contentResolver.openFileDescriptor(uri, "rw")).use { descriptor ->
+                    ExifInterface(descriptor.fileDescriptor).apply {
+                        setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_ROTATE_90.toString())
+                        saveAttributes()
+                    }
+                }
+            }
+        } finally {
+            if (encoded !== photo) encoded.recycle()
+            photo.recycle()
+        }
+    }
+
+    private fun writeBurstJpeg(uri: Uri, bitmap: Bitmap) {
+        requireNotNull(ctx.contentResolver.openOutputStream(uri)).use {
+            check(bitmap.compress(Bitmap.CompressFormat.JPEG, 90, it))
+        }
+    }
+
+    private fun insertBurstJpeg(write: (Uri) -> Unit): Uri {
         val name = "burst-" + UUID.randomUUID().toString().take(8) + ".jpg"
         val uri = requireNotNull(
             ctx.contentResolver.insert(
@@ -172,21 +236,7 @@ class BurstSelectionDeviceTest {
             )
         )
         recordFixture(uri, name, "Pictures/DCIM/Camera/")
-        val bmp = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
-        try {
-            bmp.eraseColor(0xFF3366CC.toInt())
-            // 固定图案：保证 dHash 有稳定的位（纯色图 dHash 可能全 0，
-            // 但全 0 也是稳定的，这里加图案让距离判定更接近真实照片）
-            for (x in 0 until 64 step 8) {
-                bmp.setPixel(x, 0, 0xFF000000.toInt())
-                bmp.setPixel(x, 63, 0xFFFFFFFF.toInt())
-            }
-            ctx.contentResolver.openOutputStream(uri)!!.use {
-                check(bmp.compress(Bitmap.CompressFormat.JPEG, 90, it))
-            }
-        } finally {
-            bmp.recycle()
-        }
+        write(uri)
         check(
             ctx.contentResolver.update(
                 uri,
@@ -890,6 +940,133 @@ class BurstSelectionDeviceTest {
     }
 
     @Test
+    fun realPickerComparisonKeepsZoomAndPositionWithoutChangingSelection() = runBlocking {
+        val magenta = Color.rgb(225, 30, 150)
+        val blue = Color.rgb(20, 125, 195)
+        val markers = mapOf(
+            insertComparisonPhoto(magenta, rotateExif = false) to magenta,
+            insertComparisonPhoto(blue, rotateExif = true) to blue
+        )
+        val photos = openPickerWithOnlyFixtures(markers.keys)
+        val discarded = photos.single { markers[it.uri] == blue }
+        val bin = RecycleBinManager.getInstance(ctx)
+        val binBefore = bin.loadRecycleBin().map { it.uri }.toSet()
+        val cooldownBefore = prefs.getSimilarGroupCooldownIds()
+
+        tap("这组都留")
+        tap(discarded.displayName)
+        val pickerDecision = "保留 1 张 · 回收 1 张"
+        waitFor(pickerDecision)
+        tap("比对照片")
+        waitFor("1 / 2")
+        waitForTextContaining(".jpg")
+        val first = photos.single { find(it.displayName) != null }
+        val second = photos.single { it != first }
+        val firstColor = markers.getValue(first.uri)
+        val viewport = photoBounds(first)
+        val fitted = awaitComparisonMarker(viewport, firstColor)
+        doubleTapPhoto(viewport.centerX(), viewport.centerY())
+        val zoomed = awaitComparisonMarker(viewport, firstColor) { it.width() > fitted.width() * 2 }
+        val x = viewport.centerX()
+        val y = viewport.centerY()
+        shell("input swipe $x $y ${x - viewport.width() / 7} ${y + viewport.height() / 22} 450")
+        val panned = awaitComparisonMarker(viewport, firstColor) {
+            it.centerX() < zoomed.centerX() - viewport.width() / 12
+        }
+        captureBatchUndoEvidence(ins, ctx, "burst-compare-first")
+
+        tap("下一张")
+        waitFor("2 / 2")
+        val next = awaitComparisonMarker(photoBounds(second), markers.getValue(second.uri))
+        assertMarkerAlignment(panned, next, viewport)
+        captureBatchUndoEvidence(ins, ctx, "burst-compare-next")
+
+        tap("上一张")
+        waitFor("1 / 2")
+        val returned = awaitComparisonMarker(photoBounds(first), firstColor)
+        assertMarkerAlignment(panned, returned, viewport)
+
+        shell("input keyevent KEYCODE_BACK")
+        waitFor("连拍选片")
+        waitFor(pickerDecision)
+        assertFalse("系统返回应关闭比对", "照片比对" in screenTexts())
+        tap("比对照片")
+        waitFor("1 / 2")
+        tap("返回连拍选片")
+        waitFor(pickerDecision)
+        assertEquals(binBefore, bin.loadRecycleBin().map { it.uri }.toSet())
+        assertEquals(cooldownBefore, prefs.getSimilarGroupCooldownIds())
+
+        tap("确认：回收 1 张")
+        waitForTextContaining("已移入回收站 1 张", timeout = 20000)
+        assertEquals(binBefore + discarded.uri, bin.loadRecycleBin().map { it.uri }.toSet())
+        tap("撤销整批", timeout = 2500)
+        waitForBinUris(bin, binBefore)
+        assertTrue("撤销后应恢复确认移入的照片", library().any { it.uri == discarded.uri })
+    }
+
+    private fun photoBounds(photo: ImageFile): Rect {
+        waitFor(photo.displayName)
+        val displayed = requireNotNull(find(photo.displayName))
+        return Rect().also(displayed::getBoundsInScreen)
+    }
+
+    private fun doubleTapPhoto(x: Int, y: Int) {
+        repeat(2) { tapIndex ->
+            val start = SystemClock.uptimeMillis()
+            for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+                val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, x.toFloat(), y.toFloat(), 0)
+                try {
+                    event.source = InputDevice.SOURCE_TOUCHSCREEN
+                    check(ins.uiAutomation.injectInputEvent(event, true))
+                } finally {
+                    event.recycle()
+                }
+            }
+            if (tapIndex == 0) SystemClock.sleep(70)
+        }
+    }
+
+    private fun awaitComparisonMarker(
+        viewport: Rect,
+        color: Int,
+        matches: (Rect) -> Boolean = { true }
+    ): Rect {
+        var last = Rect()
+        val deadline = now() + 8000
+        while (now() < deadline) {
+            val screen = requireNotNull(ins.uiAutomation.takeScreenshot())
+            try {
+                val pixels = IntArray(viewport.width() * viewport.height())
+                screen.getPixels(pixels, 0, viewport.width(), viewport.left, viewport.top,
+                    viewport.width(), viewport.height())
+                last = Rect()
+                for (y in 0 until viewport.height() step 3) {
+                    for (x in 0 until viewport.width() step 3) {
+                        val pixel = pixels[y * viewport.width() + x]
+                        if (abs(Color.red(pixel) - Color.red(color)) < 32 &&
+                            abs(Color.green(pixel) - Color.green(color)) < 32 &&
+                            abs(Color.blue(pixel) - Color.blue(color)) < 32
+                        ) last.union(viewport.left + x, viewport.top + y, viewport.left + x + 1, viewport.top + y + 1)
+                    }
+                }
+                if (last.width() > 12 && last.height() > 12 && matches(last)) return last
+            } finally {
+                screen.recycle()
+            }
+            SystemClock.sleep(150)
+        }
+        error("未显示预期的比对标记。标记=$last, 画布=$viewport, 屏幕=${screenTexts()}")
+    }
+
+    private fun assertMarkerAlignment(reference: Rect, actual: Rect, viewport: Rect) {
+        val tolerance = maxOf(6, viewport.width() / 75)
+        assertTrue("切换后标记的位置和大小应保持：$reference → $actual",
+            abs(reference.left - actual.left) <= tolerance && abs(reference.right - actual.right) <= tolerance &&
+            abs(reference.top - actual.top) <= tolerance && abs(reference.bottom - actual.bottom) <= tolerance)
+    }
+
+    @Test
     fun deckBatchUndoLeavesSinglePhotoSwipeToCommit() = verifyOverlappingDeckUndo(undoBatch = true)
 
     @Test
@@ -1034,8 +1211,10 @@ class BurstSelectionDeviceTest {
         }
     }
 
-    private suspend fun openPickerWithOnlyFixtures(count: Int): List<ImageFile> {
-        val fixtures = (1..count).map { insertIdenticalPhoto() }.toSet()
+    private suspend fun openPickerWithOnlyFixtures(count: Int): List<ImageFile> =
+        openPickerWithOnlyFixtures((1..count).map { insertIdenticalPhoto() }.toSet())
+
+    private suspend fun openPickerWithOnlyFixtures(fixtures: Set<Uri>): List<ImageFile> {
         val photos = library()
         val mine = photos.filter { it.uri in fixtures }
         assertEquals("测试照都必须在媒体库里", fixtures, mine.map { it.uri }.toSet())

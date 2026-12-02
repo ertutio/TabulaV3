@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -46,6 +47,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.tabula.v3.data.burst.BurstSelectionRules
@@ -53,12 +56,14 @@ import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.data.repository.SimilarGroup
 import com.tabula.v3.data.repository.mediaIdentityKey
 import com.tabula.v3.di.CoilSetup
+import com.tabula.v3.ui.components.PhotoComparisonImage
+import com.tabula.v3.ui.components.SubPageHeader
+import com.tabula.v3.ui.components.rememberPhotoComparisonState
 import com.tabula.v3.ui.theme.LocalIsDarkTheme
 import com.tabula.v3.ui.util.HapticFeedback
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import com.tabula.v3.ui.components.SubPageHeader
 
 /**
  * 连拍选片（路线图 #83 第 4 项）。
@@ -98,6 +103,7 @@ fun BurstSelectionScreen(
     }
     val validDecision = (decision as? BurstSelectionRules.Result.Valid)?.decision
     var showDiscardPreview by remember { mutableStateOf(false) }
+    var showComparison by remember(group.id) { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -114,14 +120,24 @@ fun BurstSelectionScreen(
             onNavigateBack = onCancel,
             backContentDescription = "返回（不提交）",
             trailing = {
-                TextButton(
-                    onClick = {
-                        HapticFeedback.lightTap(context)
-                        onKeepAll()
-                    },
-                    enabled = !isCommitting
-                ) {
-                    Text("这组都留", color = accentColor, fontSize = 13.sp)
+                Row {
+                    if (group.images.size > 1) {
+                        TextButton(
+                            onClick = { showComparison = true },
+                            enabled = !isCommitting
+                        ) {
+                            Text("比对照片", fontSize = 13.sp)
+                        }
+                    }
+                    TextButton(
+                        onClick = {
+                            HapticFeedback.lightTap(context)
+                            onKeepAll()
+                        },
+                        enabled = !isCommitting
+                    ) {
+                        Text("这组都留", color = accentColor, fontSize = 13.sp)
+                    }
                 }
             }
         )
@@ -376,6 +392,47 @@ fun BurstSelectionScreen(
                     .fillMaxWidth()
                     .padding(top = 6.dp)
             )
+        }
+    }
+
+    if (showComparison && group.images.size > 1) {
+        BurstPhotoComparison(group.images, onClose = { showComparison = false })
+    }
+}
+
+@Composable
+private fun BurstPhotoComparison(photos: List<ImageFile>, onClose: () -> Unit) {
+    val state = rememberPhotoComparisonState()
+    var index by remember { mutableStateOf(0) }
+    Dialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
+    ) {
+        Column(Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onClose) {
+                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回连拍选片", tint = Color.White)
+                }
+                Text("照片比对", color = Color.White, fontSize = 18.sp)
+            }
+            PhotoComparisonImage(
+                image = photos[index],
+                state = state,
+                modifier = Modifier.weight(1f).fillMaxWidth()
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(onClick = { index-- }, enabled = index > 0) {
+                    Text("上一张", color = if (index > 0) Color.White else Color.Gray)
+                }
+                Text("${index + 1} / ${photos.size}", color = Color.White)
+                TextButton(onClick = { index++ }, enabled = index < photos.lastIndex) {
+                    Text("下一张", color = if (index < photos.lastIndex) Color.White else Color.Gray)
+                }
+            }
         }
     }
 }
