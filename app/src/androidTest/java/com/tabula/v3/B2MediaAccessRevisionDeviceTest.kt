@@ -631,7 +631,9 @@ class B2MediaAccessRevisionDeviceTest {
             ui.driveCheckedCells(expected = setOf(2), tileColors = GRID_TILE_COLORS)
         }
         ui.confirmSelection()
-        awaitCollectionFace(setOf(B1_NAME), timeoutMs = 20000, tag = "$tag-ground-truth")
+        if (!narrowRecycleVisualScenario) {
+            awaitCollectionFace(setOf(B1_NAME), timeoutMs = 20000, tag = "$tag-ground-truth")
+        }
     }
 
     private fun selectRecycleVisualPickerCells(expected: Set<Int>) {
@@ -722,6 +724,18 @@ class B2MediaAccessRevisionDeviceTest {
         val candidateColor = visualColors.getValue(B2_NAME)
 
         narrowSelectionToB1("recycle-visual-narrow")
+        val settingsPackage = ui.ins.uiAutomation.rootInActiveWindow?.packageName
+        val backgroundRows = visibleDisplayNameListOrNull(ctx)
+        Log.i(TAG, "recycle visual after Settings: activePackage=$settingsPackage backgroundRows=$backgroundRows")
+
+        ui.launch()
+        ui.await("recycle-visual-tabula-foreground", condition = {
+            ui.ins.uiAutomation.rootInActiveWindow?.packageName?.toString() == ctx.packageName
+        })
+        val resumedPid = appPid()
+        assertEquals("收窄授权后必须返回原进程的回收站", pid, resumedPid)
+        Log.i(TAG, "recycle visual foreground: activePackage=${ctx.packageName} pid=$resumedPid")
+        awaitCollectionFace(setOf(B1_NAME), timeoutMs = 20000, tag = "recycle-visual-narrow-foreground")
         assertEquals(
             MediaPermissionPolicy.MediaAccessLevel.PARTIAL,
             MediaPermissionPolicy.mediaAccessLevel(Build.VERSION.SDK_INT) { permission ->
@@ -729,9 +743,7 @@ class B2MediaAccessRevisionDeviceTest {
             }
         )
         assertEquals(listOf(B1_NAME), runBlocking { library.getAllImages().map { it.displayName } })
-        ui.launch()
         ui.waitFor("已选 1 项")
-        assertEquals("收窄授权后必须返回原进程的回收站", pid, appPid())
         ui.awaitGone(B2_NAME, timeoutMs = 2000)
         val resumedHits = saveVisualPixelEvidence("recycle-visual-after-resume", candidateBounds, candidateColor)
         assertEquals("收窄授权返回后不得显示旧候选颜色", 0, resumedHits)
