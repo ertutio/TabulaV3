@@ -4,6 +4,11 @@ on:
   push:
     branches: [feature/burst-selection-2026-11-23]
   workflow_dispatch:
+    inputs:
+      trace_undo:
+        description: Run the two-receipt test alone on Pixel 6 before the regular suite, and save undo traces
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -35,7 +40,7 @@ jobs:
           bash tools/prefetch-robolectric-jar.sh
 
       - name: Unit regressions, app APK and instrumented APK
-        run: bash ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
+        run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Collect artifacts
         run: |
           mkdir -p device-apks artifacts
@@ -91,6 +96,8 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: Run recent albums device test
+        env:
+          TRACE_BURST_UNDO: ${{ matrix.profile == 'pixel_6' && inputs.trace_undo && 'true' || 'false' }}
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: 36
@@ -114,9 +121,12 @@ jobs:
             adb shell wm density >> device-results/display.txt || true
             adb shell cmd uimode night yes >> device-results/display.txt || true
             cat device-results/display.txt
+            if [ "$TRACE_BURST_UNDO" = true ]; then adb shell getprop ro.build.fingerprint > device-results/undo-environment.txt; sha256sum device-apks/*.apk >> device-results/undo-environment.txt; fi
+            if [ "$TRACE_BURST_UNDO" = true ]; then adb logcat -c; timeout 900s adb shell am instrument -w -r -e traceBurstUndo true -e class 'com.tabula.v3.BurstSelectionDeviceTest#twoBurstSubmissionsKeepIndependentUndoActions' com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-undo-isolated.txt 2>&1 || true; adb logcat -d -s BurstUndoTrace:I CardStackDebug:D TabulaApp:E > device-results/undo-isolated.log; adb shell pm clear com.tabula.v3.recyclebin.test; adb logcat -c; fi
             # 两个测试类分别运行、分别保存输出
-            timeout 900s adb shell am instrument -w -r -e class com.tabula.v3.BurstSelectionDeviceTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-burst.txt 2>&1 || true
+            timeout 900s adb shell am instrument -w -r -e traceBurstUndo "$TRACE_BURST_UNDO" -e class com.tabula.v3.BurstSelectionDeviceTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-burst.txt 2>&1 || true
             cat device-results/instrumentation-burst.txt
+            if [ "$TRACE_BURST_UNDO" = true ]; then adb logcat -d -s BurstUndoTrace:I CardStackDebug:D TabulaApp:E > device-results/undo-suite.log; fi
             timeout 900s adb shell am instrument -w -r -e class com.tabula.v3.BurstSelectionScreenComposeTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-screen.txt 2>&1 || true
             cat device-results/instrumentation-screen.txt
             grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-burst.txt > device-results/summary.txt
@@ -124,6 +134,7 @@ jobs:
             # 精确断言：burst 类 15 条（含 #87 三轮两条 + 四轮一条定向回归）、screen 类 6 条，不接受任意 "OK (N tests)"
             grep -Fx 'OK (15 tests)' device-results/instrumentation-burst.txt
             grep -Fx 'OK (6 tests)' device-results/instrumentation-screen.txt
+            if [ "$TRACE_BURST_UNDO" = true ]; then grep -Fx 'OK (1 test)' device-results/instrumentation-undo-isolated.txt; fi
       - name: Summarise
         if: always()
         run: |

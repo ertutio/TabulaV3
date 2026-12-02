@@ -1900,6 +1900,16 @@ private fun TabulaApp(
                 // T03：内存态与持久层同口径——按媒体身份移除/回插，跨卷同数值
                 // ID 记录互不影响。
                 val removed = restored + dropped
+                if (undo?.source == AppScreen.BURST_SELECTION) BurstCommitTestHook.traceUndo {
+                    "undo-result receipt=${images.first().deletedAt} " +
+                        "requested=${images.map { it.mediaIdentityKey() }} " +
+                        "pendingUnknown=${recovered.unknown} unconfirmed=$unconfirmedUris " +
+                        "verification=$verification visible=${images.associate { it.mediaIdentityKey() to visibleByIdentity[it.mediaIdentityKey()]?.uri }} " +
+                        "restorable=${restorable.map { it.mediaIdentityKey() }} " +
+                        "missing=${missing.map { it.mediaIdentityKey() }} " +
+                        "restored=${restored.map { it.mediaIdentityKey() }} " +
+                        "dropped=${dropped.map { it.mediaIdentityKey() }} alreadyRestored=$alreadyRestored"
+                }
                 deletedImages = deletedImages.filterNot { row ->
                     removed.any {
                         if (undo != null) it.isSameRecycleRecord(row) else it.matchesSameMediaIdentity(row)
@@ -2171,11 +2181,18 @@ private fun TabulaApp(
                     },
                     undoText = if (isOnDeck) "撤销整批" else "撤销",
                     onUndo = {
-                        if ((undo in pendingBatchUndos || undo in intentCommitUndos) &&
-                            undo.canShowOn(currentScreen) &&
+                        val pending = undo in pendingBatchUndos || undo in intentCommitUndos
+                        val accepted = pending && undo.canShowOn(currentScreen) &&
                             !batchUndoInFlight && !isDeletingRecycleBin && !deletePermissionInFlight &&
                             !intentBatchSaving && !burstCommitting
-                        ) {
+                        if (isBurst) BurstCommitTestHook.traceUndo {
+                            "undo-click accepted=$accepted receipt=${undo.records.first().deletedAt} " +
+                                "keys=${undo.records.map { it.mediaIdentityKey() }} " +
+                                "screen=$currentScreen pending=$pending undoInFlight=$batchUndoInFlight " +
+                                "deleting=$isDeletingRecycleBin permissionInFlight=$deletePermissionInFlight " +
+                                "intentSaving=$intentBatchSaving burstCommitting=$burstCommitting"
+                        }
+                        if (accepted) {
                             pendingBatchUndos -= undo
                             intentCommitUndos -= undo
                             restoreImagesInOneTransaction(undo.records, undo)
@@ -3661,6 +3678,13 @@ private fun TabulaApp(
                                 toDiscard
                             }
                             val addition = recycleBinManager.addBatchToRecycleBin(toWrite)
+                            BurstCommitTestHook.traceUndo {
+                                "commit receipt=${addition.added.firstOrNull()?.deletedAt} " +
+                                    "expected=${toDiscard.map { it.mediaIdentityKey() }} " +
+                                    "attempted=${toWrite.map { it.mediaIdentityKey() }} " +
+                                    "added=${addition.added.map { it.mediaIdentityKey() }} " +
+                                    "persisted=${addition.records.map { it.mediaIdentityKey() }}"
+                            }
                             val movedKeys = addition.added.map { it.mediaIdentityKey() }.toSet()
                             val result = BurstCommit.result(toDiscard, movedKeys)
 

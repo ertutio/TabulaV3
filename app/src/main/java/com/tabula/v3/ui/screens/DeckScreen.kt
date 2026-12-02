@@ -1170,6 +1170,7 @@ fun DeckScreen(
                             )
                             
                             // 显示撤销 Snackbar（延迟执行真正的删除）
+                            com.tabula.v3.BurstCommitTestHook.traceUndo { "deck-swipe-accepted key=${image.mediaIdentityKey()}" }
                             undoMessage = "单张：将移入回收站"
                             showUndoSnackbar = true
                             
