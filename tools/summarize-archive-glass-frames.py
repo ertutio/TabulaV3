@@ -1,13 +1,19 @@
 """Summarize raw gfxinfo profile rows; zero rows are unmeasured, not zero jank."""
+import argparse
 import csv
 import pathlib
-import sys
 
-root = pathlib.Path(sys.argv[1])
-for label in ("off", "on"):
-    path = root / f"{label}-framestats.txt"
+
+parser = argparse.ArgumentParser()
+parser.add_argument("measurements", type=pathlib.Path)
+parser.add_argument("--probe", action="store_true", help="Require one real off-state sample")
+args = parser.parse_args()
+unmeasured = False
+for label in ("off",) if args.probe else ("off", "on"):
+    path = args.measurements / f"{label}-framestats.txt"
     if not path.exists():
         print(f"{label}: UNMEASURED (missing raw data)")
+        unmeasured = True
         continue
     values = []
     header = None
@@ -35,7 +41,10 @@ for label in ("off", "on"):
             continue
     if not values:
         print(f"{label}: UNMEASURED (0 valid profile rows)")
+        unmeasured = True
     else:
         values.sort()
         p95 = values[max(0, (95 * len(values) + 99) // 100 - 1)]
         print(f"{label}: valid_rows={len(values)} duration_ms_p95={p95:.2f}; package-wide raw rows, not isolated sheet frames")
+
+raise SystemExit(1 if unmeasured else 0)

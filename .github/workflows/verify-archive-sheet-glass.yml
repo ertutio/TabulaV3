@@ -1,12 +1,19 @@
 name: Verify archive sheet glass pilot
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Single real Deck probe or both paired API validations
+        type: choice
+        options: [probe, paired]
+        default: probe
   pull_request:
     branches: [master]
     paths:
       - '.github/workflows/verify-archive-sheet-glass.yml'
       - 'app/src/main/java/com/tabula/v3/ui/components/AlbumSelectionSheet.kt'
       - 'app/src/androidTest/java/com/tabula/v3/ArchiveSheetGlassDeviceTest.kt'
+      - 'app/src/androidTest/java/com/tabula/v3/ArchiveSheetRealDeckDeviceTest.kt'
       - 'tools/summarize-archive-glass-frames.py'
 permissions:
   contents: read
@@ -37,10 +44,12 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    env:
+      ARCHIVE_MODE: ${{ inputs.mode || 'probe' }}
     strategy:
       fail-fast: false
       matrix:
-        api: [31, 35]
+        api: ${{ fromJSON(inputs.mode == 'paired' && '[31,35]' || '[35]') }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -74,21 +83,39 @@ jobs:
             adb shell wm size >> evidence/environment.txt
             adb shell wm density >> evidence/environment.txt
             sha256sum apks/*.apk >> evidence/environment.txt
-            timeout 600s adb shell am instrument -w -r -e class com.tabula.v3.ArchiveSheetGlassDeviceTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > evidence/instrumentation.txt 2>&1 || true
+            runner=com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner
+            set +e
+            timeout 600s adb shell am instrument -w -r -e archiveMode "$ARCHIVE_MODE" -e class com.tabula.v3.ArchiveSheetRealDeckDeviceTest "$runner" > evidence/instrumentation.txt 2>&1
+            instrument_status=$?
+            set -e
             cat evidence/instrumentation.txt
+            adb shell dumpsys window windows > evidence/windows.txt
+            adb logcat -d -v threadtime > evidence/logcat.txt
             adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/archive-glass-evidence evidence/measurements || true
-            grep -Fx 'OK (5 tests)' evidence/instrumentation.txt
-            test -s evidence/measurements/off-framestats.txt
-            test -s evidence/measurements/on-framestats.txt
+            test "$instrument_status" -eq 0
+            grep -Fx 'OK (1 test)' evidence/instrumentation.txt
             test -s evidence/measurements/off.png
-            test -s evidence/measurements/on.png
-            test "$(grep -c "^off round=" evidence/measurements/scrolls.txt)" -eq 3
-            test "$(grep -c "^on round=" evidence/measurements/scrolls.txt)" -eq 3
-      - name: Summarize effective frame rows
+            if [ "$ARCHIVE_MODE" = paired ]; then
+              test -s evidence/measurements/on.png
+              test -s evidence/measurements/dark-on.png
+              test "$(grep -c "^off round=" evidence/measurements/scrolls.txt)" -eq 3
+              test "$(grep -c "^on round=" evidence/measurements/scrolls.txt)" -eq 3
+              timeout 360s adb shell am instrument -w -r -e class com.tabula.v3.ArchiveSheetGlassDeviceTest "$runner" > evidence/component-instrumentation.txt 2>&1
+              grep -Fx 'OK (4 tests)' evidence/component-instrumentation.txt
+            else
+              test "$(grep -c "^off round=" evidence/measurements/scrolls.txt)" -eq 1
+            fi
+      - name: Require effective frame rows
         if: always()
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p evidence
-          python3 tools/summarize-archive-glass-frames.py evidence/measurements | tee evidence/frame-summary.txt
+          if [[ "$ARCHIVE_MODE" == paired ]]; then
+            python3 tools/summarize-archive-glass-frames.py evidence/measurements | tee evidence/frame-summary.txt
+          else
+            python3 tools/summarize-archive-glass-frames.py evidence/measurements --probe | tee evidence/frame-summary.txt
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
