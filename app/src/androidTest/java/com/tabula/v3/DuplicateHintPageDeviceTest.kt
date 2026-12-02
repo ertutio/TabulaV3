@@ -672,7 +672,15 @@ class DuplicateHintPageDeviceTest {
         assertTrue(verdict.passed)
         assertTrue(verdict.invalidatedKeys.isEmpty())
         assertEquals(0, verdict.remainingHintKeys)
-        if (systemDeleteDialogFocused()) shell("input keyevent KEYCODE_BACK")
+        val dialogDeadline = now() + 20_000
+        while (!systemDeleteDialogFocused() && now() < dialogDeadline) {
+            android.os.SystemClock.sleep(150)
+        }
+        assertTrue("复核通过后必须出现系统删除确认框", systemDeleteDialogFocused())
+        shell("input keyevent KEYCODE_BACK")
+        waitFor("已选 1 项")
+        assertFalse("下一条用例开始前系统删除框必须关闭", systemDeleteDialogFocused())
+        assertTrue(digests.digest(source) is ContentDigestCalculator.Result.Success)
         assertTrue(digests.digest(candidate) is ContentDigestCalculator.Result.Success)
     }
 

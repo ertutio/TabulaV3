@@ -1,11 +1,13 @@
 package com.tabula.v3
 
 import android.Manifest
+import android.content.ContentUris
 import android.content.Context
 import android.graphics.Rect
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.util.Base64
 import android.util.Log
 import android.view.accessibility.AccessibilityNodeInfo
@@ -16,8 +18,10 @@ import com.tabula.v3.data.preferences.SwipeStyle
 import com.tabula.v3.FullPartialFullStateContract.visibleDisplayNameList
 import com.tabula.v3.FullPartialFullStateContract.visibleDisplayNameListOrNull
 import com.tabula.v3.data.intent.IntentVerdictCache
+import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.data.repository.LocalImageRepository
 import com.tabula.v3.data.repository.RecycleBinManager
+import com.tabula.v3.data.repository.mediaIdentityKey
 import com.tabula.v3.permission.MediaPermissionPolicy
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -143,6 +147,7 @@ class B2MediaAccessRevisionDeviceTest {
 
     private val scenario = InstrumentationRegistry.getArguments().getString("b2MediaAccessScenario")
     private val narrowRecycleVisualScenario = scenario == "recycle-visual-narrowed"
+    private var recycleVisualSeed: ImageFile? = null
     private val narrowPartialOcrScenario = scenario == "partial-ocr-narrowed"
     private val partialOcrScenario = scenario == "partial-ocr" || narrowPartialOcrScenario
     private val FIXTURE_DIR = if (partialOcrScenario) {
@@ -589,46 +594,100 @@ class B2MediaAccessRevisionDeviceTest {
             )
         )
         ui.tapSettingsSelectionGear()
-        // 网格顺序 [g3, b2, b1, g2, g1, n1, s1]，只保留 b1。
-        ui.driveCheckedCells(expected = setOf(2), tileColors = GRID_TILE_COLORS)
+        if (narrowRecycleVisualScenario) {
+            selectRecycleVisualPickerCells(expected = setOf(1))
+        } else {
+            // 网格顺序 [g3, b2, b1, g2, g1, n1, s1]，只保留 b1。
+            ui.driveCheckedCells(expected = setOf(2), tileColors = GRID_TILE_COLORS)
+        }
         ui.confirmSelection()
         awaitCollectionFace(setOf(B1_NAME), timeoutMs = 20000, tag = "$tag-ground-truth")
+    }
+
+    private fun selectRecycleVisualPickerCells(expected: Set<Int>) {
+        // This scenario creates just B2 and B1. Their date order puts both above the picker footer.
+        fun cells() = ui.collectGridCells(minCount = B_NAMES.size).also {
+            assertEquals("回收站权限场景必须只有两项照片可选", B_NAMES.size, it.size)
+        }
+        fun isSelected(cell: AccessibilityNodeInfo): Boolean {
+            val markers = mutableListOf<AccessibilityNodeInfo>()
+            ui.findAll(cell, "Selected", markers)
+            return markers.any { it.contentDescription?.toString() == "Selected" }
+        }
+
+        for (index in B_NAMES.indices) {
+            val grid = cells()
+            val shouldBeSelected = index in expected
+            if (isSelected(grid[index]) != shouldBeSelected) {
+                ui.tapCell(index, grid, "recycle-visual-permission")
+                ui.await("picker cell $index selected=$shouldBeSelected", timeoutMs = 5_000, condition = {
+                    isSelected(cells()[index]) == shouldBeSelected
+                })
+            }
+        }
+        val selected = cells().mapIndexedNotNull { index, cell -> index.takeIf { isSelected(cell) } }.toSet()
+        assertEquals("确认系统权限之前必须是目标勾选集合", expected, selected)
+    }
+
+    private fun seedRecycleVisualFixture(storeRows: Map<String, String>) {
+        val id = storeRows.getValue(B1_NAME).toLong()
+        val volume = MediaStore.VOLUME_EXTERNAL_PRIMARY
+        val source = ImageFile(
+            id = id,
+            uri = ContentUris.withAppendedId(MediaStore.Images.Media.getContentUri(volume), id),
+            displayName = B1_NAME,
+            dateModified = 0L,
+            size = Base64.decode(PNG_BASE64, Base64.DEFAULT).size.toLong(),
+            width = 96,
+            height = 96,
+            bucketDisplayName = FIXTURE_DIR.trimEnd('/').substringAfterLast('/'),
+            volumeName = volume,
+            relativePath = FIXTURE_DIR
+        )
+        recycleVisualSeed = source
+        val bin = RecycleBinManager.getInstance(ctx)
+        runBlocking {
+            assertTrue("独立验收的回收站初始应为空", bin.loadRecycleBin().isEmpty())
+            bin.addToRecycleBin(source)
+            assertEquals(listOf(source.mediaIdentityKey()), bin.loadRecycleBin().map { it.mediaIdentityKey() })
+        }
     }
 
     private fun verifyNarrowedRecycleVisual(storeRows: Map<String, String>) {
         val pid = appPid()
         val recycleBin = RecycleBinManager.getInstance(ctx)
-        val source = runBlocking { LocalImageRepository(ctx).getAllImages().single { it.displayName == B1_NAME } }
-        ui.shell("input keyevent KEYCODE_HOME")
-        runBlocking {
-            assertTrue("独立验收的回收站初始应为空", recycleBin.loadRecycleBin().isEmpty())
-            recycleBin.addToRecycleBin(source)
-        }
-        try {
-            ui.launch()
-            ui.tap("回收站")
-            val bounds = Rect().apply { ui.waitFor(B1_NAME).getBoundsInScreen(this) }
-            ui.shell("input swipe ${bounds.centerX()} ${bounds.centerY()} ${bounds.centerX()} ${bounds.centerY()} 1200")
-            ui.waitFor("已选 1 项")
-            ui.tap("可能是其他版本")
-            ui.waitFor("回收站照片")
-            ui.tap("下一张")
-            ui.waitFor(B2_NAME)
+        val source = checkNotNull(recycleVisualSeed)
+        val library = LocalImageRepository(ctx)
+        assertEquals(B_NAMES.toSet(), runBlocking { library.getAllImages().map { it.displayName }.toSet() })
+        ui.clickNode(ui.waitFor("回收站"), "recycle-visual-open-bin")
+        ui.waitFor("1 项待处理")
+        val bounds = Rect().apply { ui.waitFor(B1_NAME).getBoundsInScreen(this) }
+        ui.shell("input swipe ${bounds.centerX()} ${bounds.centerY()} ${bounds.centerX()} ${bounds.centerY()} 1200")
+        ui.waitFor("已选 1 项")
+        ui.tap("可能是其他版本")
+        ui.waitFor("回收站照片")
+        ui.tap("下一张")
+        ui.waitFor(B2_NAME)
 
-            narrowSelectionToB1("recycle-visual-narrow")
-            ui.launch()
-            ui.waitFor("已选 1 项")
-            assertEquals("收窄授权后必须返回原进程的回收站", pid, appPid())
-            ui.awaitGone(B2_NAME, timeoutMs = 2000)
-            ui.tap("可能是其他版本")
-            ui.waitFor("在已检查的图库照片中未找到可能的版本")
-            assertEquals(listOf(source.id), runBlocking { recycleBin.loadRecycleBin().map { it.id } })
-            assertEquals("授权刷新不得改动系统媒体", storeRows, shellStoreRows())
-            ui.dumpTree("recycle-visual-narrowed")
-            ui.saveScreenshot("recycle-visual-narrowed")
-        } finally {
-            runBlocking { recycleBin.removeFromRecycleBin(source) }
-        }
+        narrowSelectionToB1("recycle-visual-narrow")
+        assertEquals(
+            MediaPermissionPolicy.MediaAccessLevel.PARTIAL,
+            MediaPermissionPolicy.mediaAccessLevel(Build.VERSION.SDK_INT) { permission ->
+                ctx.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+            }
+        )
+        assertEquals(listOf(B1_NAME), runBlocking { library.getAllImages().map { it.displayName } })
+        ui.launch()
+        ui.waitFor("已选 1 项")
+        assertEquals("收窄授权后必须返回原进程的回收站", pid, appPid())
+        ui.awaitGone(B2_NAME, timeoutMs = 2000)
+        ui.tap("可能是其他版本")
+        ui.waitFor("在已检查的图库照片中未找到可能的版本")
+        val recycleKeys = runBlocking { recycleBin.loadRecycleBin().map { it.mediaIdentityKey() } }
+        assertEquals(listOf(source.mediaIdentityKey()), recycleKeys)
+        assertEquals("授权刷新不得改动系统媒体", storeRows, shellStoreRows())
+        ui.dumpTree("recycle-visual-narrowed")
+        ui.saveScreenshot("recycle-visual-narrowed")
     }
 
     // ==================== 测试主体（单方法，probe OK(1) 精确门） ====================
@@ -663,18 +722,20 @@ class B2MediaAccessRevisionDeviceTest {
         }
         AppPreferences.getInstance(ctx).clearAllAlbumCleanupState()
 
-        // ---- 种子：7 命名夹具（shell 身份批量通道）+ store 恰 7 行地面真值 ----
+        // ---- 种子：shell 身份批量写入，核对系统库中恰好有预期夹具 ----
+        val names = if (narrowRecycleVisualScenario) B_NAMES else NAMED_NAMES
         cleanFixtureDir()
         injectFixturesBulk(
-            NAMED_NAMES,
+            names,
             touchTimeOf = { name -> NAMED_TOUCH_TIMES.getValue(name) },
-            expectedDirTotal = NAMED_NAMES.size
+            expectedDirTotal = names.size
         )
         val storeAfterSeed = shellStoreRows()
         assertEquals(
-            "种子后 store 必须恰为 7 命名夹具（无多余无缺失）；实际=${storeAfterSeed.keys}",
-            NAMED_NAMES.toSet(), storeAfterSeed.keys
+            "种子后 store 必须恰为预期夹具；实际=${storeAfterSeed.keys}",
+            names.toSet(), storeAfterSeed.keys
         )
+        if (narrowRecycleVisualScenario) seedRecycleVisualFixture(storeAfterSeed)
 
         // ---- 步骤1：真实系统机制建立 PARTIAL(B)（#57 原语，FPF Phase2 同链路）----
         ui.launch()
@@ -682,9 +743,13 @@ class B2MediaAccessRevisionDeviceTest {
         ui.tap(GATE_BUTTON)
         ui.awaitAny(ui.DIALOG_CANDIDATES, tag = "b2mr-permission-dialog", timeoutMs = 20000)
         ui.tapDialogActionAndAwaitPicker(ui.SELECT_PHOTOS_CANDIDATES, tag = "b2mr-select-photos")
-        ui.collectGridCells(minCount = GRID_TILE_COLORS.size)
-        // 网格时间倒序 = [G3,B2,B1,G2,G1,N1,S1]（g3 mtime 最晚且最后入库，类头注）
-        ui.driveCheckedCells(expected = setOf(1, 2), tileColors = GRID_TILE_COLORS)
+        if (narrowRecycleVisualScenario) {
+            selectRecycleVisualPickerCells(expected = setOf(0, 1))
+        } else {
+            ui.collectGridCells(minCount = GRID_TILE_COLORS.size)
+            // 网格时间倒序 = [G3,B2,B1,G2,G1,N1,S1]（g3 mtime 最晚且最后入库，类头注）
+            ui.driveCheckedCells(expected = setOf(1, 2), tileColors = GRID_TILE_COLORS)
+        }
         ui.confirmSelection()
 
         val granted = awaitDeadline("b2mr-partial-grant") {
@@ -704,7 +769,8 @@ class B2MediaAccessRevisionDeviceTest {
         awaitCollectionFace(B_NAMES.toSet(), timeoutMs = 20000, tag = "partial-B")
         // deck 渲染（PARTIAL 时代批次 = B）
         ui.waitFor(ui.DECK_MARKER, timeoutMs = 30000)
-        awaitAnyNode(B_NAMES, timeoutMs = 30000, tag = "b2mr-deck-partial")
+        val deckExpected = if (narrowRecycleVisualScenario) listOf(B2_NAME) else B_NAMES
+        awaitAnyNode(deckExpected, timeoutMs = 30000, tag = "b2mr-deck-partial")
         val pid0 = android.os.Process.myPid()
         assertEquals("应用必须运行在 instrumentation 同进程（pidof 恒等）", pid0, appPid())
         Log.i(TAG, "step1 PARTIAL(B) established: visible={b1,b2}, deck rendered, pid=$pid0")
@@ -916,6 +982,9 @@ class B2MediaAccessRevisionDeviceTest {
      * 残留污染同宿主后续 probe 段（b2pr dependency-skip 按名兜底同款纪律）。
      */
     @After fun cleanup() {
+        recycleVisualSeed?.let { source ->
+            runBlocking { RecycleBinManager.getInstance(ctx).removeFromRecycleBin(source) }
+        }
         val residual = cleanupAllFixtures()
         Log.i(TAG, "after cleanup residual=$residual")
     }
