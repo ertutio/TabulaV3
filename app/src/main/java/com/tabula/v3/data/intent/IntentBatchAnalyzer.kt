@@ -105,8 +105,8 @@ class IntentBatchAnalyzer(
         previouslyChecked: List<IntentCandidate> = emptyList(),
         cacheReader: ((String, String, String, String, Long) -> IntentVerdict?)? = null,
         publishAfterOcrAttempts: Int? = null,
-        onPartialResult: (suspend (Analysis, () -> Unit) -> Unit)? = null,
-        onCompleteResult: (suspend (Analysis, () -> Unit) -> Unit)? = null,
+        onPartialResult: (suspend (Analysis, commit: (() -> Unit) -> Boolean) -> Boolean)? = null,
+        onCompleteResult: (suspend (Analysis, commit: (() -> Unit) -> Boolean) -> Boolean)? = null,
         onProgress: (suspend (IntentBatchProgress) -> Unit)? = null
     ): Analysis = withContext(Dispatchers.Default) {
         val startedAt = System.currentTimeMillis()
@@ -148,23 +148,44 @@ class IntentBatchAnalyzer(
         }
 
         val analysisContext = currentCoroutineContext()
-        fun persist(refined: List<IntentBatchBuilder.Classified>) {
+        suspend fun publishResult(
+            analysis: Analysis,
+            refined: List<IntentBatchBuilder.Classified>,
+            publish: (suspend (Analysis, commit: (() -> Unit) -> Boolean) -> Boolean)?
+        ) {
             // Refinement preserves input order. Assembly truncates some rows for display.
             val writes = refined.mapIndexedNotNull { index, item ->
                 cacheableFingerprints[index]?.let { fingerprint ->
                     IntentVerdictCache.Write(IntentBatchBuilder.cleanupIdentity(item.input.image), item.verdict, fingerprint)
                 }
             }
-            if (writes.isEmpty()) return
-            val cacheWriteStart = timings?.let { System.nanoTime() }
-            // MainActivity advances the generation under this same lock.
-            synchronized(cache) {
+            while (batchGeneration() == startedGeneration) {
                 analysisContext.ensureActive()
-                if (batchGeneration() != startedGeneration) return
-                cache.writeBatch(writes, recognizer.engineId, assistTag) { analysisContext.ensureActive() }
-            }
-            if (timings != null && cacheWriteStart != null) {
-                timings.cacheWriteNanos += System.nanoTime() - cacheWriteStart
+                val prepareStart = System.nanoTime()
+                val prepared = writes.takeIf { it.isNotEmpty() }?.let {
+                    cache.prepareWriteBatch(it, recognizer.engineId, assistTag)
+                }
+                if (prepared != null) timings?.let { it.cacheWriteNanos += System.nanoTime() - prepareStart }
+                // MainActivity advances the generation under this same lock. Only apply and
+                // publish run in that critical section, without a suspension between them.
+                val commit: (() -> Unit) -> Boolean = { publishCheckpoint ->
+                    synchronized(cache) {
+                        analysisContext.ensureActive()
+                        if (batchGeneration() != startedGeneration) {
+                            false
+                        } else {
+                            val applyStart = System.nanoTime()
+                            val applied = prepared == null || cache.applyPreparedWrite(prepared) {
+                                analysisContext.ensureActive()
+                            }
+                            if (prepared != null) timings?.let { it.cacheWriteNanos += System.nanoTime() - applyStart }
+                            if (applied) publishCheckpoint()
+                            applied
+                        }
+                    }
+                }
+                if (publish?.invoke(analysis, commit) ?: commit {}) return
+                // A concurrent cache writer changed the snapshot. Retry preparation on Default.
             }
         }
 
@@ -270,7 +291,7 @@ class IntentBatchAnalyzer(
                 classifiedPrefix = classify(fromIndex = 0)
                 if (classifiedPrefix.any { it.verdict.recommendation.isCleanable }) {
                     val partial = result(classifiedPrefix)
-                    onPartialResult?.invoke(partial) { persist(classifiedPrefix) }
+                    publishResult(partial, classifiedPrefix, onPartialResult)
                 }
             }
         }
@@ -296,8 +317,7 @@ class IntentBatchAnalyzer(
         if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
 
         // Write the whole uninterrupted segment in scan order, including any early prefix.
-        if (onCompleteResult == null) persist(refined)
-        else onCompleteResult(analysis) { persist(refined) }
+        publishResult(analysis, refined, onCompleteResult)
         if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
 
         if (timings != null) onTimings?.invoke(timings.finish())

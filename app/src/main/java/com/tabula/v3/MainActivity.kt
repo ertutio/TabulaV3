@@ -1434,7 +1434,7 @@ private fun TabulaApp(
                         intentBatchProgress = IntentBatchProgress.Checking(scan.checked.size, scan.images.size)
                     }
                     val cachedBefore = scan.benchmarkCandidateDigest?.let {
-                        intentVerdictCache.retainedIdentityKeys()
+                        withContext(Dispatchers.Default) { intentVerdictCache.retainedIdentityKeys() }
                     }
                     var timings: IntentBatchTimings? = null
                     // Keep the next segment waiting until any canceled native call has returned.
@@ -1452,11 +1452,9 @@ private fun TabulaApp(
                             previouslyChecked = segmentStart.checked,
                             cacheReader = segmentStart.cacheReader,
                             publishAfterOcrAttempts = INTENT_FIRST_PUBLICATION_OCR_ATTEMPTS.takeIf { earlyPublication },
-                            onPartialResult = { partial, persist ->
+                            onPartialResult = { partial, commit ->
                                 withContext(Dispatchers.Main.immediate) {
-                                    if (intentBatchGeneration.get() == generationAtStart) {
-                                        // Cache and publish the same prefix before Stop or Submit can interleave.
-                                        persist()
+                                    commit {
                                         intentBatchProgress = IntentBatchProgress.Checking(
                                             partial.checkedCandidates.size, segmentStart.images.size
                                         )
@@ -1464,12 +1462,9 @@ private fun TabulaApp(
                                     }
                                 }
                             },
-                            onCompleteResult = { completed, persist ->
+                            onCompleteResult = { completed, commit ->
                                 withContext(Dispatchers.Main.immediate) {
-                                    if (intentBatchGeneration.get() == generationAtStart) {
-                                        persist()
-                                        publish(completed, segmentStart)
-                                    }
+                                    commit { publish(completed, segmentStart) }
                                 }
                             }
                         ) { progress ->
@@ -1485,20 +1480,23 @@ private fun TabulaApp(
                         return@launch
                     }
                     if (BuildConfig.DEBUG) {
+                        val cacheEvidence = cachedBefore?.let {
+                            withContext(Dispatchers.Default) {
+                                val cachedAfter = intentVerdictCache.retainedIdentityKeys()
+                                " cacheCapacity=${intentVerdictCache.maxEntries} assist=$allowAssist" +
+                                    " candidateDigest=${scan.benchmarkCandidateDigest}" +
+                                    " cachedBefore=${it.size} cachedAfter=${cachedAfter.size}" +
+                                    " cacheAdded=${(cachedAfter - it).size} cacheEvicted=${(it - cachedAfter).size}"
+                            }
+                        }.orEmpty()
+                        if (intentBatchGeneration.get() != generationAtStart) return@launch
                         Log.i(
                             "IntentBatchBenchmark",
                             "finished=${android.os.SystemClock.elapsedRealtime()} " +
                                 "analyzerMs=${analysis.elapsedMillis} attempts=${analysis.ocrAttemptCount} " +
                                 "hits=${analysis.usedCacheCount} decoded=${timings?.decodedSizes?.size ?: 0} " +
                                 "decodeNanos=${timings?.decodeNanos ?: 0} recognitionNanos=${timings?.nativeRecognitionNanos ?: 0} " +
-                                "checked=${analysis.checkedCandidates.size} total=${scan.images.size}" +
-                                (cachedBefore?.let {
-                                    val cachedAfter = intentVerdictCache.retainedIdentityKeys()
-                                    " cacheCapacity=${intentVerdictCache.maxEntries} assist=$allowAssist" +
-                                        " candidateDigest=${scan.benchmarkCandidateDigest}" +
-                                        " cachedBefore=${it.size} cachedAfter=${cachedAfter.size}" +
-                                        " cacheAdded=${(cachedAfter - it).size} cacheEvicted=${(it - cachedAfter).size}"
-                                } ?: "")
+                                "checked=${analysis.checkedCandidates.size} total=${scan.images.size}" + cacheEvidence
                         )
                     }
                     intentBatchEngineNote = analysis.engineNote
