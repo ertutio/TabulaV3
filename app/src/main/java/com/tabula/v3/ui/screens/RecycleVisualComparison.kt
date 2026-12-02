@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -35,6 +36,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -115,7 +117,8 @@ internal fun RecycleVisualComparison(
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
         Column(
-            Modifier.fillMaxSize()
+            Modifier.heightIn(max = LocalConfiguration.current.screenHeightDp.dp)
+                .fillMaxSize()
                 .background(Color.Black)
                 .windowInsetsPadding(WindowInsets.safeDrawing)
         ) {
@@ -128,25 +131,6 @@ internal fun RecycleVisualComparison(
                     color = Color.White,
                     style = MaterialTheme.typography.titleMedium
                 )
-            }
-            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                val image = ready
-                val message = when {
-                    unavailableSource || unavailable -> "这张照片已无法比较"
-                    search?.checked == 0 && (search?.unreadable ?: 0) > 0 -> "无法读取待比较的图库照片"
-                    candidates?.isEmpty() == true -> "在已检查的图库照片中未找到可能的版本"
-                    else -> null
-                }
-                when {
-                    image != null -> PhotoComparisonImage(image, comparisonState, Modifier.fillMaxSize())
-                    message != null -> Text(
-                        message,
-                        Modifier.padding(horizontal = 24.dp),
-                        color = Color.White,
-                        textAlign = TextAlign.Center
-                    )
-                    else -> CircularProgressIndicator(color = Color.White)
-                }
             }
             search?.let { result ->
                 val skipped = if (result.unreadable > 0) " · ${result.unreadable} 张无法读取" else ""
@@ -200,6 +184,25 @@ internal fun RecycleVisualComparison(
                         enabled = index < candidates.orEmpty().size,
                         colors = colors
                     ) { Text("下一张") }
+                }
+            }
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                val image = ready
+                val message = when {
+                    unavailableSource || unavailable -> "这张照片已无法比较"
+                    search?.checked == 0 && (search?.unreadable ?: 0) > 0 -> "无法读取待比较的图库照片"
+                    candidates?.isEmpty() == true -> "在已检查的图库照片中未找到可能的版本"
+                    else -> null
+                }
+                when {
+                    image != null -> PhotoComparisonImage(image, comparisonState, Modifier.fillMaxSize())
+                    message != null -> Text(
+                        message,
+                        Modifier.padding(horizontal = 24.dp),
+                        color = Color.White,
+                        textAlign = TextAlign.Center
+                    )
+                    else -> CircularProgressIndicator(color = Color.White)
                 }
             }
         }

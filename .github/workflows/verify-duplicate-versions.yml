@@ -133,6 +133,8 @@ jobs:
             timeout 900s adb shell am instrument -w -r -e class com.tabula.v3.DuplicateHintPageDeviceTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-hint.txt 2>&1 || true
             cat device-results/instrumentation-hint.txt
             adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/recycle-visual-evidence device-results/visual-compare || true
+            # The reused system picker driver reads the light theme checkmark pixels.
+            adb shell cmd uimode night no
             adb shell pm clear com.tabula.v3.recyclebin.test
             adb shell content query --uri content://media/external/images/media --projection _id > device-results/media-before-narrowing.txt 2>&1
             grep -Fx 'No result found.' device-results/media-before-narrowing.txt
