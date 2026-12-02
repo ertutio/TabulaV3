@@ -26,6 +26,15 @@ import com.tabula.v3.BuildConfig
 object BurstCommitTestHook {
     private const val TAG = "BurstCommitHook"
 
+    internal const val UNDO_TRACE_TAG = "BurstUndoTrace"
+
+    @Volatile
+    internal var traceUndo = false
+
+    internal inline fun traceUndo(message: () -> String) {
+        if (BuildConfig.DEBUG && traceUndo) android.util.Log.i(UNDO_TRACE_TAG, message())
+    }
+
     @Volatile
     private var limit: Int? = null
 

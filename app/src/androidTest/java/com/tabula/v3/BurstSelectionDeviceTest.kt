@@ -21,7 +21,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TestName
 import org.junit.runner.RunWith
 import java.util.UUID
 
@@ -43,18 +45,30 @@ class BurstSelectionDeviceTest {
     private lateinit var prefs: AppPreferences
     private val inserted = mutableListOf<Uri>()
 
+    @get:Rule
+    val testName = TestName()
+
     @Before
     fun setUp() {
         prefs = AppPreferences(ctx)
         prefs.hasCompletedOnboarding = true
         prefs.hasAcknowledgedDisclaimer = true
         grantMedia()
+        BurstCommitTestHook.traceUndo = InstrumentationRegistry.getArguments().getString("traceBurstUndo") == "true"
+        BurstCommitTestHook.traceUndo { "test-start method=${testName.methodName}" }
     }
 
     @After
     fun cleanUp(): Unit = runBlocking {
-        inserted.forEach { runCatching { ctx.contentResolver.delete(it, null, null) } }
-        runCatching { RecycleBinManager.getInstance(ctx).clearRecycleBin() }
+        try {
+            inserted.forEach { runCatching { ctx.contentResolver.delete(it, null, null) } }
+            val cleanup = runCatching { RecycleBinManager.getInstance(ctx).clearRecycleBin() }
+            BurstCommitTestHook.traceUndo {
+                "test-cleanup method=${testName.methodName} fixtureUris=$inserted clearBin=${cleanup.isSuccess}"
+            }
+        } finally {
+            BurstCommitTestHook.traceUndo = false
+        }
     }
 
     private fun grantMedia() {
@@ -216,11 +230,18 @@ class BurstSelectionDeviceTest {
         val end = now() + timeout
         while (now() < end) {
             find(target)?.let { node ->
-                if (node.isClickable) node.performAction(
-                    android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK
-                ) else {
+                val clicked = if (node.isClickable) {
+                    node.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
+                } else {
                     val r = android.graphics.Rect(); node.getBoundsInScreen(r)
                     shell("input tap ${r.centerX()} ${r.centerY()}")
+                    null
+                }
+                if (target == "撤销整批" || target == "确认：回收 1 张" || target == "确认：回收 2 张") {
+                    BurstCommitTestHook.traceUndo {
+                        "test-tap target=$target accessibilityClick=$clicked " +
+                            "visible=${node.isVisibleToUser} enabled=${node.isEnabled}"
+                    }
                 }
                 android.os.SystemClock.sleep(700)
                 return
@@ -878,8 +899,13 @@ class BurstSelectionDeviceTest {
         }
         val x = cardBounds.centerX()
         val y = cardBounds.centerY()
+        BurstCommitTestHook.traceUndo {
+            "test-swipe method=${testName.methodName} bounds=$cardBounds " +
+                "fixtures=${keptFixtures.map { it.mediaIdentityKey() to it.displayName }}"
+        }
         shell("input swipe $x $y $x ${(y - cardBounds.height() / 2).coerceAtLeast(60)} 400")
         waitFor("单张：将移入回收站", timeout = 1600)
+        BurstCommitTestHook.traceUndo { "test-single-entry method=${testName.methodName}" }
         fun actionBounds(label: String): android.graphics.Rect {
             val node = requireNotNull(find(label)) { "找不到$label（屏幕：${screenTexts()}）" }
             return android.graphics.Rect().also(node::getBoundsInScreen).also {
@@ -935,6 +961,10 @@ class BurstSelectionDeviceTest {
         discard.forEach { tap(it.displayName) }
         waitForTextContaining("回收 2 张")
 
+        BurstCommitTestHook.traceUndo {
+            "test-first-submit fixtures=${mine.map { it.mediaIdentityKey() to it.uri }} " +
+                "before=$before expected=${discard.map { it.mediaIdentityKey() }}"
+        }
         BurstCommitTestHook.armPartialWrite(1)
         tap("确认：回收 2 张")
         waitForTextContaining("1 张未能移入回收站，可重试")
@@ -942,16 +972,19 @@ class BurstSelectionDeviceTest {
         val first = (afterFirst - before).single()
         assertTrue(first in discard.map { it.uri })
         val second = discard.single { it.uri != first }.uri
+        BurstCommitTestHook.traceUndo { "test-second-submit first=$first expected=$second afterFirst=$afterFirst" }
 
         tap("确认：回收 1 张", timeout = 2500)
         waitFor("回收站", timeout = 2500)
         assertEquals(before + first + second, bin.loadRecycleBin().map { it.uri }.toSet())
         // The partial-write detail identifies which of the two active receipts is shown.
         waitForTextContaining("1 张未能移入回收站，可重试", timeout = 1500)
+        BurstCommitTestHook.traceUndo { "test-first-undo expected=$first" }
         tap("撤销整批", timeout = 1500)
         waitForBinUris(bin, before + second)
 
         waitForTextContaining("已移入回收站 1 张", timeout = 2500)
+        BurstCommitTestHook.traceUndo { "test-second-undo expected=$second" }
         tap("撤销整批", timeout = 1500)
         waitForBinUris(bin, before)
     }
@@ -1009,7 +1042,9 @@ class BurstSelectionDeviceTest {
         while (now() < deadline && bin.loadRecycleBin().map { it.uri }.toSet() != expected) {
             android.os.SystemClock.sleep(100)
         }
-        assertEquals(expected, bin.loadRecycleBin().map { it.uri }.toSet())
+        val actual = bin.loadRecycleBin().map { it.uri }.toSet()
+        BurstCommitTestHook.traceUndo { "test-persisted method=${testName.methodName} expected=$expected actual=$actual" }
+        assertEquals(expected, actual)
     }
 
     private fun groupToSimilar(images: List<ImageFile>) =
