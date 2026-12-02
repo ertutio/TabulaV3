@@ -20,11 +20,18 @@ if [[ -n "$sdk" && -r "$sdk/emulator/source.properties" ]]; then
 fi
 printf 'Installed emulator package revision: %s\n' "${emulator_revision:-unknown}" > "$results/emulator-version.txt"
 adb version > "$results/adb-version.txt"
-adb install -r "$apk"
-adb install -r "$test_apk"
+adb shell cmd package list packages | tr -d "\r" > "$results/packages-before-install.txt"
+for package in com.tabula.v3.recyclebin.test com.tabula.v3.recyclebin.test.test com.tabula.fixturepublisher; do
+    if grep -Fx "package:$package" "$results/packages-before-install.txt"; then
+        echo "Expected a fresh emulator without $package" >&2
+        exit 1
+    fi
+done
+adb install "$apk"
+adb install "$test_apk"
 helper_apk=gallery-fixture-publisher/build/outputs/apk/debug/gallery-fixture-publisher-debug.apk
 sha256sum "$helper_apk" > "$results/publisher-apk-sha256.txt"
-adb install -r "$helper_apk"
+adb install "$helper_apk"
 adb logcat -c
 if [[ "${GALLERY_PREFLIGHT_ONLY:-0}" == 1 ]]; then
     python3 tools/measure-gallery-entry.py "$GALLERY_ROWS" "$GALLERY_ROUNDS" "$results" --preflight-only

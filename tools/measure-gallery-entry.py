@@ -251,8 +251,14 @@ def write_prefs(path):
 </map>""", encoding="utf-8")
 
 
-def reset_prefs(path):
-    assert shell("pm", "clear", PACKAGE) == "Success"
+def initialize_fresh_prefs(path, out):
+    assert not pid(), "freshly installed target must not be running"
+    # Never issue pm clear: asynchronous MediaProvider cleanup races fixture publication.
+    app_state = shell("run-as", PACKAGE, "sh", "-c",
+                      "for d in files shared_prefs databases; do if [ -d \"$d\" ]; then find \"$d\" -mindepth 1 -print; fi; done")
+    (out / "fresh-app-state.txt").write_text(app_state, encoding="utf-8")
+    assert not app_state, f"target private state is not empty: {app_state}"
+    assert not media_store(), "fresh emulator MediaStore must be empty before initialization"
     for permission in ("READ_MEDIA_IMAGES", "READ_MEDIA_VISUAL_USER_SELECTED"):
         shell("pm", "grant", PACKAGE, "android.permission." + permission)
     shell("run-as", PACKAGE, "mkdir", "-p", "shared_prefs")
@@ -378,7 +384,7 @@ def run_round(out, fixtures, archive, fixture_root, late, pref_file, row):
     b = next(name for name, entry in fixtures.items() if entry["source"] == SOURCE_B)
     sentinel = late["name"]
     row["step"] = "fixture-preflight"
-    reset_prefs(pref_file)
+    initialize_fresh_prefs(pref_file, out)
     inventory, row["fixturePreflight"] = seed_and_verify_preflight(out, fixtures, archive)
     row["step"] = "cold-launch"
     shell("input", "keyevent", "KEYCODE_HOME")
@@ -457,6 +463,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--preflight-only", action="store_true")
     args = parser.parse_args()
+    assert args.rounds == 1, "each round requires a fresh emulator; multi-round reuse is unsupported"
     out = args.output
     out.mkdir(parents=True, exist_ok=True)
     assert shell("getprop", "ro.kernel.qemu") == "1", "this measurement needs a fresh emulator"
@@ -492,7 +499,7 @@ def main():
         row = {"round": index, "baselineLibraryRows": args.size, "valid": False}
         try:
             if args.preflight_only:
-                reset_prefs(prefs)
+                initialize_fresh_prefs(prefs, folder)
                 row["step"] = "fixture-preflight"
                 _, row["fixturePreflight"] = seed_and_verify_preflight(folder, fixtures, archive)
             else:
