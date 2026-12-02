@@ -970,16 +970,16 @@ class BurstSelectionDeviceTest {
         val x = viewport.centerX()
         val y = viewport.centerY()
         shell("input swipe $x $y ${x - viewport.width() / 7} ${y + viewport.height() / 22} 450")
-        val panned = awaitComparisonMarker(viewport, firstColor) {
+        val panned = awaitComparisonMarker(viewport, firstColor, evidenceName = "burst-compare-first") {
             it.centerX() < zoomed.centerX() - viewport.width() / 12
         }
-        captureBatchUndoEvidence(ins, ctx, "burst-compare-first")
 
         tapComparisonControl("下一张", viewport)
         waitFor("2 / 2")
-        val next = awaitComparisonMarker(photoBounds(second), markers.getValue(second.uri))
+        val next = awaitComparisonMarker(
+            photoBounds(second), markers.getValue(second.uri), evidenceName = "burst-compare-next"
+        )
         assertMarkerAlignment(panned, next, viewport)
-        captureBatchUndoEvidence(ins, ctx, "burst-compare-next")
 
         tapComparisonControl("上一张", photoBounds(second))
         waitFor("1 / 2")
@@ -1051,9 +1051,11 @@ class BurstSelectionDeviceTest {
     private fun awaitComparisonMarker(
         viewport: Rect,
         color: Int,
+        evidenceName: String? = null,
         matches: (Rect) -> Boolean = { true }
     ): Rect {
         var last = Rect()
+        var previous: Rect? = null
         val deadline = now() + 8000
         while (now() < deadline) {
             val screen = requireNotNull(ins.uiAutomation.takeScreenshot())
@@ -1071,7 +1073,17 @@ class BurstSelectionDeviceTest {
                         ) last.union(viewport.left + x, viewport.top + y, viewport.left + x + 1, viewport.top + y + 1)
                     }
                 }
-                if (last.width() > 12 && last.height() > 12 && matches(last)) return last
+                if (last.width() > 12 && last.height() > 12 && matches(last)) {
+                    // A screenshot can lag the last input events. Confirm the settled position
+                    // on a separate frame, then keep that exact bitmap as the assertion evidence.
+                    if (previous?.let { markersAlign(it, last, tolerance = 3) } == true) {
+                        evidenceName?.let { saveBatchUndoEvidence(ctx, it, screen) }
+                        return last
+                    }
+                    previous = last
+                } else {
+                    previous = null
+                }
             } finally {
                 screen.recycle()
             }
@@ -1083,9 +1095,12 @@ class BurstSelectionDeviceTest {
     private fun assertMarkerAlignment(reference: Rect, actual: Rect, viewport: Rect) {
         val tolerance = maxOf(6, viewport.width() / 75)
         assertTrue("切换后标记的位置和大小应保持：$reference → $actual",
-            abs(reference.left - actual.left) <= tolerance && abs(reference.right - actual.right) <= tolerance &&
-            abs(reference.top - actual.top) <= tolerance && abs(reference.bottom - actual.bottom) <= tolerance)
+            markersAlign(reference, actual, tolerance))
     }
+
+    private fun markersAlign(reference: Rect, actual: Rect, tolerance: Int): Boolean =
+        abs(reference.left - actual.left) <= tolerance && abs(reference.right - actual.right) <= tolerance &&
+            abs(reference.top - actual.top) <= tolerance && abs(reference.bottom - actual.bottom) <= tolerance
 
     @Test
     fun deckBatchUndoLeavesSinglePhotoSwipeToCommit() = verifyOverlappingDeckUndo(undoBatch = true)
