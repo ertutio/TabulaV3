@@ -1,0 +1,93 @@
+name: Measure similar-group rebuild and hash reuse
+
+on:
+  push:
+    branches: [perf/similar-group-baseline]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: similar-group-baseline-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Install build SDK
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
+      - name: Build debug APK and instrumentation
+        run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Measure cold, warm, edited and restarted recommendation
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 3072M
+          disk-size: 8G
+          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
+          disable-animations: true
+          script: |
+            mkdir -p device-results
+            sha256sum app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk > device-results/apk-sha256.txt
+            adb shell getprop ro.build.fingerprint > device-results/build-fingerprint.txt
+            adb install app/build/outputs/apk/debug/app-debug.apk
+            adb install app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+            adb shell pm grant com.tabula.v3.recyclebin.test android.permission.READ_MEDIA_IMAGES
+            adb logcat -c
+            timeout 240s adb shell am instrument -w -r -e allowSyntheticMediaProbe true -e class 'com.tabula.v3.SimilarGroupBaselineDeviceTest#coldWarmAndEditedInput' com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/initial-instrumentation.txt 2>&1 || true
+            adb logcat -d -v threadtime -s SimilarGroupBaseline RecommendationEngine SimilarGroupDetector > device-results/initial-logcat.txt
+            cat device-results/initial-instrumentation.txt
+            grep -Fx 'OK (1 test)' device-results/initial-instrumentation.txt
+            adb shell am force-stop com.tabula.v3.recyclebin.test
+            adb logcat -c
+            timeout 240s adb shell am instrument -w -r -e allowSyntheticMediaProbe true -e class 'com.tabula.v3.SimilarGroupBaselineDeviceTest#restartedDeckUsesPersistedHashes' com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/restart-instrumentation.txt 2>&1 || true
+            adb logcat -d -v threadtime -s SimilarGroupBaseline RecommendationEngine SimilarGroupDetector DeckScreen > device-results/restart-logcat.txt
+            cat device-results/restart-instrumentation.txt
+            grep -Fx 'OK (1 test)' device-results/restart-instrumentation.txt
+      - name: Verify and summarize captured counters
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -h 'SimilarGroupBaseline: result stage=' device-results/{initial,restart}-logcat.txt | sed 's/.*SimilarGroupBaseline: //' > device-results/counters.txt
+          test "$(wc -l < device-results/counters.txt)" -eq 4
+          grep -Ex 'result stage=cold pid=[0-9]+ input=12 rebuilds=1 pairs=66 hashCandidates=12 hashHits=0 hashComputes=12 elapsedMs=[0-9]+' device-results/counters.txt
+          grep -Ex 'result stage=warm pid=[0-9]+ input=12 rebuilds=0 pairs=0 hashCandidates=0 hashHits=0 hashComputes=0 elapsedMs=[0-9]+' device-results/counters.txt
+          grep -Ex 'result stage=edited pid=[0-9]+ input=12 rebuilds=1 pairs=66 hashCandidates=12 hashHits=11 hashComputes=1 elapsedMs=[0-9]+' device-results/counters.txt
+          grep -Ex 'result stage=restart-deck pid=[0-9]+ input=12 rebuilds=1 pairs=66 hashCandidates=12 hashHits=12 hashComputes=0 elapsedMs=[0-9]+' device-results/counters.txt
+          readarray -t pids < <(sed -E 's/.*pid=([0-9]+) .*/\1/' device-results/counters.txt)
+          test "${pids[0]}" = "${pids[1]}"
+          test "${pids[0]}" = "${pids[2]}"
+          test "${pids[0]}" != "${pids[3]}"
+          {
+            echo '## Similar-group baseline, API 36 Pixel 6 emulator'
+            echo
+            echo '```text'
+            cat device-results/counters.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: similar-group-baseline-${{ github.sha }}
+          path: device-results/
+          if-no-files-found: warn
