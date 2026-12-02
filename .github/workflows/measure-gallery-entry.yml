@@ -7,6 +7,7 @@ on:
       - '.github/workflows/measure-gallery-entry.yml'
       - 'tools/measure-gallery-entry.py'
       - 'tools/run-gallery-entry-evidence.sh'
+      - 'app/src/androidTest/java/com/tabula/v3/GalleryEntryFixturePreflightTest.kt'
   workflow_dispatch:
     inputs:
       workload:
@@ -42,8 +43,8 @@ jobs:
           distribution: temurin
           java-version: '17'
           cache: gradle
-      - name: Build debug APK
-        run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:assembleDebug
+      - name: Build debug and fixture preflight APKs
+        run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Prepare image library and KVM
         run: |
           python3 -m pip install --disable-pip-version-check Pillow==10.4.0

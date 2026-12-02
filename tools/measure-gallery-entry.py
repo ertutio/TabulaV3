@@ -16,6 +16,8 @@ from PIL import Image, ImageDraw
 
 
 PACKAGE = "com.tabula.v3.recyclebin.test"
+PREFLIGHT_TEST = "com.tabula.v3.GalleryEntryFixturePreflightTest#captureProductionInventory"
+PREFLIGHT_REPORT = "gallery-entry-fixture-preflight.json"
 SOURCE_A, SOURCE_B, BULK = "TabulaBenchA", "TabulaBenchB", "TabulaBenchBulk"
 OBSERVATION_TIMEOUT_MS = 40_000
 COMMAND_TIMEOUT_S = 8
@@ -251,6 +253,47 @@ def reset_prefs(path):
                    input=path.read_bytes(), stdout=subprocess.DEVNULL, timeout=8, check=True)
 
 
+def verify_preflight(out, inventory):
+    shell_inventory = media_store()
+    (out / "shell-inventory-after-reset.json").write_text(
+        json.dumps(shell_inventory, indent=2), encoding="utf-8",
+    )
+    (out / "media-appops.txt").write_text(
+        shell("cmd", "appops", "get", PACKAGE, "READ_MEDIA_IMAGES"), encoding="utf-8",
+    )
+    status = shell(
+        "am", "instrument", "-w", "-r", "-e", "class", PREFLIGHT_TEST,
+        f"{PACKAGE}.test/androidx.test.runner.AndroidJUnitRunner", timeout=120,
+    )
+    (out / "fixture-preflight-instrumentation.txt").write_text(status, encoding="utf-8")
+    raw = adb("exec-out", "run-as", PACKAGE, "cat", f"files/{PREFLIGHT_REPORT}", raw=True)
+    (out / PREFLIGHT_REPORT).write_bytes(raw)
+    report = json.loads(raw)
+    assert shell_inventory == inventory, "shell MediaStore inventory changed after clearing application data"
+    assert (
+        "OK (1 test)" in status and "INSTRUMENTATION_STATUS_CODE: 0" in status
+        and "captureProductionInventory" in status
+    ), f"production-query preflight failed: {report.get('queryError', 'see instrumentation')}"
+    assert report["package"] == PACKAGE and report["processUid"] == report["appUid"], report
+    assert report["permission"] == "FULL", f"preflight media permission is {report['permission']}"
+    expected_rows = {}
+    for name, fixture in inventory.items():
+        volume, media_id = fixture["identity"].split("|")
+        expected_rows[name] = {
+            "name": name, "identity": fixture["identity"], "relativePath": fixture["relativePath"],
+            "uri": f"content://media/{volume}/images/media/{media_id}",
+        }
+    observed_rows = {item["name"]: item for item in report["rows"]}
+    mismatch = [name for name in expected_rows.keys() & observed_rows.keys()
+                if expected_rows[name] != observed_rows[name]]
+    assert len(observed_rows) == len(report["rows"]) and observed_rows == expected_rows, (
+        f"production query saw {len(report['rows'])}/{len(expected_rows)} rows. "
+        f"Missing names: {sorted(expected_rows.keys() - observed_rows.keys())[:10]}. "
+        f"Wrong identities or paths: {sorted(mismatch)[:10]}."
+    )
+    return {"shellRows": len(shell_inventory), "appRows": len(observed_rows), "permission": report["permission"]}
+
+
 def scan_file(source, name):
     path = f"/sdcard/Pictures/{source}/{name}"
     shell("am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", "file://" + path)
@@ -260,8 +303,10 @@ def run_round(out, fixtures, inventory, fixture_root, late, pref_file, row):
     a = next(name for name, entry in fixtures.items() if entry["source"] == SOURCE_A)
     b = next(name for name, entry in fixtures.items() if entry["source"] == SOURCE_B)
     sentinel = late["name"]
-    row["step"] = "cold-launch"
+    row["step"] = "fixture-preflight"
     reset_prefs(pref_file)
+    row["fixturePreflight"] = verify_preflight(out, inventory)
+    row["step"] = "cold-launch"
     shell("input", "keyevent", "KEYCODE_HOME")
     shell("am", "force-stop", PACKAGE)
     row["pidBeforeCold"] = pid()
