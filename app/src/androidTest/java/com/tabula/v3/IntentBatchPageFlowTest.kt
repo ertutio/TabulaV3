@@ -13,8 +13,11 @@ import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tabula.v3.data.cleanup.cleanupIdentityKey
+import com.tabula.v3.data.cleanup.StagedCleanupRules
+import com.tabula.v3.data.cleanup.StagedSourceKey
 import com.tabula.v3.data.intent.IntentAssistKeyStore
 import com.tabula.v3.data.intent.IntentCommitGuard
+import com.tabula.v3.data.intent.IntentRules
 import com.tabula.v3.data.intent.IntentTesseractFactory
 import com.tabula.v3.data.intent.IntentVerdictCache
 import com.tabula.v3.data.intent.OcrResult
@@ -328,6 +331,20 @@ class IntentBatchPageFlowTest {
 
     private fun screenHeightPx(): Int = ctx.resources.displayMetrics.heightPixels
 
+    private fun hasActionableIntentPhoto(fixtureNames: Set<String>): Boolean {
+        fun containsCandidate(node: AccessibilityNodeInfo, insideCheckbox: Boolean): Boolean {
+            val actionable = insideCheckbox || (
+                node.isVisibleToUser && node.isEnabled && node.isCheckable && node.isClickable &&
+                    node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
+                )
+            if (actionable && node.contentDescription?.toString() in fixtureNames) return true
+            return (0 until node.childCount).any { index ->
+                node.getChild(index)?.let { containsCandidate(it, actionable) } == true
+            }
+        }
+        return ins.uiAutomation.rootInActiveWindow?.let { containsCandidate(it, false) } == true
+    }
+
     /**
      * 点推荐列表里的缩略图，并**等到选中数真的变成 [expectedSelected]** 才返回。
      *
@@ -464,26 +481,24 @@ class IntentBatchPageFlowTest {
         )
     }
 
-    /** Enter via the enabled staged-cleanup row and verify the batch-only heading. */
-    private fun openIntentBatch() {
+    private fun awaitIntentBatchEntryBounds(): android.graphics.Rect {
         val deadline = now() + 30000
-        var semanticClickTried = false
         while (now() < deadline) {
-            if (screenTexts().any { it.contains("只排序，处理由你确认") }) return
             val target = find("按整理目的凑一批")
-            if (target?.isVisibleToUser != true || !target.isEnabled || !target.isClickable) {
-                android.os.SystemClock.sleep(250)
-                continue
-            }
-            val clicked = !semanticClickTried && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            semanticClickTried = true
-            if (!clicked) {
+            if (target?.isVisibleToUser == true && target.isEnabled && target.isClickable) {
                 val row = android.graphics.Rect().also(target::getBoundsInScreen)
-                if (!row.isEmpty) shell("input tap ${row.centerX()} ${row.centerY()}")
+                if (!row.isEmpty) return row
             }
-            android.os.SystemClock.sleep(1200)
+            android.os.SystemClock.sleep(50)
         }
-        error("没能进入凑一批页（屏幕：${screenTexts()}）")
+        error("暂存清理的凑一批入口不可用（屏幕：${screenTexts()}）")
+    }
+
+    /** Dispatch one tap because the batch can cover the staging row before its heading is visible. */
+    private fun openIntentBatch() {
+        val row = awaitIntentBatchEntryBounds()
+        shell("input tap ${row.centerX()} ${row.centerY()}")
+        waitForTextContaining("只排序，处理由你确认")
     }
 
     @Test
@@ -549,7 +564,7 @@ class IntentBatchPageFlowTest {
         prefs.stagedCleanupSourceKeys = setOf("external_primary|${oldPath.trimEnd('/').lowercase()}")
         val entered = java.util.concurrent.CountDownLatch(1)
         val release = java.util.concurrent.CountDownLatch(1)
-        val oldReturned = java.util.concurrent.atomic.AtomicBoolean(false)
+        val oldReturned = CountDownLatch(1)
         val calls = java.util.concurrent.atomic.AtomicInteger()
         val fake = object : com.tabula.v3.data.intent.TextRecognizer {
             override val isAvailable = true
@@ -558,7 +573,7 @@ class IntentBatchPageFlowTest {
                 if (calls.getAndIncrement() == 0) {
                     entered.countDown()
                     check(release.await(180, java.util.concurrent.TimeUnit.SECONDS))
-                    oldReturned.set(true)
+                    oldReturned.countDown()
                 }
                 return com.tabula.v3.data.intent.OcrResult.Empty
             }
@@ -623,16 +638,16 @@ class IntentBatchPageFlowTest {
             assertTrue("新来源必须被选中", prefs.stagedCleanupSourceKeys.any { it.contains("new-$fixture") })
             assertFalse("旧来源不得保留", prefs.stagedCleanupSourceKeys.any { it.contains("old-$fixture") })
             openIntentBatch()
-            waitForAnalysisSettled()
-            assertFalse("切换期间旧识别必须仍在等待", oldReturned.get())
+            assertEquals("旧识别返回前新批次必须等待读取识别器", 1, calls.get())
             release.countDown()
-            val returnedDeadline = now() + 10000
-            while (!oldReturned.get() && now() < returnedDeadline) android.os.SystemClock.sleep(50)
-            assertTrue("旧识别必须实际返回", oldReturned.get())
-            android.os.SystemClock.sleep(1500)
+            assertTrue("旧识别必须实际返回", oldReturned.await(10, TimeUnit.SECONDS))
+            waitForAnalysisSettled()
+            assertEquals("新来源必须实际识别一次", 2, calls.get())
             assertTrue("旧结果返回后新批次仍应完成", screenTexts().any { it.startsWith("候选 ") || it.contains("没有找到足够明确的候选") })
-            val oldKey = "intent_verdict_external_primary|${android.content.ContentUris.parseId(old)}"
-            assertFalse("旧来源的迟到结果不得写缓存", ctx.getSharedPreferences("tabula_intent_verdicts", android.content.Context.MODE_PRIVATE).contains(oldKey))
+            val oldKey = "external_primary|${android.content.ContentUris.parseId(old)}"
+            val newIdentity = "external_primary|${android.content.ContentUris.parseId(fresh)}"
+            val cache = IntentVerdictCache(ctx.getSharedPreferences("tabula_intent_verdicts", android.content.Context.MODE_PRIVATE))
+            assertEquals("仅新来源的判定可写入缓存（旧来源为 $oldKey）", setOf(newIdentity), cache.retainedIdentityKeys())
         } finally {
             release.countDown()
             com.tabula.v3.data.intent.IntentTesseractFactory.override(null)
@@ -644,7 +659,7 @@ class IntentBatchPageFlowTest {
         val fixture = UUID.randomUUID().toString().take(8)
         val path = "DCIM/Bench-$fixture/"
         val fixtureCount = 12
-        val fixtureNames = (1..fixtureCount).map { "bench-$fixture-$it.png" }
+        val fixtureNames = (1..fixtureCount).mapTo(mutableSetOf()) { "bench-$fixture-$it.png" }
         val images = fixtureNames.map { insertCouponScreenshot(it, path) }
         images.forEach { waitIndexed(it) }
         prefs.hasStagedCleanupSourceChoice = true
@@ -653,34 +668,40 @@ class IntentBatchPageFlowTest {
         openStagedCleanupCandidates(hasSelectedSource = true)
 
         for (pass in listOf("cold", "warm")) {
-            waitForTextContaining("按整理目的凑一批")
-            val target = checkNotNull(find("按整理目的凑一批"))
-            val bounds = android.graphics.Rect().also { target.getBoundsInScreen(it) }
-            assertTrue("凑一批入口必须可见", !bounds.isEmpty)
+            val bounds = awaitIntentBatchEntryBounds()
             val started = now()
             shell("input tap ${bounds.centerX()} ${bounds.centerY()}")
             val deadline = started + 180_000L
-            var readyRow: String? = null
-            var ocrStatus: String? = null
+            var firstReadyMs: Long? = null
             while (now() < deadline) {
-                ocrStatus = screenTexts().firstOrNull { it.startsWith("本地识别") }
-                if (ocrStatus != null) {
-                    readyRow = fixtureNames.firstOrNull { intentListThumbNodes(it).isNotEmpty() }
-                    if (readyRow != null) break
+                if (hasActionableIntentPhoto(fixtureNames)) {
+                    firstReadyMs = now() - started
+                    break
                 }
                 android.os.SystemClock.sleep(50)
             }
-            val firstReadyMs = now() - started
-            assertNotNull("凑一批必须显示可操作的结果", readyRow)
-            assertNotNull("必须显示实际的识别张数", ocrStatus)
-            val attempts = checkNotNull(Regex("本地识别 (\\d+) 张").find(ocrStatus!!)).groupValues[1].toInt()
-            val hits = Regex("复用缓存 (\\d+) 张").find(ocrStatus)?.groupValues?.get(1)?.toInt() ?: 0
-            assertEquals(fixtureCount, attempts + hits)
-            if (pass == "cold") assertEquals(0, hits) else assertTrue("暖轮必须复用缓存", hits > 0)
+            assertNotNull("凑一批必须显示可操作的复选框", firstReadyMs)
+            var ocrStatus: String? = null
+            var attempts = 0
+            var hits = 0
+            while (now() < deadline) {
+                ocrStatus = screenTexts().firstOrNull { it.startsWith("本地识别 ") }
+                attempts = ocrStatus?.let { Regex("本地识别 (\\d+) 张").find(it)?.groupValues?.get(1)?.toInt() } ?: 0
+                hits = ocrStatus?.let { Regex("复用缓存 (\\d+) 张").find(it)?.groupValues?.get(1)?.toInt() } ?: 0
+                if (attempts + hits == fixtureCount) break
+                android.os.SystemClock.sleep(50)
+            }
+            val completeMs = now() - started
+            assertEquals("必须等待全部 12 张处理完成", fixtureCount, attempts + hits)
+            if (pass == "cold") assertEquals(0, hits) else {
+                assertEquals("暖轮应复用同一批的全部缓存", fixtureCount, hits)
+                assertEquals(0, attempts)
+            }
             println("[ocr-ui-benchmark] " + org.json.JSONObject()
                 .put("cacheState", pass).put("candidateCount", fixtureCount)
                 .put("width", 720).put("height", 1280)
                 .put("textAssist", false).put("firstReadyMs", firstReadyMs)
+                .put("completeMs", completeMs)
                 .put("actionableRowVisible", true)
                 .put("ocrAttempts", attempts).put("cacheHits", hits).put("ocrStatus", ocrStatus))
             if (pass == "cold") {
@@ -863,6 +884,212 @@ class IntentBatchPageFlowTest {
     @Test
     fun scanAllSubmitFreezesSelectionAndUndoRestoresExactlyThoseItems() =
         verifyScanAllDuringLastRecognition(submit = true)
+
+    @Test
+    fun earlyFirstSegmentCanStopWithMixedCacheAndPreserveSelection() =
+        verifyEarlyFirstSegment(submit = false)
+
+    @Test
+    fun earlyFirstSegmentSubmitRechecksFrozenSelection() =
+        verifyEarlyFirstSegment(submit = true)
+
+    @Test
+    fun earlyPublicationEvictsOldestAtCacheCapacity() {
+        val fixture = UUID.randomUUID().toString().take(8)
+        val images = stageSegmentImages(fixture, count = 25)
+        val gallery = LocalImageRepository(ctx)
+        val ordered = StagedCleanupRules.select(
+            allImages = runBlocking { gallery.loadAllData().allImages },
+            sources = listOf(StagedSourceKey("external_primary", "dcim/segments-$fixture")),
+            nowMillis = System.currentTimeMillis()
+        ).allCandidateImages
+        assertEquals(25, ordered.size)
+        val cache = IntentVerdictCache(ctx.getSharedPreferences("tabula_intent_verdicts", android.content.Context.MODE_PRIVATE))
+        val verdict = IntentRules.classify(protectedOrder.lines, ordered.first().dateAdded, System.currentTimeMillis(), 0.95f)
+        val seeded = (0 until 1199).map { "seed-%04d".format(it) }
+        cache.writeBatch(seeded.map { IntentVerdictCache.Write(it, verdict, "seed") }, "seed", "assist-off")
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val calls = AtomicInteger()
+        IntentTesseractFactory.override(segmentRecognizer(fixture) {
+            if (calls.incrementAndGet() == 9) {
+                entered.countDown()
+                check(release.await(90, TimeUnit.SECONDS))
+            }
+            expiredCoupon
+        })
+        try {
+            startApp()
+            openStagedCleanupCandidates(hasSelectedSource = true)
+            openIntentBatch()
+            assertTrue("Ninth OCR must remain blocked", entered.await(30, TimeUnit.SECONDS))
+            waitForTextContaining("已检查 8 / 25 张")
+            val keys = cache.retainedIdentityKeys()
+            assertEquals(1200, keys.size)
+            assertTrue("Oldest seven entries should be evicted", seeded.take(7).none { it in keys })
+            assertTrue(seeded.drop(7).all { it in keys })
+            assertTrue(ordered.take(8).all { cleanupIdentityKey(it) in keys })
+            assertTrue(hasActionableIntentPhoto(images.keys))
+            captureScanAllEvidence(ins, ctx, "early-capacity")
+            release.countDown()
+            waitForTextContaining("继续扫描")
+            waitForTextContaining("已检查 24 / 25 张")
+            val retainedAtSegmentEnd = seeded.drop(23) + ordered.take(24).map(::cleanupIdentityKey)
+            assertEquals(retainedAtSegmentEnd.toSet(), cache.retainedIdentityKeys())
+        } finally {
+            release.countDown()
+            IntentTesseractFactory.override(null)
+        }
+    }
+
+    private fun verifyEarlyFirstSegment(submit: Boolean) {
+        val fixture = UUID.randomUUID().toString().take(8)
+        val images = stageSegmentImages(fixture, count = 35)
+        val cache = IntentVerdictCache(
+            ctx.getSharedPreferences("tabula_intent_verdicts", android.content.Context.MODE_PRIVATE)
+        )
+        val gallery = LocalImageRepository(ctx)
+        val ordered = StagedCleanupRules.select(
+            allImages = runBlocking { gallery.loadAllData().allImages },
+            sources = listOf(StagedSourceKey("external_primary", "dcim/segments-$fixture")),
+            nowMillis = System.currentTimeMillis()
+        ).allCandidateImages
+        assertEquals(35, ordered.size)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val returned = CountDownLatch(1)
+        val rebuildEntered = CountDownLatch(1)
+        val releaseRebuild = CountDownLatch(1)
+        val calls = AtomicInteger()
+        val recognizer = segmentRecognizer(fixture) {
+            when (calls.incrementAndGet()) {
+                1, 2 -> expiredCoupon
+                9 -> {
+                    entered.countDown()
+                    check(release.await(90, TimeUnit.SECONDS))
+                    returned.countDown()
+                    expiredCoupon
+                }
+                10 -> {
+                    if (submit) {
+                        rebuildEntered.countDown()
+                        check(releaseRebuild.await(90, TimeUnit.SECONDS))
+                    }
+                    protectedOrder
+                }
+                else -> protectedOrder
+            }
+        }
+        val seeded = ordered.first()
+        if (!submit) {
+            val now = System.currentTimeMillis()
+            val verdict = IntentRules.classify(protectedOrder.lines, seeded.dateAdded, now, 0.95f)
+            cache.write(
+                cleanupIdentityKey(seeded), verdict,
+                IntentVerdictCache.mediaFingerprint(seeded.volumeName, seeded.id, seeded.size, seeded.dateModified),
+                recognizer.engineId, "assist-off"
+            )
+        }
+        IntentTesseractFactory.override(recognizer)
+        val checked = if (submit) 8 else 9
+        val publishedKeys = ordered.take(checked).mapTo(mutableSetOf(), ::cleanupIdentityKey)
+        try {
+            startApp()
+            openStagedCleanupCandidates(hasSelectedSource = true)
+            openIntentBatch()
+            assertTrue("The ninth cache miss must still be running", entered.await(30, TimeUnit.SECONDS))
+            waitForTextContaining("已检查 $checked / 35 张")
+            waitForTextContaining("候选 2 张")
+            assertTrue(screenTexts().contains("停止"))
+            assertFalse(screenTexts().any { it == "继续扫描" || it == "继续扫完" })
+            assertEquals(publishedKeys, cache.retainedIdentityKeys())
+            val picks = ordered.drop(if (submit) 0 else 1).take(2)
+            assertTrue(tapIntentThumb(picks[0].displayName, expectedSelected = 1))
+            if (submit) {
+                assertTrue(tapIntentThumb(picks[1].displayName, expectedSelected = 2))
+                val retained = cleanupIdentityKey(picks[1])
+                prefs.retainStagedCleanupImages(listOf(retained))
+                try {
+                    assertTrue("The early selection can be submitted during OCR", clickSubmit())
+                    val bin = RecycleBinManager.getInstance(ctx)
+                    assertEquals(setOf(picks[0].mediaIdentityKey()),
+                        runBlocking { bin.loadRecycleBin().map { it.mediaIdentityKey() }.toSet() })
+                    waitForTextContaining("已移入回收站 1 张")
+                    assertEquals(publishedKeys, cache.retainedIdentityKeys())
+                    captureScanAllEvidence(ins, ctx, "early-first-segment-submit")
+                    release.countDown()
+                    assertTrue(returned.await(10, TimeUnit.SECONDS))
+                    assertTrue("The post-submit rebuild is held before it can write its own verdicts",
+                        rebuildEntered.await(30, TimeUnit.SECONDS))
+                    ins.waitForIdleSync()
+                    assertEquals(publishedKeys, cache.retainedIdentityKeys())
+                    assertEquals(setOf(picks[0].mediaIdentityKey()),
+                        runBlocking { bin.loadRecycleBin().map { it.mediaIdentityKey() }.toSet() })
+                    assertTrue(screenTexts().any { it.contains("已移入回收站 1 张") })
+                } finally {
+                    prefs.releaseStagedCleanupRetention(listOf(retained))
+                }
+            } else {
+                waitForTextContaining("复用缓存 1 张")
+                tap("停止")
+                waitForTextContaining("已停止检查")
+                release.countDown()
+                assertTrue(returned.await(10, TimeUnit.SECONDS))
+                ins.waitForIdleSync()
+                waitForTextContaining("已检查 9 / 35 张")
+                assertEquals(publishedKeys, cache.retainedIdentityKeys())
+                assertTrue(waitForSelectedCount(1))
+                captureScanAllEvidence(ins, ctx, "early-first-segment-stopped")
+                tap("继续扫描")
+                waitForTextContaining("继续扫完")
+                waitForTextContaining("已检查 25 / 35 张")
+                assertEquals("Resume spends only the 16 tries left in the first segment", 25, calls.get())
+                assertTrue(waitForSelectedCount(1))
+                assertEquals(25, cache.size())
+            }
+        } finally {
+            release.countDown()
+            releaseRebuild.countDown()
+            IntentTesseractFactory.override(null)
+        }
+    }
+
+    @Test
+    fun earlyFirstSegmentKeepsScanningWhenFirstEightAreProtected() {
+        val fixture = UUID.randomUUID().toString().take(8)
+        val images = stageSegmentImages(fixture, count = 30)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val calls = AtomicInteger()
+        IntentTesseractFactory.override(segmentRecognizer(fixture) {
+            when (calls.incrementAndGet()) {
+                9 -> {
+                    entered.countDown()
+                    check(release.await(90, TimeUnit.SECONDS))
+                    protectedOrder
+                }
+                24 -> expiredCoupon
+                else -> protectedOrder
+            }
+        })
+        try {
+            startApp()
+            openStagedCleanupCandidates(hasSelectedSource = true)
+            openIntentBatch()
+            assertTrue(entered.await(30, TimeUnit.SECONDS))
+            waitForTextContaining("停止")
+            assertTrue(images.keys.none { intentListThumbNodes(it).isNotEmpty() })
+            assertFalse(screenTexts().any { it == "继续扫描" || it == "继续扫完" })
+            release.countDown()
+            waitForTextContaining("继续扫完")
+            waitForTextContaining("已检查 24 / 30 张")
+            assertEquals(24, calls.get())
+            assertEquals(1, images.keys.count { intentListThumbNodes(it).isNotEmpty() })
+        } finally {
+            release.countDown()
+            IntentTesseractFactory.override(null)
+        }
+    }
 
     private fun verifyScanAllDuringLastRecognition(submit: Boolean) {
         val fixture = UUID.randomUUID().toString().take(8)

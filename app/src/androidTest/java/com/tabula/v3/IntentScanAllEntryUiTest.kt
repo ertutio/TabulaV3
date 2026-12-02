@@ -42,7 +42,28 @@ class IntentScanAllEntryUiTest {
         }
     }
 
-    private fun readClassifications(names: Set<String>): Map<String, String> {
+    @Test
+    fun comparesFirstPublicationOn96FixturesInBothOrders() {
+        try {
+            benchmark.compareFirstPublication(
+                configure = { candidate, decisionTime ->
+                    IntentTesseractFactory.shutdown()
+                    MainActivity.intentEarlyPublicationForBenchmark = candidate
+                    MainActivity.intentDecisionTimeForBenchmark = decisionTime
+                },
+                readResult = { sample, names, decisionTime ->
+                    captureScanAllEvidence(instrumentation, context, "$sample-complete")
+                    readClassifications(names, decisionTime)
+                }
+            )
+        } finally {
+            IntentTesseractFactory.shutdown()
+            MainActivity.intentEarlyPublicationForBenchmark = null
+            MainActivity.intentDecisionTimeForBenchmark = null
+        }
+    }
+
+    private fun readClassifications(names: Set<String>, nowMillis: Long = System.currentTimeMillis()): Map<String, String> {
         val images = runBlocking { LocalImageRepository(context).loadAllData().allImages }
             .filter { it.displayName in names }
         check(images.size == names.size && images.mapTo(mutableSetOf()) { it.displayName } == names)
@@ -54,7 +75,7 @@ class IntentScanAllEntryUiTest {
             val fingerprint = IntentVerdictCache.mediaFingerprint(
                 image.volumeName, image.id, image.size, image.dateModified
             )
-            val verdict = checkNotNull(cache.read(cleanupIdentityKey(image), fingerprint, engine, "assist-off")) {
+            val verdict = checkNotNull(cache.read(cleanupIdentityKey(image), fingerprint, engine, "assist-off", nowMillis)) {
                 "Missing verdict for ${image.displayName}"
             }
             image.displayName to "${verdict.category.name}|${verdict.recommendation.name}|${verdict.expiry.name}"

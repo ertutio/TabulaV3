@@ -293,7 +293,11 @@ fun IntentBatchContent(
             )
         }
         if (hasPublishedResult) {
-            val progress = analysisProgress as? IntentBatchProgress.Checking
+            val liveChecked = when (analysisProgress) {
+                is IntentBatchProgress.Checking -> analysisProgress.checked
+                is IntentBatchProgress.OrganizingChecked -> analysisProgress.checked
+                else -> checkedCount
+            }
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -302,14 +306,14 @@ fun IntentBatchContent(
                 Column(Modifier.weight(1f)) {
                     Text(
                         if (remaining == 0) "全部检查完成" else
-                            "已检查 ${progress?.checked ?: checkedCount} / $totalCount 张",
+                            "已检查 $liveChecked / $totalCount 张",
                         color = textColor, fontSize = 13.sp
                     )
                     if (remaining != null && remaining > 0) {
-                        val unscanned = totalCount - (progress?.checked ?: checkedCount)
+                        val unscanned = totalCount - liveChecked
                         val scanNote = when {
                             analysisProgress == IntentBatchProgress.Stopped -> "已停止检查 · 剩余 $remaining 张"
-                            analysisProgress == IntentBatchProgress.Organizing -> "正在整理结果"
+                            analysisProgress is IntentBatchProgress.OrganizingChecked -> "正在整理结果"
                             else -> "剩余 $unscanned 张"
                         }
                         Text(scanNote, color = secondary, fontSize = 12.sp)
@@ -558,7 +562,7 @@ private fun ColumnScope.IntentBatchSettlePlaceholder(
             title = when (val progress = state.progress) {
                 IntentBatchProgress.Preparing -> "正在准备"
                 is IntentBatchProgress.Checking -> "已检查 ${progress.checked} / ${progress.total} 张"
-                IntentBatchProgress.Organizing -> "正在整理结果"
+                IntentBatchProgress.Organizing, is IntentBatchProgress.OrganizingChecked -> "正在整理结果"
                 IntentBatchProgress.Stopped -> error("停止状态不能渲染为加载中")
             }
             detail = "只在本机识别，不上传照片"

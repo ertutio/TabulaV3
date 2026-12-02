@@ -15,6 +15,7 @@ sealed interface IntentBatchProgress {
     data object Preparing : IntentBatchProgress
     data class Checking(val checked: Int, val total: Int) : IntentBatchProgress
     data object Organizing : IntentBatchProgress
+    data class OrganizingChecked(val checked: Int) : IntentBatchProgress
     data object Stopped : IntentBatchProgress
 }
 
@@ -103,6 +104,9 @@ class IntentBatchAnalyzer(
         maxOcrAttempts: Int? = null,
         previouslyChecked: List<IntentCandidate> = emptyList(),
         cacheReader: ((String, String, String, String, Long) -> IntentVerdict?)? = null,
+        publishAfterOcrAttempts: Int? = null,
+        onPartialResult: (suspend (Analysis, commit: (() -> Unit) -> Boolean) -> Boolean)? = null,
+        onCompleteResult: (suspend (Analysis, commit: (() -> Unit) -> Boolean) -> Boolean)? = null,
         onProgress: (suspend (IntentBatchProgress) -> Unit)? = null
     ): Analysis = withContext(Dispatchers.Default) {
         val startedAt = System.currentTimeMillis()
@@ -110,6 +114,8 @@ class IntentBatchAnalyzer(
         val assistTag = if (assistEnabled) "$assistCachePrefix-on" else "$assistCachePrefix-off"
 
         require(maxOcrAttempts == null || (maxOcrAttempts > 0 && !assistEnabled))
+        require(publishAfterOcrAttempts == null ||
+            (onPartialResult != null && maxOcrAttempts != null && publishAfterOcrAttempts in 1 until maxOcrAttempts))
         require(previouslyChecked.size <= images.size)
         val readCache = cacheReader ?: cache::read
         val inputs = mutableListOf<IntentCandidateInput>()
@@ -118,6 +124,70 @@ class IntentBatchAnalyzer(
         var ocrCount = 0
         var assistCount = 0
         val timings = onTimings?.let { Timings() }
+        var classifiedPrefix = emptyList<IntentBatchBuilder.Classified>()
+
+        fun classify(fromIndex: Int) = IntentBatchBuilder.classifyAll(
+            candidates = inputs.subList(fromIndex, inputs.size),
+            nowMillis = nowMillis,
+            timeZone = timeZone,
+            retainedIdentityKeys = retainedIdentityKeys
+        )
+
+        fun result(refined: List<IntentBatchBuilder.Classified>): Analysis {
+            val checked = previouslyChecked + refined.map { it.toCandidate() }
+            return Analysis(
+                batch = IntentBatchBuilder.assembleCandidates(checked, batchLimit),
+                engineAvailable = true,
+                engineNote = null,
+                usedCacheCount = cachedCount,
+                ocrAttemptCount = ocrCount,
+                assistRequestCount = assistCount,
+                elapsedMillis = System.currentTimeMillis() - startedAt,
+                checkedCandidates = checked
+            )
+        }
+
+        val analysisContext = currentCoroutineContext()
+        suspend fun publishResult(
+            analysis: Analysis,
+            refined: List<IntentBatchBuilder.Classified>,
+            publish: (suspend (Analysis, commit: (() -> Unit) -> Boolean) -> Boolean)?
+        ) {
+            // Refinement preserves input order. Assembly truncates some rows for display.
+            val writes = refined.mapIndexedNotNull { index, item ->
+                cacheableFingerprints[index]?.let { fingerprint ->
+                    IntentVerdictCache.Write(IntentBatchBuilder.cleanupIdentity(item.input.image), item.verdict, fingerprint)
+                }
+            }
+            while (batchGeneration() == startedGeneration) {
+                analysisContext.ensureActive()
+                val prepareStart = System.nanoTime()
+                val prepared = writes.takeIf { it.isNotEmpty() }?.let {
+                    cache.prepareWriteBatch(it, recognizer.engineId, assistTag)
+                }
+                if (prepared != null) timings?.let { it.cacheWriteNanos += System.nanoTime() - prepareStart }
+                // MainActivity advances the generation under this same lock. Only apply and
+                // publish run in that critical section, without a suspension between them.
+                val commit: (() -> Unit) -> Boolean = { publishCheckpoint ->
+                    synchronized(cache) {
+                        analysisContext.ensureActive()
+                        if (batchGeneration() != startedGeneration) {
+                            false
+                        } else {
+                            val applyStart = System.nanoTime()
+                            val applied = prepared == null || cache.applyPreparedWrite(prepared) {
+                                analysisContext.ensureActive()
+                            }
+                            if (prepared != null) timings?.let { it.cacheWriteNanos += System.nanoTime() - applyStart }
+                            if (applied) publishCheckpoint()
+                            applied
+                        }
+                    }
+                }
+                if (publish?.invoke(analysis, commit) ?: commit {}) return
+                // A concurrent cache writer changed the snapshot. Retry preparation on Default.
+            }
+        }
 
         fun staleAnalysis() = Analysis(
             batch = IntentBatch(emptyList(), emptyList(), emptyList(), emptyList(), batchLimit),
@@ -215,63 +285,43 @@ class IntentBatchAnalyzer(
                 ocrConfidence = confidence
             )
             publishChecked(index + 1)
+            if (ocrCount == publishAfterOcrAttempts && index + 1 < images.size) {
+                ensureActive()
+                if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
+                classifiedPrefix = classify(fromIndex = 0)
+                if (classifiedPrefix.any { it.verdict.recommendation.isCleanable }) {
+                    val partial = result(classifiedPrefix)
+                    publishResult(partial, classifiedPrefix, onPartialResult)
+                }
+            }
         }
 
         ensureActive()
         if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
-        onProgress?.invoke(IntentBatchProgress.Organizing)
-        val classified = IntentBatchBuilder.classifyAll(
-            candidates = inputs,
-            nowMillis = nowMillis,
-            timeZone = timeZone,
-            retainedIdentityKeys = retainedIdentityKeys
+        onProgress?.invoke(
+            if (onCompleteResult == null) IntentBatchProgress.Organizing
+            else IntentBatchProgress.OrganizingChecked(previouslyChecked.size + inputs.size)
         )
+        val classified = classifiedPrefix + classify(fromIndex = classifiedPrefix.size)
         val countingAssist = if (assistEnabled) {
             CountingAssist(textAssist!!) { assistCount++ }
         } else {
             null
         }
         val refined = IntentBatchBuilder.refineWithAssist(classified, countingAssist)
-        val checkedCandidates = previouslyChecked + refined.map { it.toCandidate() }
-        val batch = IntentBatchBuilder.assembleCandidates(checkedCandidates, batchLimit)
-        val elapsed = System.currentTimeMillis() - startedAt
+        val analysis = result(refined)
 
         // 代际已变（用户换批/关开关/离开页面）：本次结果整体作废，
         // 既不写缓存也不交给界面。
         ensureActive()
         if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
 
-        val cacheWriteStart = timings?.takeIf { cacheableFingerprints.isNotEmpty() }
-            ?.let { System.nanoTime() }
-        // Refinement preserves input order. Assembly truncates some rows for display.
-        val writes = refined.mapIndexedNotNull { index, item ->
-            cacheableFingerprints[index]?.let { fingerprint ->
-                IntentVerdictCache.Write(IntentBatchBuilder.cleanupIdentity(item.input.image), item.verdict, fingerprint)
-            }
-        }
-        if (writes.isNotEmpty()) {
-            // MainActivity advances the generation under this same lock.
-            synchronized(cache) {
-                ensureActive()
-                if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
-                cache.writeBatch(writes, recognizer.engineId, assistTag) { ensureActive() }
-            }
-            if (timings != null && cacheWriteStart != null) {
-                timings.cacheWriteNanos = System.nanoTime() - cacheWriteStart
-            }
-        }
+        // Write the whole uninterrupted segment in scan order, including any early prefix.
+        publishResult(analysis, refined, onCompleteResult)
+        if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
 
         if (timings != null) onTimings?.invoke(timings.finish())
-        Analysis(
-            batch = batch,
-            engineAvailable = true,
-            engineNote = null,
-            usedCacheCount = cachedCount,
-            ocrAttemptCount = ocrCount,
-            assistRequestCount = assistCount,
-            elapsedMillis = elapsed,
-            checkedCandidates = checkedCandidates
-        )
+        analysis
     }
 
     /** 撤回权限 / 文件已删除时让该张的缓存立刻失效。 */

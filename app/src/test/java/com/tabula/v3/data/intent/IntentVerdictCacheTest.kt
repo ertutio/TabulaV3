@@ -370,6 +370,50 @@ class IntentVerdictCacheTest {
         assertNull(small.read("new", "new-fp", "engine-v1", "assist-off"))
     }
 
+    @Test
+    fun preparedEvictionIsRecomputedAfterAnotherCacheInstanceWrites() {
+        val original = IntentVerdictCache(prefs, maxEntries = 2)
+        val concurrent = IntentVerdictCache(prefs, maxEntries = 2)
+        val writes = listOf(IntentVerdictCache.Write("incoming", verdict, "incoming-fp"))
+        original.write("a-old", verdict, "old-fp", "engine-v1", "assist-off")
+        val prepared = original.prepareWriteBatch(writes, "engine-v1", "assist-off")
+
+        concurrent.write("b-concurrent", verdict, "concurrent-fp", "engine-v1", "assist-off")
+        assertFalse(original.applyPreparedWrite(prepared))
+        assertEquals(setOf("a-old", "b-concurrent"), original.retainedIdentityKeys())
+
+        val refreshed = original.prepareWriteBatch(writes, "engine-v1", "assist-off")
+        assertTrue(original.applyPreparedWrite(refreshed))
+        assertEquals(setOf("b-concurrent", "incoming"), concurrent.retainedIdentityKeys())
+    }
+
+    @Test
+    fun supersededPreparedCheckpointCannotEvictOrPublish() = runBlocking {
+        val small = IntentVerdictCache(prefs, maxEntries = 1)
+        small.write("old", verdict, "old-fp", "engine-v1", "assist-off")
+        val generation = AtomicInteger()
+        val analyzer = IntentBatchAnalyzer(context, TestRecognizer { expiredCoupon }, small, batchGeneration = generation::get)
+        var publicationReached = false
+        var published = false
+
+        val result = analyzer.analyze(
+            listOf(photo(1)),
+            batchLimit = 10,
+            nowMillis = now,
+            timeZone = utc,
+            onCompleteResult = { _, commit ->
+                publicationReached = true
+                synchronized(small) { generation.incrementAndGet() }
+                commit { published = true }
+            }
+        )
+
+        assertTrue(publicationReached)
+        assertTrue(result.stale)
+        assertFalse(published)
+        assertEquals(setOf("old"), small.retainedIdentityKeys())
+    }
+
     private fun photo(id: Long, savedAtMillis: Long = now - 10L * 86_400_000L): ImageFile {
         val file = File(context.cacheDir, "intent-cache-$id.png")
         file.writeBytes(imageBytes)

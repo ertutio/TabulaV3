@@ -1,6 +1,11 @@
 package com.tabula.v3.data.intent
 
 import android.content.SharedPreferences
+import android.os.Looper
+import android.util.Log
+import com.tabula.v3.BuildConfig
+import java.util.WeakHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 分类结果缓存。
@@ -21,11 +26,18 @@ class IntentVerdictCache(
     private val prefs: SharedPreferences,
     internal val maxEntries: Int = MAX_ENTRIES
 ) {
+    private val revision = synchronized(revisions) { revisions.getOrPut(prefs) { AtomicLong() } }
 
     internal data class Write(
         val identityKey: String,
         val verdict: IntentVerdict,
         val mediaFingerprint: String
+    )
+
+    internal class PreparedWrite(
+        internal val revision: Long,
+        internal val editor: SharedPreferences.Editor,
+        internal val counts: String
     )
 
     /** 一条缓存记录。字段刻意最小化。 */
@@ -56,9 +68,10 @@ class IntentVerdictCache(
         prefs.getString(keyOf(identityKey), null), mediaFingerprint, engineId, assistTag, nowMillis
     )
 
-    // Preserve the same cache inputs across segments even when a segment write evicts later hits.
+    // Capture on the analyzer's first background read, then keep the inputs across segments
+    // even when a segment write evicts later hits.
     internal fun snapshotReader(): (String, String, String, String, Long) -> IntentVerdict? {
-        val entries = prefs.all
+        val entries by lazy { prefs.all }
         return { identityKey, fingerprint, engineId, assistTag, nowMillis ->
             readEntry(entries[keyOf(identityKey)] as? String, fingerprint, engineId, assistTag, nowMillis)
         }
@@ -105,15 +118,25 @@ class IntentVerdictCache(
         engineId: String,
         assistTag: String,
         beforeApply: () -> Unit = {}
-    ) = synchronized(prefs) {
-        if (writes.isEmpty()) return@synchronized
+    ) {
+        if (writes.isEmpty()) return
+        while (!applyPreparedWrite(prepareWriteBatch(writes, engineId, assistTag), beforeApply)) {
+            // Another cache writer changed the eviction order. Prepare again from its new snapshot.
+        }
+    }
+
+    internal fun prepareWriteBatch(writes: List<Write>, engineId: String, assistTag: String): PreparedWrite {
+        val started = System.nanoTime()
+        // Read the revision before copying the preferences. If a writer starts during the copy,
+        // applyPreparedWrite will observe its new revision under the same lock as that writer.
+        val expectedRevision = revision.get()
+        val all = prefs.all
         val pending = LinkedHashMap<String, Write>()
         writes.forEach { write ->
             val key = keyOf(write.identityKey)
             pending.remove(key)
             pending[key] = write
         }
-        val all = prefs.all
         val olderKeys = all.keys.filter { it.startsWith(KEY_PREFIX) && it !in pending }
         val surplus = olderKeys.size + pending.size - maxEntries
         val evicted = if (surplus > 0) {
@@ -147,13 +170,37 @@ class IntentVerdictCache(
             )
             editor.putString(key, encode(entry, writtenAt))
         }
-        beforeApply()
-        editor.apply()
+        val counts = if (BuildConfig.DEBUG) {
+            " existing=${all.size} incoming=${pending.size} evicted=${evicted.size}"
+        } else ""
+        if (BuildConfig.DEBUG) logWritePhase("prepare", started, counts)
+        return PreparedWrite(expectedRevision, editor, counts)
+    }
+
+    internal fun applyPreparedWrite(prepared: PreparedWrite, beforeApply: () -> Unit = {}): Boolean =
+        synchronized(prefs) {
+            if (revision.get() != prepared.revision) return@synchronized false
+            beforeApply()
+            val started = System.nanoTime()
+            prepared.editor.apply()
+            revision.incrementAndGet()
+            if (BuildConfig.DEBUG) logWritePhase("apply", started, prepared.counts)
+            true
+        }
+
+    private fun logWritePhase(phase: String, started: Long, counts: String = "") {
+        Log.i(
+            "IntentBatchCache",
+            "$phase thread=${Thread.currentThread().name} main=${Looper.myLooper() == Looper.getMainLooper()}" +
+                "$counts elapsedUs=${(System.nanoTime() - started) / 1_000}"
+        )
     }
 
     /** 移除陈旧条目（例如权限被撤回、目录已不可访问）。下次读取返回 null。 */
     fun invalidate(identityKey: String) = synchronized(prefs) {
         prefs.edit().remove(keyOf(identityKey)).apply()
+        revision.incrementAndGet()
+        Unit
     }
 
     /** 全量清空（换 OCR 引擎、用户主动清除分析结果时用）。 */
@@ -161,6 +208,8 @@ class IntentVerdictCache(
         val editor = prefs.edit()
         prefs.all.keys.filter { it.startsWith(KEY_PREFIX) }.forEach { editor.remove(it) }
         editor.apply()
+        revision.incrementAndGet()
+        Unit
     }
 
     /** 当前缓存条目数（测试与设置页展示用）。 */
@@ -223,6 +272,7 @@ class IntentVerdictCache(
     }
 
     companion object {
+        private val revisions = WeakHashMap<SharedPreferences, AtomicLong>()
         private const val KEY_PREFIX = "intent_verdict_"
         private const val SEP = "\u0001"
         /** 上限：只保留最近若干张的判定，避免把偏好文件撑大。 */

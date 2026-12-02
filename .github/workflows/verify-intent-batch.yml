@@ -299,13 +299,15 @@ jobs:
             grep -F '[ocr-benchmark] ' device-results/stdout.txt > device-results/ocr-benchmark.txt
             test "$(wc -l < device-results/ocr-benchmark.txt)" -eq 7
             # 页面链路：入口在暂存清理页、辅助默认关闭、订单截图不进推荐、回收站复用、Key 落盘
+            adb logcat -G 16M || true
             adb logcat -c || true
-            timeout 1500s adb shell am instrument -w -r -e class com.tabula.v3.IntentBatchPageFlowTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-page.txt 2>&1 || true
+            timeout 1500s adb shell am instrument -w -r -e captureBatchUndo true -e class com.tabula.v3.IntentBatchPageFlowTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-page.txt 2>&1 || true
             cat device-results/instrumentation-page.txt
-            adb logcat -d -s System.out > device-results/stdout-page.txt || true
-            grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-page.txt > device-results/summary-page.txt || true
+            adb logcat -d -s System.out IntentBatchCache SubmitUndoBenchmark > device-results/stdout-page.txt || true
+            grep -E 'INSTRUMENTATION_STATUS: test=|INSTRUMENTATION_STATUS_CODE:|OK \(|FAILURES' device-results/instrumentation-page.txt > device-results/summary-page.txt || true
             cat device-results/summary-page.txt
-            # 14 条：三段扫描期间的后台恢复、分段检查、上一段结果在继续检查时的可见性，以及实际入口的冷暖用时、进度、停止与迟到返回，以及入口、辅助默认关闭、订单截图不进推荐、
+            adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/batch-undo-evidence device-results/regular-page-ui || true
+            # 26 条：三段扫描期间的后台恢复、分段检查、上一段结果在继续检查时的可见性，以及实际入口的冷暖用时、进度、停止与迟到返回，以及入口、辅助默认关闭、订单截图不进推荐、
             # 真实交互提交→回收站→大图浮层恢复、三种「世界变了」不得提交、
             # 授权不随批次重建存活、Key 落盘
             #
@@ -318,7 +320,11 @@ jobs:
             # 现在定位改为「只取有可点祖先的列表行缩略图」，并轮询等到
             # 「已选 N 张」真的更新（a11y 快照比状态慢一拍），本机复跑
             # `OK (1 test)` 全链路通过。断言恢复为精确匹配。
-            grep -Fx 'OK (21 tests)' device-results/instrumentation-page.txt
+            grep -Fx 'OK (26 tests)' device-results/instrumentation-page.txt
+            grep -E 'IntentBatchCache.*prepare thread=.* main=false existing=1199 incoming=8 evicted=7 elapsedUs=[0-9]+' device-results/stdout-page.txt
+            grep -E 'IntentBatchCache.*apply thread=main main=true existing=1199 incoming=8 evicted=7 elapsedUs=[0-9]+' device-results/stdout-page.txt
+            grep -E 'IntentBatchCache.*prepare thread=.* main=false existing=1200 incoming=24 evicted=16 elapsedUs=[0-9]+' device-results/stdout-page.txt
+            grep -E 'IntentBatchCache.*apply thread=main main=true existing=1200 incoming=24 evicted=16 elapsedUs=[0-9]+' device-results/stdout-page.txt
             grep -F '[ocr-ui-benchmark] ' device-results/stdout-page.txt > device-results/ocr-ui-benchmark.txt
             test "$(wc -l < device-results/ocr-ui-benchmark.txt)" -eq 2
             # #105 大批量 OCR 基线（96 张夹具 + 410 张容量边界）：只在显式开启时跑。
@@ -362,21 +368,40 @@ jobs:
             adb shell wm size > device-results/display.txt
             adb shell wm density >> device-results/display.txt
             adb logcat -c
-            timeout 1500s adb shell am instrument -w -r -e captureBatchUndo true -e class com.tabula.v3.IntentBatchPageFlowTest#scanAllCanContinueWithoutInitialCandidates,com.tabula.v3.IntentBatchPageFlowTest#scanAllCanStopDuringLateRecognitionAndPreservesLiveSelection,com.tabula.v3.IntentBatchPageFlowTest#scanAllBackgroundResumeRequiresExplicitContinue,com.tabula.v3.IntentBatchPageFlowTest#scanAllSubmitFreezesSelectionAndUndoRestoresExactlyThoseItems,com.tabula.v3.IntentBatchPageFlowTest#assistResultReturnsToLocalTierAfterBackgroundResume,com.tabula.v3.IntentBatchPageFlowTest#backgroundResumeDuringThirdSegmentPreservesPublishedResults,com.tabula.v3.IntentBatchPageFlowTest#changedSecondSegmentSelectionIsNotRestoredAcrossBackgrounds com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-page.txt 2>&1 || true
-            cat device-results/instrumentation-page.txt
-            adb logcat -d > device-results/logcat-page.txt
+            timeout 1500s adb shell am instrument -w -r -e captureBatchUndo true -e class com.tabula.v3.IntentBatchPageFlowTest#scanAllCanContinueWithoutInitialCandidates,com.tabula.v3.IntentBatchPageFlowTest#scanAllCanStopDuringLateRecognitionAndPreservesLiveSelection,com.tabula.v3.IntentBatchPageFlowTest#scanAllBackgroundResumeRequiresExplicitContinue,com.tabula.v3.IntentBatchPageFlowTest#scanAllSubmitFreezesSelectionAndUndoRestoresExactlyThoseItems,com.tabula.v3.IntentBatchPageFlowTest#assistResultReturnsToLocalTierAfterBackgroundResume,com.tabula.v3.IntentBatchPageFlowTest#backgroundResumeDuringThirdSegmentPreservesPublishedResults,com.tabula.v3.IntentBatchPageFlowTest#changedSecondSegmentSelectionIsNotRestoredAcrossBackgrounds com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-scan-all-page.txt 2>&1 || true
+            cat device-results/instrumentation-scan-all-page.txt
+            adb logcat -d > device-results/logcat-scan-all-page.txt
             adb logcat -c
             timeout 1800s adb shell am instrument -w -r -e captureBatchUndo true -e class com.tabula.v3.IntentScanAllEntryUiTest#comparesScanAllWithManualOn96Fixtures com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-scan-all-96.txt 2>&1 || true
             cat device-results/instrumentation-scan-all-96.txt
             adb logcat -d -s IntentBatchBenchmark System.out > device-results/logcat-scan-all-96.txt
             adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/batch-undo-evidence device-results/ui || true
             grep -F '[intent-scan-all-ui] ' device-results/logcat-scan-all-96.txt > device-results/scan-all-96.jsonl || true
-            grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-page.txt > device-results/summary-page.txt || true
+            grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-scan-all-page.txt > device-results/summary-scan-all-page.txt || true
+            adb logcat -c
+            timeout 600s adb shell am instrument -w -r -e captureBatchUndo true -e class com.tabula.v3.IntentBatchPageFlowTest#earlyFirstSegmentCanStopWithMixedCacheAndPreserveSelection,com.tabula.v3.IntentBatchPageFlowTest#earlyFirstSegmentSubmitRechecksFrozenSelection,com.tabula.v3.IntentBatchPageFlowTest#earlyFirstSegmentKeepsScanningWhenFirstEightAreProtected,com.tabula.v3.IntentBatchPageFlowTest#earlyPublicationEvictsOldestAtCacheCapacity com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-first-publication-page.txt 2>&1 || true
+            cat device-results/instrumentation-first-publication-page.txt
+            adb logcat -d > device-results/logcat-first-publication-page.txt
+            adb logcat -c
+            timeout 1000s adb shell am instrument -w -r -e captureBatchUndo true -e class com.tabula.v3.IntentScanAllEntryUiTest#comparesFirstPublicationOn96FixturesInBothOrders com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-first-publication-96.txt 2>&1 || true
+            cat device-results/instrumentation-first-publication-96.txt
+            adb logcat -d -s IntentBatchBenchmark System.out > device-results/logcat-first-publication-96.txt
+            adb exec-out run-as com.tabula.v3.recyclebin.test cat files/intent-first-publication.jsonl > device-results/first-publication-96.jsonl || true
+            adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/batch-undo-evidence device-results/first-publication-ui || true
             grep -Fx '36' device-results/sdk.txt
-            grep -Fx 'OK (7 tests)' device-results/instrumentation-page.txt
+            grep -Fx 'OK (7 tests)' device-results/instrumentation-scan-all-page.txt
             grep -Fx 'OK (1 test)' device-results/instrumentation-scan-all-96.txt
             test "$(wc -l < device-results/scan-all-96.jsonl)" -eq 2
             for state in benchmark-manual-complete benchmark-auto-complete first-checkpoint zero-candidates running stopped resumed-manual-checkpoint submit-undo; do test -s "device-results/ui/scan-all-$state.png" && test -s "device-results/ui/scan-all-$state.xml" || exit 1; done
+            grep -Fx 'OK (4 tests)' device-results/instrumentation-first-publication-page.txt
+            grep -E 'IntentBatchCache.*prepare thread=.* main=false existing=1199 incoming=8 evicted=7 elapsedUs=[0-9]+' device-results/logcat-first-publication-page.txt
+            grep -E 'IntentBatchCache.*apply thread=main main=true existing=1199 incoming=8 evicted=7 elapsedUs=[0-9]+' device-results/logcat-first-publication-page.txt
+            grep -E 'IntentBatchCache.*prepare thread=.* main=false existing=1200 incoming=24 evicted=16 elapsedUs=[0-9]+' device-results/logcat-first-publication-page.txt
+            grep -E 'IntentBatchCache.*apply thread=main main=true existing=1200 incoming=24 evicted=16 elapsedUs=[0-9]+' device-results/logcat-first-publication-page.txt
+            test -s device-results/first-publication-ui/early-capacity.png
+            test -s device-results/first-publication-ui/early-capacity.xml
+            grep -Fx 'OK (1 test)' device-results/instrumentation-first-publication-96.txt
+            test "$(wc -l < device-results/first-publication-96.jsonl)" -eq 4
       - name: Run recovery page regressions
         if: github.event.inputs.run_recovery_only == 'true'
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
@@ -394,11 +419,11 @@ jobs:
             mkdir -p device-results
             adb install -r device-apks/app-debug.apk
             adb install -r device-apks/app-debug-androidTest.apk
-            timeout 1500s adb shell am instrument -w -r -e class com.tabula.v3.IntentBatchPageFlowTest#assistResultReturnsToLocalTierAfterBackgroundResume,com.tabula.v3.IntentBatchPageFlowTest#backgroundResumeDuringThirdSegmentPreservesPublishedResults,com.tabula.v3.IntentBatchPageFlowTest#changedSecondSegmentSelectionIsNotRestoredAcrossBackgrounds com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-page.txt 2>&1 || true
-            cat device-results/instrumentation-page.txt
-            adb logcat -d -s System.out > device-results/stdout-page.txt
-            grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-page.txt > device-results/summary-page.txt
-            grep -Fx 'OK (3 tests)' device-results/instrumentation-page.txt
+            timeout 1500s adb shell am instrument -w -r -e class com.tabula.v3.IntentBatchPageFlowTest#assistResultReturnsToLocalTierAfterBackgroundResume,com.tabula.v3.IntentBatchPageFlowTest#backgroundResumeDuringThirdSegmentPreservesPublishedResults,com.tabula.v3.IntentBatchPageFlowTest#changedSecondSegmentSelectionIsNotRestoredAcrossBackgrounds com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-recovery-page.txt 2>&1 || true
+            cat device-results/instrumentation-recovery-page.txt
+            adb logcat -d -s System.out > device-results/stdout-recovery-page.txt
+            grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-recovery-page.txt > device-results/summary-recovery-page.txt
+            grep -Fx 'OK (3 tests)' device-results/instrumentation-recovery-page.txt
       - name: Verify large-batch results
         if: ${{ always() && env.RUN_LARGE_BATCH == 'true' }}
         run: |
@@ -437,11 +462,19 @@ jobs:
             cat device-results/intent-e2e.txt 2>/dev/null || echo "no e2e output"
             echo '```'
             echo ""
-            echo "### Page flow"
+            echo "### Regular page flow"
             echo '```'
             cat device-results/summary-page.txt 2>/dev/null || echo "no page flow output"
             echo '```'
             echo ""
+            echo "### Scan-all page flow"
+            echo '```'
+            cat device-results/summary-scan-all-page.txt 2>/dev/null || echo "not run"
+            echo '```'
+            echo "### Recovery page flow"
+            echo '```'
+            cat device-results/summary-recovery-page.txt 2>/dev/null || echo "not run"
+            echo '```'
             if [ "$RUN_PAIRED_96" = true ]; then
               cat device-results/paired/summary.md 2>/dev/null || echo "Paired measurement unavailable (requires passing page regression)."
               echo ""
@@ -452,6 +485,17 @@ jobs:
               cat device-results/scan-all-96.jsonl
               echo '~~~'
             fi
+            if [ -s device-results/first-publication-96.jsonl ]; then
+              echo "### First actionable checkbox on 96 fixed fixtures"
+              echo ""
+              echo '| Order | Variant | First checkbox (ms) | Initial selectable | Complete (ms) | OCR calls | Total clicks |'
+              echo '| --- | --- | ---: | ---: | ---: | ---: | ---: |'
+              python3 -c 'import json, sys; keys = ("order", "variant", "pageElapsedMs", "firstSelectableCount", "fullScanMs", "decodedCount", "totalClicks"); print("\n".join("| " + " | ".join(str(row[key]) for key in keys) + " |" for row in map(json.loads, sys.stdin)))' < device-results/first-publication-96.jsonl
+            fi
+            echo "### First-publication page regressions"
+            echo '```'
+            cat device-results/instrumentation-first-publication-page.txt 2>/dev/null || echo "not run"
+            echo '```'
             echo "### OCR large batch (#105)"
             echo '```'
             cat device-results/ocr-large-benchmark.txt 2>/dev/null || echo "no large batch output"
