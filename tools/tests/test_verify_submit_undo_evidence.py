@@ -188,6 +188,41 @@ class SubmitUndoEvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "rejected viewport input reports movement"):
             EVIDENCE.verify_scroll_direction({**scroll, "actionReturned": False}, ranks, {KEYS[0]})
 
+    def test_exact_position_requires_actual_membership_reached_layout_and_target_draw(self):
+        def snapshot(at, identity_slots, shown):
+            slots = [{"index": index, "key": key, "identityKeys": photos}
+                     for index, (key, photos) in enumerate(identity_slots)]
+            return {"atElapsedMs": at, "measuredItemCount": len(slots), "items": slots,
+                    "firstVisibleIndex": shown, "firstVisibleOffset": 0, "visibleItems": [
+                        {"index": shown, "key": slots[shown]["key"], "size": 144, "offset": 0}
+                    ]}
+
+        target, sibling = KEYS[:2]
+        before = snapshot(118, [("header", []), ("day2", [sibling])], 1)
+        stationary = snapshot(2100, [("header", []), ("day1", [target]), ("day2", [sibling])], 2)
+        after = {**snapshot(2180, [("header", []), ("day1", [target]), ("day2", [sibling])], 1)}
+        observation = {"identityKey": target, "atElapsedMs": 2180, "scrollsIssued": 1,
+                       "listItemIndex": 1, "listItemKey": "day1", "firstVisibleIndex": 1}
+        action = {"identityKey": target, "requestedIndex": 1, "requestedKey": "day1",
+                  "atElapsedMs": 2120, "endElapsedMs": 2184, "beforeList": stationary,
+                  "afterList": after, "requestAccepted": True, "targetPositionReached": True,
+                  "targetThumbnailObserved": True}
+        row = {"viewportNavigationStartElapsedMs": 110, "undoStartElapsedMs": 125,
+               "viewportPreUndoList": before, "viewportStationaryList": stationary,
+               "viewportFinalList": after, "viewportExactPositionActions": [action], "viewportScrolls": [],
+               "viewportUnobservedDiagnosis": {}}
+        self.assertEqual(EVIDENCE.verify_exact_position(row, {target}, [observation], 2100, 2200), [2120])
+
+        with self.assertRaisesRegex(ValueError, "input omits"):
+            EVIDENCE.verify_exact_position({**row, "viewportFinalList": {**before, "atElapsedMs": 2190}},
+                                           {target}, [observation], 2100, 2200)
+        with self.assertRaisesRegex(ValueError, "did not reach"):
+            EVIDENCE.verify_exact_position({**row, "viewportExactPositionActions": [
+                {**action, "afterList": {**stationary, "atElapsedMs": 2180}}
+            ]}, {target}, [observation], 2100, 2200)
+        with self.assertRaisesRegex(ValueError, "did not draw"):
+            EVIDENCE.verify_exact_position(row, {target}, [{**observation, "identityKey": sibling}], 2100, 2200)
+
 
 if __name__ == "__main__":
     unittest.main()

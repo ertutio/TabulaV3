@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -33,9 +34,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -63,6 +66,7 @@ import com.tabula.v3.data.cleanup.cleanupIdentityKey
 import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.di.CoilSetup
 import com.tabula.v3.ui.components.SubPageHeader
+import com.tabula.v3.ui.screens.StagedCleanupViewportProbe.register
 import com.tabula.v3.ui.theme.LocalIsDarkTheme
 import com.tabula.v3.ui.util.HapticFeedback
 import java.text.SimpleDateFormat
@@ -388,7 +392,20 @@ fun StagedCleanupCandidateContent(
                 )
             }
         } else {
+            val listState = rememberLazyListState()
+            val probe = if (BuildConfig.DEBUG && StagedCleanupViewportProbe.enabled) {
+                val scope = rememberCoroutineScope()
+                val page = remember(listState, scope) { StagedCleanupViewportProbe.Page(listState, scope) }
+                DisposableEffect(page) {
+                    StagedCleanupViewportProbe.active = page
+                    onDispose {
+                        if (StagedCleanupViewportProbe.active === page) StagedCleanupViewportProbe.active = null
+                    }
+                }
+                page
+            } else null
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
@@ -398,7 +415,9 @@ fun StagedCleanupCandidateContent(
                     } else Modifier),
                 contentPadding = PaddingValues(bottom = 12.dp)
             ) {
+                val input = probe?.let { mutableListOf<StagedCleanupViewportProbe.Slot>() }
                 if (selection.oldGroups.isNotEmpty()) {
+                    input?.register("old_header")
                     item(key = "old_header") {
                         StagedCleanupSectionHeader(
                             title = "超过 ${StagedCleanupRules.DEFAULT_RETENTION_DAYS} 天（建议清理）",
@@ -408,7 +427,9 @@ fun StagedCleanupCandidateContent(
                         )
                     }
                     selection.oldGroups.forEach { group ->
-                        item(key = "old_day_${group.dayStartMillis}") {
+                        val key = "old_day_${group.dayStartMillis}"
+                        input?.register(key, group.images)
+                        item(key = key) {
                             StagedCleanupDaySection(
                                 group = group,
                                 selectedIdentityKeys = selectedIdentityKeys,
@@ -425,6 +446,7 @@ fun StagedCleanupCandidateContent(
                 }
 
                 if (selection.recentGroups.isNotEmpty()) {
+                    input?.register("recent_header")
                     item(key = "recent_header") {
                         StagedCleanupSectionHeader(
                             title = "最近 ${StagedCleanupRules.DEFAULT_RETENTION_DAYS} 天",
@@ -434,7 +456,9 @@ fun StagedCleanupCandidateContent(
                         )
                     }
                     selection.recentGroups.forEach { group ->
-                        item(key = "recent_day_${group.dayStartMillis}") {
+                        val key = "recent_day_${group.dayStartMillis}"
+                        input?.register(key, group.images)
+                        item(key = key) {
                             StagedCleanupDaySection(
                                 group = group,
                                 selectedIdentityKeys = selectedIdentityKeys,
@@ -451,6 +475,7 @@ fun StagedCleanupCandidateContent(
                 }
 
                 if (selection.unknownTimeImages.isNotEmpty()) {
+                    input?.register("unknown_header")
                     item(key = "unknown_header") {
                         StagedCleanupSectionHeader(
                             title = "存入时间未知",
@@ -459,6 +484,7 @@ fun StagedCleanupCandidateContent(
                             secondaryTextColor = secondaryTextColor
                         )
                     }
+                    input?.register("unknown_row", selection.unknownTimeImages)
                     item(key = "unknown_row") {
                         Text(
                             text = "这些照片相册没有记录存入时间，因此无法判断新旧。" +
@@ -481,6 +507,7 @@ fun StagedCleanupCandidateContent(
                         )
                     }
                 }
+                if (input != null) probe.registerInput(input)
             }
 
             // ========== 底部操作条 ==========

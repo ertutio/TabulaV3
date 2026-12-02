@@ -22,10 +22,12 @@ import com.tabula.v3.data.repository.FileOperationManager
 import com.tabula.v3.data.repository.LocalImageRepository
 import com.tabula.v3.data.repository.RecycleBinManager
 import com.tabula.v3.data.repository.mediaIdentityKey
+import com.tabula.v3.ui.screens.StagedCleanupViewportProbe
 import com.tabula.v3.ui.screens.STAGED_CLEANUP_THUMBNAIL_TEST_TAG_PREFIX
 import com.tabula.v3.ui.screens.STAGED_CLEANUP_VIEWPORT_TEST_TAG
 import java.util.Locale
 import java.util.UUID
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -46,7 +48,8 @@ class IntentSubmitUndoBenchmarkTest {
     private val ins = InstrumentationRegistry.getInstrumentation()
     private val ctx = ins.targetContext
     private val mode = InstrumentationRegistry.getArguments().getString("submitUndoMode") ?: "matrix"
-    private val viewportMode = mode == "viewport-probe" || mode == "viewport-matrix"
+    private val exactPositionMode = mode == "viewport-1000-one" || mode == "viewport-1000-ten"
+    private val viewportMode = mode.startsWith("viewport-")
     private val testEvents by lazy { ctx.filesDir.resolve("submit-undo-test-events.jsonl") }
     private val inserted = mutableListOf<Uri>()
     private val prefs = AppPreferences(ctx)
@@ -61,6 +64,7 @@ class IntentSubmitUndoBenchmarkTest {
     @Before
     fun setUp() {
         if (viewportMode) testEvents.writeText("")
+        if (exactPositionMode) ins.runOnMainSync { StagedCleanupViewportProbe.enabled = true }
         prefs.hasCompletedOnboarding = true
         prefs.hasAcknowledgedDisclaimer = true
         prefs.hasStagedCleanupSourceChoice = false
@@ -69,6 +73,10 @@ class IntentSubmitUndoBenchmarkTest {
 
     @After
     fun cleanUp() {
+        if (exactPositionMode) ins.runOnMainSync {
+            StagedCleanupViewportProbe.enabled = false
+            StagedCleanupViewportProbe.active = null
+        }
         runBlocking { runCatching { RecycleBinManager.getInstance(ctx).clearRecycleBin() } }
         inserted.forEach { runCatching { ctx.contentResolver.delete(it, null, null) } }
         inserted.clear()
@@ -452,7 +460,8 @@ class IntentSubmitUndoBenchmarkTest {
 
     private fun measureLibrary(librarySize: Int) {
         require(mode == "matrix" || mode == "viewport-matrix" ||
-            mode in setOf("probe", "viewport-probe") && librarySize == 100)
+            mode in setOf("probe", "viewport-probe") && librarySize == 100 ||
+            exactPositionMode && librarySize == 1000)
         if (viewportMode) {
             val automation = ins.uiAutomation
             val services = automation.serviceInfo
@@ -502,7 +511,8 @@ class IntentSubmitUndoBenchmarkTest {
 
         val rounds = when (mode) {
             "probe" -> listOf(10 to 1, 10 to 2)
-            "viewport-probe" -> listOf(1 to 1)
+            "viewport-probe", "viewport-1000-one" -> listOf(1 to 1)
+            "viewport-1000-ten" -> (1..3).map { 10 to it }
             else -> listOf(1, 10).flatMap { select -> (1..3).map { round -> select to round } }
         }
         rounds.forEachIndexed { i, (select, round) ->
@@ -612,6 +622,13 @@ class IntentSubmitUndoBenchmarkTest {
             if (findLabel(root, expectedReceipt)?.isVisibleToUser != true) return@awaitValue null
             val undo = findLabel(root, "撤销")?.let(::actionableAncestor) ?: return@awaitValue null
             val viewport = stagedViewport(root) ?: return@awaitValue null
+            if (exactPositionMode) {
+                val list = exactListSnapshot() ?: return@awaitValue null
+                if (!list.layoutMatchesInput || list.snapshot.input.any { slot ->
+                        slot.identities.any { it in selectedKeys }
+                    }) return@awaitValue null
+                result.put("viewportPreUndoList", list.toJson())
+            }
             val visible = viewport.thumbnails.keys.intersect(selectedKeys)
             result.put("viewportPreUndoSelectedVisible", JSONArray(visible.sorted()))
             if (visible.isNotEmpty()) return@awaitValue null
@@ -622,6 +639,145 @@ class IntentSubmitUndoBenchmarkTest {
                 .put("viewportPreUndoThumbnailKeys", JSONArray(viewport.thumbnails.keys.sorted()))
             undo
         }) { "返回暂存清理后，未同时见到待处理清单、本轮撤销及已提交照片离开视口" }
+    }
+
+    private data class ExactListSnapshot(
+        val page: StagedCleanupViewportProbe.Page,
+        val snapshot: StagedCleanupViewportProbe.Snapshot,
+        val at: Long
+    ) {
+        val layoutMatchesInput: Boolean
+            get() = snapshot.measuredItemCount == snapshot.input.size &&
+                snapshot.visibleItems.isNotEmpty() && snapshot.visibleItems.all {
+                    snapshot.input.getOrNull(it.index)?.key == it.key
+                }
+
+        fun toJson() = JSONObject()
+            .put("atElapsedMs", at)
+            .put("measuredItemCount", snapshot.measuredItemCount)
+            .put("firstVisibleIndex", snapshot.firstVisibleIndex)
+            .put("firstVisibleOffset", snapshot.firstVisibleOffset)
+            .put("items", JSONArray(snapshot.input.map { slot ->
+                JSONObject().put("index", slot.index).put("key", slot.key)
+                    .put("identityKeys", JSONArray(slot.identities))
+            }))
+            .put("visibleItems", JSONArray(snapshot.visibleItems.map { item ->
+                JSONObject().put("index", item.index).put("key", item.key)
+                    .put("offset", item.offset).put("size", item.size)
+            }))
+    }
+
+    private fun exactListSnapshot(): ExactListSnapshot? {
+        var result: ExactListSnapshot? = null
+        ins.runOnMainSync {
+            result = StagedCleanupViewportProbe.active?.let { ExactListSnapshot(it, it.snapshot(), mono()) }
+        }
+        return result
+    }
+
+    private fun observeExactStagedViewport(result: JSONObject, selected: Set<String>, undoStart: Long) {
+        result.put("currentStep", "undo-staged-viewport")
+        val observations = JSONArray()
+        val actions = JSONArray()
+        val seen = mutableSetOf<String>()
+        val stationaryTimeout = 2_000L
+        val timeout = 25_000L
+        val expiresAt = undoStart + timeout
+        result.put("viewportObservations", observations).put("viewportScrolls", JSONArray())
+            .put("viewportExactPositionActions", actions)
+            .put("viewportStationaryTimeoutMs", stationaryTimeout).put("viewportTimeoutMs", timeout)
+
+        fun read(collectThumbnails: Boolean = true): ExactListSnapshot? {
+            val root = if (collectThumbnails) ins.uiAutomation.rootInActiveWindow else null
+            val viewport = root?.let(::stagedViewport)
+            val list = exactListSnapshot() ?: return null
+            if (!list.layoutMatchesInput || viewport == null) return list
+            val visible = list.snapshot.visibleItems.mapTo(mutableSetOf()) { it.index }
+            for (slot in list.snapshot.input.filter { it.index in visible }) {
+                for (identity in slot.identities) {
+                    val bounds = viewport.thumbnails[identity] ?: continue
+                    if (identity !in selected || !seen.add(identity)) continue
+                    observations.put(JSONObject().put("identityKey", identity).put("atElapsedMs", list.at)
+                        .put("scrollsIssued", actions.length()).put("visibleBounds", bounds.toShortString())
+                        .put("viewportBounds", viewport.bounds.toShortString()).put("listItemIndex", slot.index)
+                        .put("listItemKey", slot.key).put("firstVisibleIndex", list.snapshot.firstVisibleIndex))
+                }
+            }
+            return list
+        }
+
+        var list: ExactListSnapshot? = null
+        do {
+            list = read() ?: list
+            if (seen == selected) break
+            android.os.SystemClock.sleep(awaitValuePollMs)
+        } while (mono() < undoStart + stationaryTimeout)
+        result.put("viewportStationaryEndElapsedMs", mono())
+            .put("viewportStationaryList", list?.toJson() ?: JSONObject.NULL)
+
+        val attempted = mutableSetOf<String>()
+        while (seen != selected && mono() < expiresAt) {
+            val current = read(collectThumbnails = false)
+            list = current ?: list
+            val target = current?.takeIf { it.layoutMatchesInput }?.snapshot?.input
+                ?.firstNotNullOfOrNull { slot ->
+                    slot.identities.firstOrNull { it in selected && it !in seen && it !in attempted }
+                        ?.let { it to slot }
+                }
+            if (target == null) {
+                if (seen != selected) android.os.SystemClock.sleep(awaitValuePollMs)
+                continue
+            }
+            val (identity, slot) = target
+            attempted += identity
+            val started = mono()
+            val action = JSONObject().put("identityKey", identity).put("requestedIndex", slot.index)
+                .put("requestedKey", slot.key).put("atElapsedMs", started)
+                .put("beforeList", current.toJson())
+            actions.put(action)
+            var job: Job? = null
+            ins.runOnMainSync {
+                if (StagedCleanupViewportProbe.active === current.page) job = current.page.scrollTo(identity, slot)
+            }
+            action.put("requestAccepted", job != null)
+            var reached = false
+            var positionedList: ExactListSnapshot? = null
+            if (job != null) {
+                awaitValue((expiresAt - mono()).coerceIn(0L, 2_000L)) {
+                    positionedList = read()
+                    if (job?.isCompleted == true && job?.isCancelled == false &&
+                        positionedList?.layoutMatchesInput == true &&
+                        positionedList?.snapshot?.visibleItems?.any {
+                            it.index == slot.index && it.key == slot.key
+                        } == true
+                    ) reached = true
+                    true.takeIf { reached && identity in seen }
+                }
+                if (job?.isCompleted == false) job?.cancel()
+            }
+            list = positionedList ?: list
+            action.put("endElapsedMs", mono()).put("targetPositionReached", reached)
+                .put("targetThumbnailObserved", identity in seen)
+                .put("afterList", positionedList?.toJson() ?: JSONObject.NULL)
+        }
+        val diagnostic = JSONObject()
+        val finalInput = list?.takeIf { it.layoutMatchesInput }?.snapshot?.input
+        for (identity in selected - seen) {
+            val action = (0 until actions.length()).map(actions::getJSONObject)
+                .firstOrNull { it.getString("identityKey") == identity }
+            val reason = when {
+                finalInput == null -> "no-matching-input-and-layout"
+                finalInput.none { identity in it.identities } -> "absent-from-list-input"
+                action?.optBoolean("targetPositionReached") == true -> "position-visible-thumbnail-undrawn"
+                action?.optBoolean("requestAccepted") == true -> "position-not-observed"
+                action != null -> "position-request-rejected"
+                else -> "position-not-requested"
+            }
+            diagnostic.put(identity, reason)
+        }
+        result.put("viewportUnobservedDiagnosis", diagnostic)
+        result.put("viewportFinalList", list?.toJson() ?: JSONObject.NULL)
+        finishViewportObservation(result, selected, seen, undoStart, expiresAt, observations)
     }
 
     private fun observeStagedViewport(
@@ -704,6 +860,17 @@ class IntentSubmitUndoBenchmarkTest {
                 true.takeIf { seen == selected }
             }
         }
+        finishViewportObservation(result, selected, seen, undoStart, expiresAt, observations)
+    }
+
+    private fun finishViewportObservation(
+        result: JSONObject,
+        selected: Set<String>,
+        seen: Set<String>,
+        undoStart: Long,
+        expiresAt: Long,
+        observations: JSONArray
+    ) {
         val stationary = (0 until observations.length()).map(observations::getJSONObject)
             .filter { it.getInt("scrollsIssued") == 0 }
         result.put("viewportFirstThumbnailMs",
@@ -883,7 +1050,8 @@ class IntentSubmitUndoBenchmarkTest {
             .put("undoInput", "accessibility")
         val undoStart = if (accepted) firstUndoAttempt else touchFreshUndo(undo, result, firstUndoAttempt)
         result.put("undoStartElapsedMs", undoStart)
-        if (viewportMode) observeStagedViewport(result, selectedKeys, undoStart, candidateRank)
+        if (exactPositionMode) observeExactStagedViewport(result, selectedKeys, undoStart)
+        else if (viewportMode) observeStagedViewport(result, selectedKeys, undoStart, candidateRank)
         result.put("currentStep", "undo-record-removal")
         val after = requireNotNull(awaitValue(60000) {
             records().map { it.mediaIdentityKey() }.toSet().takeIf { keys -> keys.intersect(addedKeys).isEmpty() }

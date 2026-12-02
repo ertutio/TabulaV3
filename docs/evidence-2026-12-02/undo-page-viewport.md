@@ -19,4 +19,12 @@ GitHub Actions 的 **Verify intent batch on emulator** 支持：
 
 下载对应设备作业的产物。生产事件保存在 `logcat-submit-undo.txt`，测试事件原样写入 `submit-undo-test-events.jsonl`，避免 Android 截断长日志。两份事件、`instrumentation.txt`、截图及验收输出 `report-input.jsonl` 同包。验证器要求完整运行状态、回执、身份、时序及截图均吻合。仅运行完毕且符合条件的轮次进入读数。
 
+## 1,000 张精确定位诊断
+
+分别派发 `viewport-1000-one`（选 1 张，一轮）和 `viewport-1000-ten`（选 10 张，三轮），每个作业使用新模拟器。原始作业及新诊断使用各自提交与工件，新作业同时保留 `head.txt` 和两份 APK 哈希。
+
+诊断把真实 LazyColumn 注册的条目键、索引和媒体身份与可见布局一起采样。先确认提交后本轮身份已离开列表，撤销后继续原地观察 2 秒或至全部出现。原地未见的身份仅在已匹配的列表输入与布局中找到对应项后，才走原生 `scrollToItem` 精确定位。记录定位前后的实际首个可见索引、滚动偏移、目标是否进入布局及该身份解码并绘制后的可见边界。定位耗时独立，任何定位后的首次见图时间均含辅助输入；列表中没有身份、输入和布局不一致，以及目标项进入布局后缩略图仍未出现均有明确诊断。
+
 首次 [100 张单轮探测](https://github.com/ertutio/TabulaV3/actions/runs/46902269341) 验证了视口路径。首次 [矩阵尝试](https://github.com/ertutio/TabulaV3/actions/runs/46904039094) 中，两档各三轮选 1 张证据完整，各三轮选 10 张的测试日志在约 4 KB 处被截断，保留为证据缺失。改用独立文件后的 [矩阵复测](https://github.com/ertutio/TabulaV3/actions/runs/46906717985) 中，100 张六轮完成。1,000 张选 1 张第二轮的准确查询和回收站移除完成，但视口从第二张开始，仅向下查找，25 秒后仍未观测到恢复的首张，后续四轮未执行。后续复测增加上述向上查找，检查其能否看到原视口上方的目标。
+
+[向上查找复测](https://github.com/ertutio/TabulaV3/actions/runs/46910359366)（`5cd8247d`）千张选 1 张前两轮有效。第三轮 `external_primary|17` 的准确查询为 47 ms，回收站移除为 89 ms，向上输入在第一条可见缩略图为 `external_primary|18` 时被拒绝，向下到列表末也未见目标，25 秒超时。千张选 10 张未执行。

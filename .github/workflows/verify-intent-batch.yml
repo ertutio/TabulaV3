@@ -33,7 +33,7 @@ on:
         description: 'Run only submit and undo evidence (viewport modes restore on staged cleanup)'
         type: choice
         default: 'off'
-        options: ['off', probe, matrix, viewport-probe, viewport-matrix]
+        options: ['off', probe, matrix, viewport-probe, viewport-matrix, viewport-1000-one, viewport-1000-ten]
       submit_undo_scan_evidence:
         description: 'Also verify commit and undo during an in-flight scan on the 100-row job'
         type: boolean
@@ -72,7 +72,7 @@ jobs:
         run: |
           case "$SUBMIT_UNDO_MODE/$SUBMIT_UNDO_SIZE" in
             probe/all|probe/100|matrix/100|viewport-probe/all|viewport-probe/100|viewport-matrix/100) sizes='[100]' ;;
-            matrix/1000|viewport-matrix/1000) sizes='[1000]' ;;
+            matrix/1000|viewport-matrix/1000|viewport-1000-one/all|viewport-1000-one/1000|viewport-1000-ten/all|viewport-1000-ten/1000) sizes='[1000]' ;;
             matrix/all|viewport-matrix/all) sizes='[100,1000]' ;;
             *) echo "::error::Invalid submit and undo mode/size"; exit 1 ;;
           esac

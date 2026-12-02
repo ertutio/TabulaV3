@@ -3,6 +3,10 @@ set -euo pipefail
 
 results=device-results
 mkdir -p "$results"
+if [[ "$SUBMIT_UNDO_MODE" == viewport-1000-* ]]; then
+    git rev-parse HEAD > "$results/head.txt"
+    sha256sum device-apks/app-debug.apk device-apks/app-debug-androidTest.apk > "$results/apk-sha256.txt"
+fi
 
 capture() {
     adb logcat -d -v threadtime > "$results/logcat.txt" 2>&1 || true
