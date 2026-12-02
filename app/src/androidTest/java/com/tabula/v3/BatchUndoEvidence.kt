@@ -24,3 +24,36 @@ internal fun captureBatchUndoEvidence(instrumentation: Instrumentation, context:
         bitmap.recycle()
     }
 }
+
+internal fun captureScanAllEvidence(instrumentation: Instrumentation, context: Context, name: String) {
+    if (androidx.test.platform.app.InstrumentationRegistry.getArguments()
+            .getString("captureBatchUndo") != "true"
+    ) return
+
+    captureBatchUndoEvidence(instrumentation, context, name)
+    val directory = requireNotNull(context.getExternalFilesDir(null)).resolve("batch-undo-evidence")
+    val root = requireNotNull(instrumentation.uiAutomation.rootInActiveWindow)
+    directory.resolve("$name.xml").outputStream().use { output ->
+        val xml = android.util.Xml.newSerializer()
+        xml.setOutput(output, "UTF-8")
+        xml.startDocument("UTF-8", true)
+        xml.startTag(null, "hierarchy")
+        fun write(node: android.view.accessibility.AccessibilityNodeInfo) {
+            if (!node.isVisibleToUser) return
+            val bounds = android.graphics.Rect().also(node::getBoundsInScreen)
+            xml.startTag(null, "node")
+            xml.attribute(null, "text", node.text?.toString().orEmpty())
+            xml.attribute(null, "content-desc", node.contentDescription?.toString().orEmpty())
+            xml.attribute(null, "class", node.className?.toString().orEmpty())
+            xml.attribute(null, "enabled", node.isEnabled.toString())
+            xml.attribute(null, "clickable", node.isClickable.toString())
+            xml.attribute(null, "checked", node.isChecked.toString())
+            xml.attribute(null, "bounds", bounds.toShortString())
+            for (index in 0 until node.childCount) node.getChild(index)?.let(::write)
+            xml.endTag(null, "node")
+        }
+        write(root)
+        xml.endTag(null, "hierarchy")
+        xml.endDocument()
+    }
+}

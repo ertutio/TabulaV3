@@ -137,7 +137,8 @@ fun IntentBatchContent(
     totalCount: Int? = null,
     selectionNotice: String? = null,
     selectedOutsideResult: List<IntentCandidate> = emptyList(),
-    onContinue: () -> Unit = {}
+    onContinue: () -> Unit = {},
+    onContinueAll: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val isDark = LocalIsDarkTheme.current
@@ -318,7 +319,12 @@ fun IntentBatchContent(
                 if (checking) {
                     TextButton(onClick = onStopAnalysis, enabled = !isSaving) { Text("停止") }
                 } else if (remaining != null && remaining > 0) {
-                    TextButton(onClick = onContinue, enabled = !isSaving) { Text("继续扫描") }
+                    Column(horizontalAlignment = Alignment.End) {
+                        if (onContinueAll != null) {
+                            TextButton(onClick = onContinueAll, enabled = !isSaving) { Text("继续扫完") }
+                        }
+                        TextButton(onClick = onContinue, enabled = !isSaving) { Text("继续扫描") }
+                    }
                 }
             }
         }
