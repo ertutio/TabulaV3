@@ -10,4 +10,4 @@
 
 照片文件名在夹具内唯一，原始清单记录 MediaStore 卷、行 ID、目录、日期顺序、JPEG SHA-256 和每张独立的三色指纹。核对 XML 中照片的可见区域和该区域里的截图像素；仅有名称、节点、占位图或被另一张照片覆盖均无法通过。工件保留协议、完整库存、分轮结果、原始观察、错误和最后一张匹配截图。超时和身份不符保留为失败样本，不能列入有效统计。
 
-产物记录运行实际检出的 Git SHA 和安装的 APK SHA-256。首次探测在记录模拟器版本时因命令路径错误中止，夹具和界面步骤均未开始。 [首次探测](https://github.com/ertutio/TabulaV3/actions/runs/46906095303)
+产物记录实际检出的 Git SHA 和安装的 APK SHA-256。模拟器包版本从 SDK 的 `source.properties` 读取，缺失时显示 `unknown`。前两轮在记录模拟器版本时分别因命令路径和宿主动态库缺失中止，夹具和界面步骤均未开始。 [首次探测](https://github.com/ertutio/TabulaV3/actions/runs/46906095303) · [第二次探测](https://github.com/ertutio/TabulaV3/actions/runs/46907797559)
