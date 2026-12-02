@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+results=gallery-evidence
+mkdir -p "$results"
+capture() {
+    adb logcat -d -v threadtime > "$results/logcat.txt" 2>&1 || true
+}
+trap capture EXIT
+
+git rev-parse HEAD > "$results/head.txt"
+emulator -version > "$results/emulator-version.txt" 2>&1
+adb version > "$results/adb-version.txt"
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb logcat -c
+python3 tools/measure-gallery-entry.py "$GALLERY_ROWS" "$GALLERY_ROUNDS" "$results"
