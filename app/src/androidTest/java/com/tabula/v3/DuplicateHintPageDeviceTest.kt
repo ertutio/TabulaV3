@@ -695,7 +695,7 @@ class DuplicateHintPageDeviceTest {
         assertFalse(screenTexts().contains(candidate.displayName))
 
         tap("可能是其他版本")
-        waitFor("在日期最接近的图库照片中未找到可能的版本")
+        waitFor("在已检查的图库照片中未找到可能的版本")
         shell("input keyevent KEYCODE_BACK")
         waitFor("已选 1 项")
         assertTrue(tapByBounds(recycled.displayName))

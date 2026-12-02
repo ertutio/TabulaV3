@@ -61,13 +61,16 @@ internal fun RecycleVisualComparison(
         (PerceptualHash.computeDHash(context, image.uri) as? PerceptualHash.HashResult.Success)?.hash
     }
     val comparisonState = rememberPhotoComparisonState()
-    var candidates by remember(source, library, excludedKeys) { mutableStateOf<List<ImageFile>?>(null) }
+    var search by remember(source, library, excludedKeys) {
+        mutableStateOf<RecycleVisualVersions.SearchResult?>(null)
+    }
+    val candidates = search?.matches
     var unavailableSource by remember(source, library, excludedKeys) { mutableStateOf(false) }
     var index by remember(source, candidates) { mutableIntStateOf(0) }
 
     LaunchedEffect(source, library, excludedKeys) {
         val result = RecycleVisualVersions.find(source, library, excludedKeys, readHash)
-        candidates = result
+        search = result
         unavailableSource = result == null
     }
 
@@ -130,7 +133,8 @@ internal fun RecycleVisualComparison(
                 val image = ready
                 val message = when {
                     unavailableSource || unavailable -> "这张照片已无法比较"
-                    candidates?.isEmpty() == true -> "在日期最接近的图库照片中未找到可能的版本"
+                    search?.checked == 0 && (search?.unreadable ?: 0) > 0 -> "无法读取待比较的图库照片"
+                    candidates?.isEmpty() == true -> "在已检查的图库照片中未找到可能的版本"
                     else -> null
                 }
                 when {
@@ -143,6 +147,15 @@ internal fun RecycleVisualComparison(
                     )
                     else -> CircularProgressIndicator(color = Color.White)
                 }
+            }
+            search?.let { result ->
+                val skipped = if (result.unreadable > 0) " · ${result.unreadable} 张无法读取" else ""
+                Text(
+                    "已检查 ${result.checked} 张$skipped。按日期接近程度最多查找 48 张，显示最多 3 张。",
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    color = Color.LightGray,
+                    style = MaterialTheme.typography.bodySmall
+                )
             }
             if (!candidates.isNullOrEmpty()) {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {

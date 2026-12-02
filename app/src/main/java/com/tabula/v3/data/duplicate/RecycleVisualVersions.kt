@@ -13,12 +13,18 @@ internal object RecycleVisualVersions {
     private const val SCAN_LIMIT = 48
     private const val RESULT_LIMIT = 3
 
+    data class SearchResult(
+        val matches: List<ImageFile>,
+        val checked: Int,
+        val unreadable: Int
+    )
+
     suspend fun find(
         source: ImageFile,
         library: List<ImageFile>,
         excludedKeys: Set<String>,
         readHash: suspend (ImageFile) -> Long?
-    ): List<ImageFile>? {
+    ): SearchResult? {
         val sourceHash = readHash(source) ?: return null
         val sourceKey = source.mediaIdentityKey()
         val sourceDate = source.comparisonDate()
@@ -48,7 +54,11 @@ internal object RecycleVisualVersions {
                 )
             }
         }
-        return DuplicateRules.rankVisualCandidates(ranked).take(RESULT_LIMIT).map { it.other }
+        return SearchResult(
+            matches = DuplicateRules.rankVisualCandidates(ranked).take(RESULT_LIMIT).map { it.other },
+            checked = ranked.size,
+            unreadable = candidates.size - ranked.size
+        )
     }
 
     suspend fun recheck(

@@ -40,7 +40,7 @@ class RecycleVisualVersionsTest {
                 else -> 0L
             }
         }
-        assertEquals(listOf(otherVolume), results)
+        assertEquals(RecycleVisualVersions.SearchResult(listOf(otherVolume), 2, 1), results)
         assertEquals(setOf(source, otherVolume, unreadable, far), reads.toSet())
     }
 
@@ -77,7 +77,22 @@ class RecycleVisualVersionsTest {
         }
 
         assertEquals(listOf(source) + near, reads)
-        assertEquals(near.take(3), results)
+        assertEquals(RecycleVisualVersions.SearchResult(near.take(3), 48, 0), results)
+    }
+
+    @Test
+    fun distinguishesUnreadableCandidatesFromAnEmptyLibrary() = runBlocking {
+        val source = photo(1)
+        assertEquals(
+            RecycleVisualVersions.SearchResult(emptyList(), 0, 1),
+            RecycleVisualVersions.find(source, listOf(photo(2)), emptySet()) {
+                if (it == source) 0L else null
+            }
+        )
+        assertEquals(
+            RecycleVisualVersions.SearchResult(emptyList(), 0, 0),
+            RecycleVisualVersions.find(source, emptyList(), emptySet()) { 0L }
+        )
     }
 
     @Test

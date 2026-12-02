@@ -621,7 +621,7 @@ class B2MediaAccessRevisionDeviceTest {
             assertEquals("收窄授权后必须返回原进程的回收站", pid, appPid())
             ui.awaitGone(B2_NAME, timeoutMs = 2000)
             ui.tap("可能是其他版本")
-            ui.waitFor("在日期最接近的图库照片中未找到可能的版本")
+            ui.waitFor("在已检查的图库照片中未找到可能的版本")
             assertEquals(listOf(source.id), runBlocking { recycleBin.loadRecycleBin().map { it.id } })
             assertEquals("授权刷新不得改动系统媒体", storeRows, shellStoreRows())
             ui.dumpTree("recycle-visual-narrowed")
