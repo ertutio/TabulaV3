@@ -8,6 +8,10 @@ on:
       - perf/ocr-large-batch-baseline
   workflow_dispatch:
     inputs:
+      run_scan_all_96:
+        description: 'Run the foreground scan-all comparison and related page regressions'
+        type: boolean
+        default: false
       run_recovery_only:
         description: 'Run only the three background recovery page tests'
         type: boolean
@@ -49,7 +53,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: intent-batch-${{ github.ref }}-${{ github.event.inputs.run_large_batch == 'true' && 'large' || 'regular' }}-paired-${{ github.event.inputs.run_paired_96 || 'false' }}-partial-${{ github.event.inputs.run_partial_ocr || 'false' }}-recovery-${{ github.event.inputs.run_recovery_only || 'false' }}-submit-undo-${{ inputs.submit_undo_mode || 'off' }}-${{ inputs.submit_undo_size || 'all' }}
+  group: intent-batch-${{ github.ref }}-${{ github.event.inputs.run_large_batch == 'true' && 'large' || 'regular' }}-paired-${{ github.event.inputs.run_paired_96 || 'false' }}-partial-${{ github.event.inputs.run_partial_ocr || 'false' }}-recovery-${{ github.event.inputs.run_recovery_only || 'false' }}-scan-all-${{ inputs.run_scan_all_96 || 'false' }}-submit-undo-${{ inputs.submit_undo_mode || 'off' }}-${{ inputs.submit_undo_size || 'all' }}
   cancel-in-progress: true
 
 jobs:
@@ -261,7 +265,7 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: Run intent sample OCR device test
-        if: github.event.inputs.run_recovery_only != 'true'
+        if: github.event.inputs.run_recovery_only != 'true' && !inputs.run_scan_all_96
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: 36
@@ -314,7 +318,7 @@ jobs:
             # 现在定位改为「只取有可点祖先的列表行缩略图」，并轮询等到
             # 「已选 N 张」真的更新（a11y 快照比状态慢一拍），本机复跑
             # `OK (1 test)` 全链路通过。断言恢复为精确匹配。
-            grep -Fx 'OK (17 tests)' device-results/instrumentation-page.txt
+            grep -Fx 'OK (21 tests)' device-results/instrumentation-page.txt
             grep -F '[ocr-ui-benchmark] ' device-results/stdout-page.txt > device-results/ocr-ui-benchmark.txt
             test "$(wc -l < device-results/ocr-ui-benchmark.txt)" -eq 2
             # #105 大批量 OCR 基线（96 张夹具 + 410 张容量边界）：只在显式开启时跑。
@@ -330,13 +334,49 @@ jobs:
             test "${RUN_LARGE_BATCH:-}" = "true" && grep -F '[ocr-large-benchmark] ' device-results/stdout-large.txt > device-results/ocr-large-benchmark.txt || true
             # 实际入口的首张可操作时间（同 96 张夹具）：页面时钟 vs 分析器时钟
             test "${RUN_LARGE_BATCH:-}" = "true" && adb logcat -c || true
-            test "${RUN_LARGE_BATCH:-}" = "true" && timeout 1800s adb shell am instrument -w -r -e class com.tabula.v3.IntentLargeBatchEntryUiTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-large-ui.txt 2>&1 || true
+            test "${RUN_LARGE_BATCH:-}" = "true" && timeout 1800s adb shell am instrument -w -r -e class com.tabula.v3.IntentLargeBatchEntryUiTest#measuresFirstUsableBatchOn96Fixtures com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-large-ui.txt 2>&1 || true
             test "${RUN_LARGE_BATCH:-}" = "true" && cat device-results/instrumentation-large-ui.txt || true
             test "${RUN_LARGE_BATCH:-}" = "true" && adb logcat -d -s System.out > device-results/stdout-large-ui.txt || true
             test "${RUN_LARGE_BATCH:-}" = "true" && grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-large-ui.txt > device-results/summary-large-ui.txt || true
             test "${RUN_LARGE_BATCH:-}" = "true" && cat device-results/summary-large-ui.txt || true
             test "${RUN_LARGE_BATCH:-}" = "true" && grep -F '[ocr-large-ui-benchmark] ' device-results/stdout-large-ui.txt > device-results/ocr-large-ui-benchmark.txt || true
             test "$RUN_PAIRED_96" != "true" || bash tools/run-intent-ocr-paired.sh
+      - name: Run foreground scan-all tests on API 36
+        if: inputs.run_scan_all_96
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 3072M
+          disk-size: 8G
+          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
+          disable-animations: true
+          script: |
+            mkdir -p device-results
+            adb install -r device-apks/app-debug.apk
+            adb install -r device-apks/app-debug-androidTest.apk
+            adb shell getprop ro.build.version.sdk > device-results/sdk.txt
+            adb shell wm size > device-results/display.txt
+            adb shell wm density >> device-results/display.txt
+            adb logcat -c
+            timeout 1500s adb shell am instrument -w -r -e captureBatchUndo true -e class com.tabula.v3.IntentBatchPageFlowTest#scanAllCanContinueWithoutInitialCandidates,com.tabula.v3.IntentBatchPageFlowTest#scanAllCanStopDuringLateRecognitionAndPreservesLiveSelection,com.tabula.v3.IntentBatchPageFlowTest#scanAllBackgroundResumeRequiresExplicitContinue,com.tabula.v3.IntentBatchPageFlowTest#scanAllSubmitFreezesSelectionAndUndoRestoresExactlyThoseItems,com.tabula.v3.IntentBatchPageFlowTest#assistResultReturnsToLocalTierAfterBackgroundResume,com.tabula.v3.IntentBatchPageFlowTest#backgroundResumeDuringThirdSegmentPreservesPublishedResults,com.tabula.v3.IntentBatchPageFlowTest#changedSecondSegmentSelectionIsNotRestoredAcrossBackgrounds com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-page.txt 2>&1 || true
+            cat device-results/instrumentation-page.txt
+            adb logcat -d > device-results/logcat-page.txt
+            adb logcat -c
+            timeout 1800s adb shell am instrument -w -r -e captureBatchUndo true -e class com.tabula.v3.IntentScanAllEntryUiTest#comparesScanAllWithManualOn96Fixtures com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-scan-all-96.txt 2>&1 || true
+            cat device-results/instrumentation-scan-all-96.txt
+            adb logcat -d -s IntentBatchBenchmark System.out > device-results/logcat-scan-all-96.txt
+            adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/batch-undo-evidence device-results/ui || true
+            grep -F '[intent-scan-all-ui] ' device-results/logcat-scan-all-96.txt > device-results/scan-all-96.jsonl || true
+            grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-page.txt > device-results/summary-page.txt || true
+            grep -Fx '36' device-results/sdk.txt
+            grep -Fx 'OK (7 tests)' device-results/instrumentation-page.txt
+            grep -Fx 'OK (1 test)' device-results/instrumentation-scan-all-96.txt
+            test "$(wc -l < device-results/scan-all-96.jsonl)" -eq 2
+            for state in benchmark-manual-complete benchmark-auto-complete first-checkpoint zero-candidates running stopped resumed-manual-checkpoint submit-undo; do test -s "device-results/ui/scan-all-$state.png" && test -s "device-results/ui/scan-all-$state.xml" || exit 1; done
       - name: Run recovery page regressions
         if: github.event.inputs.run_recovery_only == 'true'
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
@@ -405,6 +445,12 @@ jobs:
             if [ "$RUN_PAIRED_96" = true ]; then
               cat device-results/paired/summary.md 2>/dev/null || echo "Paired measurement unavailable (requires passing page regression)."
               echo ""
+            fi
+            if [ -f device-results/instrumentation-scan-all-96.txt ]; then
+              echo "### Foreground scan-all on 96 fixed fixtures"
+              echo '~~~'
+              cat device-results/scan-all-96.jsonl
+              echo '~~~'
             fi
             echo "### OCR large batch (#105)"
             echo '```'
@@ -520,7 +566,7 @@ jobs:
       - name: Verify submit and undo evidence
         if: always()
         run: |
-          python3 tools/verify-submit-undo-evidence.py "$SUBMIT_UNDO_MODE" device-results --size "$SUBMIT_UNDO_SIZE" >> "$GITHUB_STEP_SUMMARY"
+          python3 tools/verify-submit-undo-evidence.py "$SUBMIT_UNDO_MODE" device-results --readiness --size "$SUBMIT_UNDO_SIZE" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

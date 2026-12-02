@@ -361,7 +361,7 @@ class IntentLargeBatchOcrBenchmarkTest {
         assertEquals(410, images.size)
 
         val cache = IntentVerdictCache(
-            context.getSharedPreferences("ocr_large_capacity_measurement", Context.MODE_PRIVATE)
+            context.getSharedPreferences("ocr_large_capacity_measurement", Context.MODE_PRIVATE), maxEntries = 400
         )
         try {
             // 冷轮：410 张全部识别；缓存按写入顺序淘汰，最终条目数 = 400。
@@ -424,7 +424,7 @@ class IntentLargeBatchOcrBenchmarkTest {
             println("[ocr-large-benchmark] " + JSONObject()
                 .put("phase", "capacity")
                 .put("candidateCount", images.size)
-                .put("cacheCapacity", IntentVerdictCache.MAX_ENTRIES)
+                .put("cacheCapacity", cache.maxEntries)
                 .put("coldReadyMs", coldReadyMs)
                 .put("coldDecodeMs", coldTimings.decodeNanos / 1_000_000.0)
                 .put("coldNativeMs", coldTimings.nativeRecognitionNanos / 1_000_000.0)
