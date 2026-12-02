@@ -24,16 +24,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  measure:
+  build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
-    strategy:
-      fail-fast: false
-      matrix:
-        size: ${{ fromJSON(inputs.workload == 'matrix' && '[100,1000]' || '[100]') }}
-    env:
-      GALLERY_ROWS: ${{ matrix.size }}
-      GALLERY_ROUNDS: ${{ inputs.workload == 'matrix' && '3' || '1' }}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -45,6 +38,57 @@ jobs:
           cache: gradle
       - name: Build debug and fixture preflight APKs
         run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: Record build revision and APK hashes
+        run: |
+          mkdir gallery-apks
+          cp app/build/outputs/apk/debug/app-debug.apk gallery-apks/
+          cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk gallery-apks/
+          git rev-parse HEAD > gallery-apks/head.txt
+          cd gallery-apks
+          sha256sum app-debug.apk app-debug-androidTest.apk > sha256.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gallery-entry-apks
+          path: gallery-apks/
+          if-no-files-found: error
+
+  measure:
+    name: Measure ${{ matrix.size }} rows, replicate ${{ matrix.replicate }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        size: ${{ fromJSON(inputs.workload == 'matrix' && '[100,1000]' || '[100]') }}
+        replicate: ${{ fromJSON(inputs.workload == 'matrix' && '[1,2,3]' || '[1]') }}
+    env:
+      GALLERY_ROWS: ${{ matrix.size }}
+      GALLERY_REPLICATE: ${{ matrix.replicate }}
+      GALLERY_ROUNDS: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Record the independent job and replicate
+        run: |
+          mkdir gallery-evidence
+          printf '{"workflowRunId":"%s","workflowRunAttempt":"%s","job":"%s","checkout":"%s","libraryRows":%s,"replicate":%s}\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" "$(git rev-parse HEAD)" \
+            "$GALLERY_ROWS" "$GALLERY_REPLICATE" > gallery-evidence/replicate.json
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: gallery-entry-apks
+          path: gallery-apks/
+      - name: Verify and stage the exact build APKs
+        run: |
+          test "$(cat gallery-apks/head.txt)" = "$(git rev-parse HEAD)"
+          (cd gallery-apks && sha256sum -c sha256.txt)
+          cp gallery-apks/head.txt gallery-evidence/build-head.txt
+          cp gallery-apks/sha256.txt gallery-evidence/build-apk-sha256.txt
+          mkdir -p app/build/outputs/apk/debug app/build/outputs/apk/androidTest/debug
+          cp gallery-apks/app-debug.apk app/build/outputs/apk/debug/
+          cp gallery-apks/app-debug-androidTest.apk app/build/outputs/apk/androidTest/debug/
       - name: Prepare image library and KVM
         run: |
           python3 -m pip install --disable-pip-version-check Pillow==10.4.0
@@ -67,7 +111,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: gallery-entry-${{ inputs.workload || 'probe' }}-${{ matrix.size }}
+          name: gallery-entry-${{ inputs.workload || 'probe' }}-${{ matrix.size }}-replicate-${{ matrix.replicate }}
           path: |
             gallery-evidence/
             !gallery-evidence/fixture-files/**
