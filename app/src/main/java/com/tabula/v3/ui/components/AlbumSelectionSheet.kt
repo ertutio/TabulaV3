@@ -33,6 +33,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -87,10 +88,13 @@ fun AlbumSelectionSheet(
     val isDarkTheme = LocalIsDarkTheme.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     
+    val glassEnabled = LocalLiquidGlassEnabled.current
+
     // 颜色配置
     val backgroundColor = if (isDarkTheme) Color(0xFF1C1C1E) else Color.White
     val textColor = if (isDarkTheme) Color.White else Color(0xFF1C1C1E)
-    val secondaryTextColor = if (isDarkTheme) Color(0xFF8E8E93) else Color(0xFF8E8E93)
+    val secondaryTextColor = if (!glassEnabled) Color(0xFF8E8E93)
+        else if (isDarkTheme) Color(0xFFAEAEB2) else Color(0xFF636366)
     val dividerColor = if (isDarkTheme) Color(0xFF38383A) else Color(0xFFE5E5EA)
     
     // 图片映射
@@ -116,98 +120,118 @@ fun AlbumSelectionSheet(
             )
         }
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-        ) {
-            // 标题
-            Text(
-                text = "选择相册",
-                color = textColor,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.SemiBold,
+        val sheetContent: @Composable () -> Unit = {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 8.dp)
-            )
-            
-            // 图集列表
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f, fill = false)
-                    .padding(bottom = 16.dp)
+                    .navigationBarsPadding()
             ) {
-                // 第一项：新建图集
-                item(key = "create_new") {
-                    CreateNewAlbumRow(
-                        onClick = {
-                            HapticFeedback.lightTap(context)
-                            onCreateNewAlbum()
-                        },
-                        textColor = textColor,
-                        secondaryTextColor = secondaryTextColor,
-                        isDarkTheme = isDarkTheme
-                    )
-                    HorizontalDivider(
-                        color = dividerColor,
-                        thickness = 0.5.dp,
-                        modifier = Modifier.padding(start = 80.dp)
-                    )
-                }
-                
-                // 路线图 #83 第 3 项：最近归档过的图集置顶一排。
-                // 与下方完整列表同时可见——这里是捷径，不是筛选。
-                if (recentAlbums.isNotEmpty()) {
-                    item(key = "recent_albums") {
-                        RecentAlbumsRow(
-                            albums = recentAlbums,
-                            allImages = allImages,
-                            onAlbumSelected = {
+                // 标题
+                Text(
+                    text = "选择相册",
+                    color = textColor,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 8.dp)
+                )
+
+                // 图集列表
+                LazyColumn(
+                    modifier = Modifier
+                        .testTag("archive_album_list")
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .padding(bottom = 16.dp)
+                ) {
+                    // 第一项：新建图集
+                    item(key = "create_new") {
+                        CreateNewAlbumRow(
+                            onClick = {
                                 HapticFeedback.lightTap(context)
-                                onAlbumSelected(it)
+                                onCreateNewAlbum()
                             },
                             textColor = textColor,
                             secondaryTextColor = secondaryTextColor,
-                            dividerColor = dividerColor,
                             isDarkTheme = isDarkTheme
                         )
-                    }
-                }
-
-                // 图集列表
-                items(albums, key = { it.id }) { album ->
-                    val coverImage = album.coverImageId?.let { coverId ->
-                        resolveCoverRow(album.coverVolumeName, coverId, imageMap[coverId].orEmpty())
-                    }
-                    
-                    AlbumSelectionRow(
-                        album = album,
-                        coverImage = coverImage,
-                        onClick = {
-                            HapticFeedback.lightTap(context)
-                            onAlbumSelected(album)
-                        },
-                        textColor = textColor,
-                        secondaryTextColor = secondaryTextColor,
-                        isDarkTheme = isDarkTheme
-                    )
-                    
-                    // 分隔线（最后一个不显示）
-                    if (album != albums.lastOrNull()) {
                         HorizontalDivider(
                             color = dividerColor,
                             thickness = 0.5.dp,
                             modifier = Modifier.padding(start = 80.dp)
                         )
                     }
-                }                
-                // 底部留白
-                item {
-                    Spacer(modifier = Modifier.height(20.dp))
+
+                    // 路线图 #83 第 3 项：最近归档过的图集置顶一排。
+                    // 与下方完整列表同时可见——这里是捷径，不是筛选。
+                    if (recentAlbums.isNotEmpty()) {
+                        item(key = "recent_albums") {
+                            RecentAlbumsRow(
+                                albums = recentAlbums,
+                                allImages = allImages,
+                                onAlbumSelected = {
+                                    HapticFeedback.lightTap(context)
+                                    onAlbumSelected(it)
+                                },
+                                textColor = textColor,
+                                secondaryTextColor = secondaryTextColor,
+                                dividerColor = dividerColor,
+                                isDarkTheme = isDarkTheme
+                            )
+                        }
+                    }
+
+                    // 图集列表
+                    items(albums, key = { it.id }) { album ->
+                        val coverImage = album.coverImageId?.let { coverId ->
+                            resolveCoverRow(album.coverVolumeName, coverId, imageMap[coverId].orEmpty())
+                        }
+
+                        AlbumSelectionRow(
+                            album = album,
+                            coverImage = coverImage,
+                            onClick = {
+                                HapticFeedback.lightTap(context)
+                                onAlbumSelected(album)
+                            },
+                            textColor = textColor,
+                            secondaryTextColor = secondaryTextColor,
+                            isDarkTheme = isDarkTheme
+                        )
+
+                        // 分隔线（最后一个不显示）
+                        if (album != albums.lastOrNull()) {
+                            HorizontalDivider(
+                                color = dividerColor,
+                                thickness = 0.5.dp,
+                                modifier = Modifier.padding(start = 80.dp)
+                            )
+                        }
+                    }
+                    // 底部留白
+                    item {
+                        Spacer(modifier = Modifier.height(20.dp))
+                    }
                 }
             }
+        }
+        if (glassEnabled) {
+            PhysicalLiquidGlassBox(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                config = PhysicalLiquidGlassConfig.iOSCleanGlass.copy(
+                    cornerRadius = 20.dp,
+                    surfaceAlpha = 0.12f,
+                    tintStrength = 0.08f,
+                    topRimLightAlpha = 0.35f,
+                    bottomInnerHighlightAlpha = 0f,
+                    topInnerDarkAlpha = 0f
+                ),
+                contentAlignment = Alignment.TopStart
+            ) { sheetContent() }
+        } else {
+            sheetContent()
         }
     }
 }

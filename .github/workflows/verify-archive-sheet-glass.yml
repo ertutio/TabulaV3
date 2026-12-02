@@ -1,0 +1,95 @@
+name: Verify archive sheet glass pilot
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/verify-archive-sheet-glass.yml'
+      - 'app/src/main/java/com/tabula/v3/ui/components/AlbumSelectionSheet.kt'
+      - 'app/src/androidTest/java/com/tabula/v3/ArchiveSheetGlassDeviceTest.kt'
+      - 'tools/summarize-archive-glass-frames.py'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
+      - run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:assembleDebug :app:assembleDebugAndroidTest
+      - run: |
+          mkdir -p device-apks
+          cp app/build/outputs/apk/debug/app-debug.apk device-apks/
+          cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk device-apks/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: archive-sheet-apks
+          path: device-apks/
+  device:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [31, 35]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: archive-sheet-apks
+          path: apks
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 3072M
+          disk-size: 8G
+          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
+          disable-animations: true
+          script: |
+            set -eux
+            mkdir -p evidence
+            adb install -r apks/app-debug.apk
+            adb install -r apks/app-debug-androidTest.apk
+            adb shell getprop ro.build.fingerprint > evidence/environment.txt
+            adb shell wm size >> evidence/environment.txt
+            adb shell wm density >> evidence/environment.txt
+            sha256sum apks/*.apk >> evidence/environment.txt
+            timeout 600s adb shell am instrument -w -r -e class com.tabula.v3.ArchiveSheetGlassDeviceTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > evidence/instrumentation.txt 2>&1 || true
+            cat evidence/instrumentation.txt
+            adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/archive-glass-evidence evidence/measurements || true
+            grep -Fx 'OK (5 tests)' evidence/instrumentation.txt
+            test -s evidence/measurements/off-framestats.txt
+            test -s evidence/measurements/on-framestats.txt
+            test -s evidence/measurements/off.png
+            test -s evidence/measurements/on.png
+      - name: Summarize effective frame rows
+        if: always()
+        run: |
+          mkdir -p evidence
+          python3 tools/summarize-archive-glass-frames.py evidence/measurements | tee evidence/frame-summary.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: archive-sheet-api-${{ matrix.api }}-${{ github.sha }}
+          path: evidence/
+          if-no-files-found: warn
