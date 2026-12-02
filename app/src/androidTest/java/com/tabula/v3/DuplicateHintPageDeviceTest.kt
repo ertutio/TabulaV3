@@ -735,7 +735,7 @@ class DuplicateHintPageDeviceTest {
     }
 
     @Test
-    fun visualComparisonClosesWhenCandidateDisappearsAndExcludesOtherRecycledPhoto() = runBlocking {
+    fun visualComparisonClosesWhenCandidateDisappearsAndExcludesOtherRecycledPhoto(): Unit = runBlocking {
         val source = awaitImageOf(insertVisualVersion("100", "Visual originals", 92))
         val recycled = awaitImageOf(insertVisualVersion("101", "Another recycled album", 87))
         val candidate = awaitImageOf(insertVisualVersion("900", "Visual exports", 75))
@@ -751,9 +751,27 @@ class DuplicateHintPageDeviceTest {
         assertEquals(1, ctx.contentResolver.delete(candidate.uri, null, null))
         waitFor("已选 1 项")
         assertFalse(screenTexts().contains(candidate.displayName))
+        assertEquals("删除的候选 URI 必须从 MediaStore 消失", null, visualFixtureIdentity(candidate.uri))
+        assertEquals(source.mediaIdentityKey(), visualFixtureIdentity(source.uri))
+        assertEquals(recycled.mediaIdentityKey(), visualFixtureIdentity(recycled.uri))
 
         tap("可能是其他版本")
-        waitFor("在已检查的图库照片中未找到可能的版本")
+        val terminalMessages = setOf("在已检查的图库照片中未找到可能的版本", "无法读取待比较的图库照片")
+        val deadline = now() + 30_000
+        var reopenedTexts = emptySet<String>()
+        while (now() < deadline) {
+            reopenedTexts = screenTexts()
+            if (reopenedTexts.any { it in terminalMessages }) break
+            android.os.SystemClock.sleep(200)
+        }
+        val result = reopenedTexts.singleOrNull { it in terminalMessages }
+        assertTrue("重开比对必须完成且无可显示候选，实际为 $reopenedTexts", result != null)
+        assertTrue("必须观察比对窗口", "返回回收站" in reopenedTexts)
+        assertFalse("不得显示已删除候选", candidate.displayName in reopenedTexts)
+        assertFalse("不得比较另一个回收站成员", recycled.displayName in reopenedTexts)
+        assertFalse("无候选时不得显示下一张", "下一张" in reopenedTexts)
+        android.util.Log.i("DupHintPage", "visual candidate removed: exact MediaStore identities checked; reopen result=$result")
+        saveVisualEvidence("recycle-visual-candidate-removed")
         shell("input keyevent KEYCODE_BACK")
         waitFor("已选 1 项")
         assertTrue(tapByBounds(recycled.displayName))
@@ -763,6 +781,18 @@ class DuplicateHintPageDeviceTest {
             setOf(source.mediaIdentityKey(), recycled.mediaIdentityKey()),
             bin.loadRecycleBin().map { it.mediaIdentityKey() }.toSet()
         )
+    }
+
+    private fun visualFixtureIdentity(uri: Uri): String? {
+        val projection = arrayOf(MediaStore.MediaColumns.VOLUME_NAME, MediaStore.MediaColumns._ID)
+        val cursor = checkNotNull(ctx.contentResolver.query(uri, projection, null, null, null)) {
+            "MediaStore did not return a cursor for fixture $uri"
+        }
+        return cursor.use {
+            if (!it.moveToFirst()) return@use null
+            assertEquals("Fixture URI must identify exactly one row: $uri", 1, it.count)
+            "${it.getString(0)}|${it.getLong(1)}"
+        }
     }
 
     private fun insertVisualVersion(amount: String, album: String, quality: Int): Uri {
