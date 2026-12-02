@@ -2206,7 +2206,7 @@ private fun TabulaApp(
                                 "intentSaving=$intentBatchSaving burstCommitting=$burstCommitting"
                         }
                         if (accepted) {
-                            if (receipt != null) {
+                            if (BuildConfig.DEBUG && receipt != null) {
                                 Log.i("SubmitUndoBenchmark", JSONObject()
                                     .put("phase", "intent-undo-accepted")
                                     .put("atElapsedMs", SystemClock.elapsedRealtime())
