@@ -2,6 +2,8 @@ package com.tabula.v3
 
 import android.os.Build
 import android.graphics.Bitmap
+import android.graphics.Rect
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -85,12 +87,46 @@ class ArchiveSheetGlassDeviceTest {
             assertTrue("$label should contain visible foreground pixels", values.max() - values.min() > 0.12f)
             return values
         }
+        val diagnostics = File(out, "diagnostics.txt")
+        diagnostics.writeText("")
+        fun record(message: String) { diagnostics.appendText("$message\n") }
+        fun find(node: AccessibilityNodeInfo?, text: String): AccessibilityNodeInfo? {
+            if (node == null) return null
+            if (node.text?.toString() == text || node.contentDescription?.toString() == text) return node
+            for (i in 0 until node.childCount) find(node.getChild(i), text)?.let { return it }
+            return null
+        }
+        fun focused(stage: String, dismissLauncherAnr: Boolean) {
+            var root = ins.uiAutomation.rootInActiveWindow
+            if (dismissLauncherAnr && root != null &&
+                find(root, "Pixel Launcher isn't responding") != null) {
+                record("$stage recognized Pixel Launcher ANR; outside measurement")
+                val label = requireNotNull(find(root, "Close app"))
+                val button = generateSequence(label) { it.parent }.firstOrNull { it.isClickable }
+                check(button?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true)
+                android.os.SystemClock.sleep(500)
+                root = ins.uiAutomation.rootInActiveWindow
+            }
+            val owner = root?.packageName?.toString()
+            val title = find(root, "选择相册")
+            record("$stage owner=$owner titleVisible=${title?.isVisibleToUser} window=${root?.windowId}")
+            check(owner == ctx.packageName && title?.isVisibleToUser == true) {
+                "$stage target dialog not in active foreground: $owner"
+            }
+        }
+        fun rowBounds(name: String): Rect {
+            val root = requireNotNull(ins.uiAutomation.rootInActiveWindow)
+            val node = requireNotNull(find(root, name)) { "Missing visible $name" }
+            check(node.isVisibleToUser)
+            return Rect().also(node::getBoundsInScreen)
+        }
         var offTitle: List<Float>? = null
         var offIcon: List<Float>? = null
         val scrollEvidence = StringBuilder()
         for (enabled in listOf(false, true)) {
             rule.runOnIdle { requested = enabled }
             rule.waitForIdle()
+            focused("before-${if (enabled) "on" else "off"}", dismissLauncherAnr = true)
             rule.onNodeWithTag("archive_album_list").performScrollToIndex(0)
             rule.waitForIdle()
             rule.onNodeWithText("选择相册").assertIsDisplayed()
@@ -108,19 +144,30 @@ class ArchiveSheetGlassDeviceTest {
                 finally { screenshot.recycle() }
             }
             shell("dumpsys gfxinfo ${ctx.packageName} reset")
+            try {
             repeat(3) { round ->
                 val list = rule.onNodeWithTag("archive_album_list")
                 list.performScrollToIndex(0)
                 rule.waitForIdle()
+                focused("$label-$round-before", dismissLauncherAnr = false)
+                val start = rowBounds("Fixture album 06")
+                val end = rowBounds("Fixture album 02")
                 val before = list.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
-                list.performTouchInput { swipeUp() }
+                val x = start.centerX()
+                record("$label-$round swipe start=$start end=$end axisBefore=$before")
+                shell("input swipe $x ${start.centerY()} $x ${end.centerY()} 500")
                 rule.waitForIdle()
+                focused("$label-$round-after", dismissLauncherAnr = false)
                 val after = list.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
+                record("$label-$round axisAfter=$after")
                 assertTrue("$label round $round: scroll did not move: $before -> $after", after > before)
                 scrollEvidence.append("$label round=$round before=$before after=$after\n")
+                File(out, "scrolls.txt").writeText(scrollEvidence.toString())
             }
             rule.waitForIdle()
-            File(out, "$label-framestats.txt").writeText(shell("dumpsys gfxinfo ${ctx.packageName} framestats"))
+            } finally {
+                File(out, "$label-framestats.txt").writeText(shell("dumpsys gfxinfo ${ctx.packageName} framestats"))
+            }
         }
         File(out, "scrolls.txt").writeText(scrollEvidence.toString())
         File(out, "conditions.txt").writeText("sdk=${Build.VERSION.SDK_INT}\nrequested=off,on\neffectiveOn=${Build.VERSION.SDK_INT >= 35}\nscene=direct-composable-sheet; light; 25 identical album rows; 3 verified upward swipes, reset to top before each\n")
