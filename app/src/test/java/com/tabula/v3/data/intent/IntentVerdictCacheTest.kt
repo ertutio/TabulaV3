@@ -276,19 +276,66 @@ class IntentVerdictCacheTest {
     }
 
     @Test
+    fun defaultCacheReusesLegacyEntriesAndGrowsWithoutMigration() {
+        val legacyCache = IntentVerdictCache(prefs, maxEntries = 400)
+        val legacy = (1..400).map { IntentVerdictCache.Write("photo-$it", verdict, "fp-$it") }
+        legacyCache.writeBatch(legacy, "engine-v1", "assist-off")
+
+        val upgraded = IntentVerdictCache(prefs)
+        val additional = (401..1_200).map { IntentVerdictCache.Write("photo-$it", verdict, "fp-$it") }
+        upgraded.writeBatch(additional, "engine-v1", "assist-off")
+        assertEquals(1_200, upgraded.size())
+        for (entry in legacy) {
+            assertNotNull(upgraded.read(entry.identityKey, entry.mediaFingerprint, "engine-v1", "assist-off", now))
+        }
+        assertNull(upgraded.read("photo-1", "changed-fingerprint", "engine-v1", "assist-off", now))
+    }
+
+    @Test
     fun batchEvictionCapsVerdictsAndKeepsUnrelatedPreferences() {
         prefs.edit().putString("unrelated", "kept").apply()
         cache.write("old", verdict, "old-fp", "engine-v1", "assist-off")
-        val writes = (1..405).map { IntentVerdictCache.Write("new-$it", verdict, "fp-$it") }
+        val writes = (1..1_205).map { IntentVerdictCache.Write("new-$it", verdict, "fp-$it") }
 
         cache.writeBatch(writes, "engine-v1", "assist-off")
 
-        assertEquals(400, cache.size())
+        assertEquals(1_200, cache.size())
         assertEquals("kept", prefs.getString("unrelated", null))
         assertNull(cache.read("old", "old-fp", "engine-v1", "assist-off"))
         assertNull(cache.read("new-5", "fp-5", "engine-v1", "assist-off"))
         assertNotNull(cache.read("new-6", "fp-6", "engine-v1", "assist-off"))
-        assertNotNull(cache.read("new-405", "fp-405", "engine-v1", "assist-off"))
+        assertNotNull(cache.read("new-1205", "fp-1205", "engine-v1", "assist-off"))
+    }
+
+    /**
+     * 第 1,201 条写入后的淘汰结果必须**落盘可复现**：重开一个新实例读同一份
+     * preferences，保留集合应当与写入时完全一致，而不是只在内存里看起来对。
+     *
+     * 这条补的是 #121 复核里发现的缺口：原有测试只断言写入后同实例的
+     * `size()` 与首尾命中，没有验证「重开后保留的到底是哪 1,200 条」。
+     */
+    @Test
+    fun evictionSurvivesReopenWithTheSameRetainedSet() {
+        val first = IntentVerdictCache(prefs)
+        val writes = (1..1_201).map { IntentVerdictCache.Write("photo-$it", verdict, "fp-$it") }
+        first.writeBatch(writes, "engine-v1", "assist-off")
+        assertEquals(1_200, first.size())
+
+        val retainedBeforeReopen = first.retainedIdentityKeys()
+        // 写入顺序即时间序：淘汰最旧的 1 条，保留 photo-2..photo-1201。
+        assertEquals(1_200, retainedBeforeReopen.size)
+        assertFalse("photo-1", retainedBeforeReopen.contains("photo-1"))
+        assertTrue("photo-2", retainedBeforeReopen.contains("photo-2"))
+        assertTrue("photo-1201", retainedBeforeReopen.contains("photo-1201"))
+
+        // 新实例、同一份 preferences：模拟进程重启后的冷读。
+        val reopened = IntentVerdictCache(prefs)
+        assertEquals(1_200, reopened.size())
+        assertEquals("重开后保留集合必须与写入时一致", retainedBeforeReopen, reopened.retainedIdentityKeys())
+
+        assertNull(reopened.read("photo-1", "fp-1", "engine-v1", "assist-off", now))
+        assertNotNull(reopened.read("photo-2", "fp-2", "engine-v1", "assist-off", now))
+        assertNotNull(reopened.read("photo-1201", "fp-1201", "engine-v1", "assist-off", now))
     }
 
     @Test
