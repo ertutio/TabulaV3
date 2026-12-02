@@ -46,6 +46,7 @@ class ArchiveSheetRealDeckDeviceTest {
         File(out, "conditions.txt").writeText(
             "sdk=${Build.VERSION.SDK_INT}\nmode=${if (paired) "paired" else "probe"}\n" +
                 "requested=${if (paired) "off,on" else "off"}\neffectiveOn=${paired && Build.VERSION.SDK_INT >= 35}\n" +
+                "windowObservation=${if (Build.VERSION.SDK_INT >= 34) "clearCache" else "resetSameServiceInfo"}\n" +
                 "scene=real Deck swipe to archive; opaque sheet; light paired frames; 25 fixture albums\n"
         )
         val serviceInfo = automation.serviceInfo
@@ -146,7 +147,7 @@ class ArchiveSheetRealDeckDeviceTest {
                     val moved = observeRows(window.window.id, first.first, 6_000)
                     record("$label round=$round after=${rowPositions(moved)}")
                     if (moved.isEmpty() || moved.first().first <= first.first) {
-                        val sameWindow = targetWindow(sheetTitle)?.takeIf { it.window.id == window.window.id }
+                        val sameWindow = targetWindow(sheetTitle, window.window.id)
                         automation.takeScreenshot()?.let { save(it, "$label-physical-scroll-failure") }
                         File(out, "$label-framestats.txt").writeText(shell("dumpsys gfxinfo ${context.packageName} framestats"))
                         // A separate accessibility action distinguishes a blocked touch from an immovable list.
@@ -162,6 +163,8 @@ class ArchiveSheetRealDeckDeviceTest {
                 val frames = File(out, "$label-framestats.txt")
                 if (!frames.isFile) frames.writeText(shell("dumpsys gfxinfo ${context.packageName} framestats"))
             }
+            check(targetWindow(sheetTitle, window.window.id) != null) { "archive modal changed after the measured scroll" }
+            save(requireNotNull(automation.takeScreenshot()), "$label-after-scroll")
             pixels
         }
     }
@@ -183,11 +186,22 @@ class ArchiveSheetRealDeckDeviceTest {
         return sheet
     }
 
-    private fun targetWindow(title: String): AppWindow? =
-        automation.windows.asSequence().filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && (it.isFocused || it.isActive) }
+    private fun targetWindow(title: String, windowId: Int? = null): AppWindow? {
+        // A scrolled Dialog can keep serving cached descendants from its previous viewport.
+        if (Build.VERSION.SDK_INT >= 34) {
+            automation.clearCache()
+        } else {
+            // Android 12 clears the client cache when it reapplies these unchanged settings.
+            automation.serviceInfo = automation.serviceInfo
+        }
+        return automation.windows.asSequence().filter {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION && (it.isFocused || it.isActive) &&
+                (windowId == null || it.id == windowId)
+        }
             .mapNotNull { window -> window.root?.let { AppWindow(window, it) } }
             .firstOrNull { it.root.packageName?.toString() == context.packageName &&
                 find(it.root, title)?.isVisibleToUser == true }
+    }
 
     private fun waitForWindow(stage: String, title: String): AppWindow {
         val end = SystemClock.uptimeMillis() + 25_000
@@ -230,8 +244,8 @@ class ArchiveSheetRealDeckDeviceTest {
         val end = SystemClock.uptimeMillis() + timeoutMs
         var rows = emptyList<Pair<Int, AccessibilityNodeInfo>>()
         while (SystemClock.uptimeMillis() < end) {
-            val current = targetWindow(sheetTitle)
-            if (current?.window?.id == windowId) {
+            val current = targetWindow(sheetTitle, windowId)
+            if (current != null) {
                 rows = visibleRows(current.root).sortedBy { bounds(it.second).centerY() }
                 if (rows.firstOrNull()?.first?.let { it > previousFirst } == true) break
             }
