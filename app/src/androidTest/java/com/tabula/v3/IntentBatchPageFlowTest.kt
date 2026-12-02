@@ -13,8 +13,11 @@ import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tabula.v3.data.cleanup.cleanupIdentityKey
+import com.tabula.v3.data.cleanup.StagedCleanupRules
+import com.tabula.v3.data.cleanup.StagedSourceKey
 import com.tabula.v3.data.intent.IntentAssistKeyStore
 import com.tabula.v3.data.intent.IntentCommitGuard
+import com.tabula.v3.data.intent.IntentRules
 import com.tabula.v3.data.intent.IntentTesseractFactory
 import com.tabula.v3.data.intent.IntentVerdictCache
 import com.tabula.v3.data.intent.OcrResult
@@ -863,6 +866,163 @@ class IntentBatchPageFlowTest {
     @Test
     fun scanAllSubmitFreezesSelectionAndUndoRestoresExactlyThoseItems() =
         verifyScanAllDuringLastRecognition(submit = true)
+
+    @Test
+    fun earlyFirstSegmentCanStopWithMixedCacheAndPreserveSelection() =
+        verifyEarlyFirstSegment(submit = false)
+
+    @Test
+    fun earlyFirstSegmentSubmitRechecksFrozenSelection() =
+        verifyEarlyFirstSegment(submit = true)
+
+    private fun verifyEarlyFirstSegment(submit: Boolean) {
+        val fixture = UUID.randomUUID().toString().take(8)
+        val images = stageSegmentImages(fixture, count = 35)
+        val cache = IntentVerdictCache(
+            ctx.getSharedPreferences("tabula_intent_verdicts", android.content.Context.MODE_PRIVATE)
+        )
+        val gallery = LocalImageRepository(ctx)
+        val ordered = StagedCleanupRules.select(
+            allImages = runBlocking { gallery.loadAllData().allImages },
+            sources = listOf(StagedSourceKey("external_primary", "dcim/segments-$fixture")),
+            nowMillis = System.currentTimeMillis()
+        ).allCandidateImages
+        assertEquals(35, ordered.size)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val returned = CountDownLatch(1)
+        val rebuildEntered = CountDownLatch(1)
+        val releaseRebuild = CountDownLatch(1)
+        val calls = AtomicInteger()
+        val recognizer = segmentRecognizer(fixture) {
+            when (calls.incrementAndGet()) {
+                1, 2 -> expiredCoupon
+                9 -> {
+                    entered.countDown()
+                    check(release.await(90, TimeUnit.SECONDS))
+                    returned.countDown()
+                    expiredCoupon
+                }
+                10 -> {
+                    if (submit) {
+                        rebuildEntered.countDown()
+                        check(releaseRebuild.await(90, TimeUnit.SECONDS))
+                    }
+                    protectedOrder
+                }
+                else -> protectedOrder
+            }
+        }
+        val seeded = ordered.first()
+        if (!submit) {
+            val now = System.currentTimeMillis()
+            val verdict = IntentRules.classify(protectedOrder.lines, seeded.dateAdded, now, 0.95f)
+            cache.write(
+                cleanupIdentityKey(seeded), verdict,
+                IntentVerdictCache.mediaFingerprint(seeded.volumeName, seeded.id, seeded.size, seeded.dateModified),
+                recognizer.engineId, "assist-off"
+            )
+        }
+        IntentTesseractFactory.override(recognizer)
+        val checked = if (submit) 8 else 9
+        val publishedKeys = ordered.take(checked).mapTo(mutableSetOf(), ::cleanupIdentityKey)
+        try {
+            startApp()
+            openStagedCleanupCandidates(hasSelectedSource = true)
+            openIntentBatch()
+            assertTrue("The ninth cache miss must still be running", entered.await(30, TimeUnit.SECONDS))
+            waitForTextContaining("已检查 $checked / 35 张")
+            waitForTextContaining("候选 2 张")
+            assertTrue(screenTexts().contains("停止"))
+            assertFalse(screenTexts().any { it == "继续扫描" || it == "继续扫完" })
+            assertEquals(publishedKeys, cache.retainedIdentityKeys())
+            val picks = ordered.drop(if (submit) 0 else 1).take(2)
+            assertTrue(tapIntentThumb(picks[0].displayName, expectedSelected = 1))
+            if (submit) {
+                assertTrue(tapIntentThumb(picks[1].displayName, expectedSelected = 2))
+                val retained = cleanupIdentityKey(picks[1])
+                prefs.retainStagedCleanupImages(listOf(retained))
+                try {
+                    assertTrue("The early selection can be submitted during OCR", clickSubmit())
+                    val bin = RecycleBinManager.getInstance(ctx)
+                    assertEquals(setOf(picks[0].mediaIdentityKey()),
+                        runBlocking { bin.loadRecycleBin().map { it.mediaIdentityKey() }.toSet() })
+                    waitForTextContaining("已移入回收站 1 张")
+                    assertEquals(publishedKeys, cache.retainedIdentityKeys())
+                    captureScanAllEvidence(ins, ctx, "early-first-segment-submit")
+                    release.countDown()
+                    assertTrue(returned.await(10, TimeUnit.SECONDS))
+                    assertTrue("The post-submit rebuild is held before it can write its own verdicts",
+                        rebuildEntered.await(30, TimeUnit.SECONDS))
+                    ins.waitForIdleSync()
+                    assertEquals(publishedKeys, cache.retainedIdentityKeys())
+                    assertEquals(setOf(picks[0].mediaIdentityKey()),
+                        runBlocking { bin.loadRecycleBin().map { it.mediaIdentityKey() }.toSet() })
+                    assertTrue(screenTexts().any { it.contains("已移入回收站 1 张") })
+                } finally {
+                    prefs.releaseStagedCleanupRetention(listOf(retained))
+                }
+            } else {
+                waitForTextContaining("复用缓存 1 张")
+                tap("停止")
+                waitForTextContaining("已停止检查")
+                release.countDown()
+                assertTrue(returned.await(10, TimeUnit.SECONDS))
+                ins.waitForIdleSync()
+                waitForTextContaining("已检查 9 / 35 张")
+                assertEquals(publishedKeys, cache.retainedIdentityKeys())
+                assertTrue(waitForSelectedCount(1))
+                captureScanAllEvidence(ins, ctx, "early-first-segment-stopped")
+                tap("继续扫描")
+                waitForTextContaining("继续扫完")
+                waitForTextContaining("已检查 25 / 35 张")
+                assertEquals("Resume spends only the 16 tries left in the first segment", 25, calls.get())
+                assertTrue(waitForSelectedCount(1))
+                assertEquals(25, cache.size())
+            }
+        } finally {
+            release.countDown()
+            releaseRebuild.countDown()
+            IntentTesseractFactory.override(null)
+        }
+    }
+
+    @Test
+    fun earlyFirstSegmentKeepsScanningWhenFirstEightAreProtected() {
+        val fixture = UUID.randomUUID().toString().take(8)
+        val images = stageSegmentImages(fixture, count = 30)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val calls = AtomicInteger()
+        IntentTesseractFactory.override(segmentRecognizer(fixture) {
+            when (calls.incrementAndGet()) {
+                9 -> {
+                    entered.countDown()
+                    check(release.await(90, TimeUnit.SECONDS))
+                    protectedOrder
+                }
+                24 -> expiredCoupon
+                else -> protectedOrder
+            }
+        })
+        try {
+            startApp()
+            openStagedCleanupCandidates(hasSelectedSource = true)
+            openIntentBatch()
+            assertTrue(entered.await(30, TimeUnit.SECONDS))
+            waitForTextContaining("停止")
+            assertTrue(images.keys.none { intentListThumbNodes(it).isNotEmpty() })
+            assertFalse(screenTexts().any { it == "继续扫描" || it == "继续扫完" })
+            release.countDown()
+            waitForTextContaining("继续扫完")
+            waitForTextContaining("已检查 24 / 30 张")
+            assertEquals(24, calls.get())
+            assertEquals(1, images.keys.count { intentListThumbNodes(it).isNotEmpty() })
+        } finally {
+            release.countDown()
+            IntentTesseractFactory.override(null)
+        }
+    }
 
     private fun verifyScanAllDuringLastRecognition(submit: Boolean) {
         val fixture = UUID.randomUUID().toString().take(8)

@@ -214,9 +214,11 @@ internal class IntentBatchPageBenchmark {
     private data class BatchSnapshot(
         val status: String?,
         val candidate: String?,
+        val selectableCount: Int?,
         val checked: Int?,
         val total: Int?,
         val complete: Boolean,
+        val scanning: Boolean,
         val continueButton: AccessibilityNodeInfo?,
         val scanAllButton: AccessibilityNodeInfo?
     )
@@ -226,18 +228,23 @@ internal class IntentBatchPageBenchmark {
         if (root.packageName?.toString() != ctx.packageName) return null
         var status: String? = null
         var candidate: String? = null
+        var selectableCount: Int? = null
         var progress: MatchResult? = null
         var complete = false
+        var scanning = false
         var continueButton: AccessibilityNodeInfo? = null
         var scanAllButton: AccessibilityNodeInfo? = null
         val progressPattern = Regex("已检查 (\\d+) / (\\d+) 张")
 
+        val selectablePattern = Regex("候选 (\\d+) 张")
         fun scan(node: AccessibilityNodeInfo?, insideCandidate: Boolean) {
             if (node == null || !node.isVisibleToUser) return
             val label = node.text?.toString()
             if (label?.startsWith("本地识别") == true) status = label
             if (label != null) progressPattern.find(label)?.let { progress = it }
+            if (label != null) selectablePattern.matchEntire(label)?.let { selectableCount = it.groupValues[1].toInt() }
             if (label == "全部检查完成") complete = true
+            if (label == "停止") scanning = true
             if (label == "继续扫描" || label == "继续扫完") {
                 val button = generateSequence(node) { it.parent }.take(5).firstOrNull {
                     it.isVisibleToUser && it.isEnabled && it.isClickable &&
@@ -255,8 +262,8 @@ internal class IntentBatchPageBenchmark {
         }
         scan(root, false)
         return BatchSnapshot(
-            status, candidate, progress?.groupValues?.get(1)?.toInt(),
-            progress?.groupValues?.get(2)?.toInt(), complete, continueButton, scanAllButton
+            status, candidate, selectableCount, progress?.groupValues?.get(1)?.toInt(),
+            progress?.groupValues?.get(2)?.toInt(), complete, scanning, continueButton, scanAllButton
         )
     }
 
@@ -527,6 +534,47 @@ internal class IntentBatchPageBenchmark {
         }
     }
 
+    fun compareFirstPublication(
+        configure: (Boolean, Long) -> Unit,
+        readResult: (String, Set<String>, Long) -> Map<String, String>
+    ) {
+        val fixture = stagePairedFixture(96)
+        val nowMillis = System.currentTimeMillis()
+        val rows = File(ctx.filesDir, "intent-first-publication.jsonl")
+        rows.writeText("")
+        for (order in listOf(listOf("base", "cand"), listOf("cand", "base"))) {
+            val results = order.associateWith { variant ->
+                clearVerdicts()
+                configure(variant == "cand", nowMillis)
+                val activity = launchActivity()
+                try {
+                    awaitAppReady()
+                    openStagedCleanupCandidates()
+                    val measure = measurePass("cold", "scan-all", 96, fixture.names, compareScanAll = true)
+                    assertEquals("One engine invocation per decoded fixture", 96, measure.row.getInt("decodedCount"))
+                    assertTrue("The first real checkbox must have a positive candidate count",
+                        measure.row.getInt("firstSelectableCount") > 0)
+                    val sample = "${order.joinToString("-")}-$variant"
+                    val classifications = readResult(sample, fixture.names, nowMillis)
+                    val result = completedResult(fixture.names, classifications)
+                    val row = measure.row.put("variant", variant)
+                        .put("order", order.joinToString(","))
+                        .put("decisionTimeMillis", nowMillis)
+                        .put("fixtureDigest", fixture.fixtureDigest)
+                        .put("allVerdicts", JSONObject(classifications.toSortedMap()))
+                        .put("rankedNames", JSONArray(result.rankedNames))
+                        .put("tierSummary", result.tierSummary)
+                        .put("protectedSummary", result.protectedSummary)
+                    rows.appendText("$row\n")
+                    result
+                } finally {
+                    finishActivity(activity)
+                }
+            }
+            assertEquals(results.getValue("base"), results.getValue("cand"))
+        }
+    }
+
     private data class CompletedResult(
         val rankedNames: List<String>,
         val tierSummary: String,
@@ -707,6 +755,7 @@ internal class IntentBatchPageBenchmark {
         val deadline = started + if (capacity == null) 240_000L else 1_200_000L
         var firstCandidate: String? = null
         var firstReadyAt = 0L
+        var firstSelectableCount: Int? = null
         var finalStatus: String? = null
         var fullReadyAt = 0L
         val continueClicks = linkedMapOf<Int, Long>()
@@ -717,8 +766,9 @@ internal class IntentBatchPageBenchmark {
                 if (firstCandidate == null && snapshot.candidate != null) {
                     firstCandidate = snapshot.candidate
                     firstReadyAt = observedAt
+                    firstSelectableCount = snapshot.selectableCount
                 }
-                if (mode == "legacy" || snapshot.complete) {
+                if (!snapshot.scanning && (mode == "legacy" || snapshot.complete)) {
                     finalStatus = snapshot.status
                     fullReadyAt = observedAt
                     break
@@ -748,7 +798,14 @@ internal class IntentBatchPageBenchmark {
             ?.groupValues?.get(1)?.toInt() ?: reject("invalid-ocr-status: $ocrStatus", started)
         val hits = Regex("复用缓存 (\\d+) 张").find(ocrStatus)?.groupValues?.get(1)?.toInt() ?: 0
         val peakAfter = peakResidentKiB()
-        val segments = analysisSegments(started, fullReadyAt)
+        val logDeadline = SystemClock.elapsedRealtime() + 3_000L
+        var segments = analysisSegments(started, SystemClock.elapsedRealtime())
+        while (segments.sumOf { it.attempts + it.hits } < attempts + hits &&
+            SystemClock.elapsedRealtime() < logDeadline
+        ) {
+            SystemClock.sleep(50)
+            segments = analysisSegments(started, SystemClock.elapsedRealtime())
+        }
         if ((!compareScanAll && segments.size != continueClicks.size + 1) ||
             segments.sumOf { it.attempts } != attempts || segments.sumOf { it.hits } != hits
         ) {
@@ -780,6 +837,7 @@ internal class IntentBatchPageBenchmark {
         val row = JSONObject()
             .put("phase", "measure").put("cacheState", pass).put("mode", mode)
             .put("candidateCount", candidateCount).put("firstCandidate", result)
+            .put("firstSelectableCount", firstSelectableCount)
             .put("textAssist", false)
             .put("pageElapsedMs", firstReadyAt - started)
             .put("fullScanMs", fullReadyAt - started)
@@ -788,6 +846,7 @@ internal class IntentBatchPageBenchmark {
             .put("nativeRecognitionMs", segments.sumOf { it.recognitionNanos } / 1_000_000.0)
             .put("decodedCount", segments.sumOf { it.decoded })
             .put("ocrAttempts", attempts).put("cacheHits", hits)
+            .put("totalClicks", continueClicks.size + 1)
             .put("processPeakBeforeClickKiB", peakBefore)
             .put("processPeakAtCompletionKiB", peakAfter)
             .put("continueClicks", JSONArray(continueClicks.map { (checked, elapsed) ->

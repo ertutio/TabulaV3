@@ -377,6 +377,19 @@ jobs:
             grep -Fx 'OK (1 test)' device-results/instrumentation-scan-all-96.txt
             test "$(wc -l < device-results/scan-all-96.jsonl)" -eq 2
             for state in benchmark-manual-complete benchmark-auto-complete first-checkpoint zero-candidates running stopped resumed-manual-checkpoint submit-undo; do test -s "device-results/ui/scan-all-$state.png" && test -s "device-results/ui/scan-all-$state.xml" || exit 1; done
+            adb logcat -c
+            timeout 600s adb shell am instrument -w -r -e captureBatchUndo true -e class com.tabula.v3.IntentBatchPageFlowTest#earlyFirstSegmentCanStopWithMixedCacheAndPreserveSelection,com.tabula.v3.IntentBatchPageFlowTest#earlyFirstSegmentSubmitRechecksFrozenSelection,com.tabula.v3.IntentBatchPageFlowTest#earlyFirstSegmentKeepsScanningWhenFirstEightAreProtected com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-first-publication-page.txt 2>&1 || true
+            cat device-results/instrumentation-first-publication-page.txt
+            adb logcat -d > device-results/logcat-first-publication-page.txt
+            adb logcat -c
+            timeout 1000s adb shell am instrument -w -r -e captureBatchUndo true -e class com.tabula.v3.IntentScanAllEntryUiTest#comparesFirstPublicationOn96FixturesInBothOrders com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-first-publication-96.txt 2>&1 || true
+            cat device-results/instrumentation-first-publication-96.txt
+            adb logcat -d -s IntentBatchBenchmark System.out > device-results/logcat-first-publication-96.txt
+            adb exec-out run-as com.tabula.v3.recyclebin.test cat files/intent-first-publication.jsonl > device-results/first-publication-96.jsonl || true
+            adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/batch-undo-evidence device-results/first-publication-ui || true
+            grep -Fx 'OK (3 tests)' device-results/instrumentation-first-publication-page.txt
+            grep -Fx 'OK (1 test)' device-results/instrumentation-first-publication-96.txt
+            test "$(wc -l < device-results/first-publication-96.jsonl)" -eq 4
       - name: Run recovery page regressions
         if: github.event.inputs.run_recovery_only == 'true'
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
@@ -451,6 +464,13 @@ jobs:
               echo '~~~'
               cat device-results/scan-all-96.jsonl
               echo '~~~'
+            fi
+            if [ -s device-results/first-publication-96.jsonl ]; then
+              echo "### First actionable checkbox on 96 fixed fixtures"
+              echo ""
+              echo '| Order | Variant | First checkbox (ms) | Initial selectable | Complete (ms) | OCR calls | Total clicks |'
+              echo '| --- | --- | ---: | ---: | ---: | ---: | ---: |'
+              python3 -c 'import json, sys; keys = ("order", "variant", "pageElapsedMs", "firstSelectableCount", "fullScanMs", "decodedCount", "totalClicks"); print("\n".join("| " + " | ".join(str(row[key]) for key in keys) + " |" for row in map(json.loads, sys.stdin)))' < device-results/first-publication-96.jsonl
             fi
             echo "### OCR large batch (#105)"
             echo '```'

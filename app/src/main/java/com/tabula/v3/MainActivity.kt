@@ -212,8 +212,8 @@ private const val MAX_DEFAULT_STAGED_SOURCES = 3
  */
 private const val MAX_INTENT_BATCH = 10
 
-/** 候选的媒体身份键，与暂存清理同口径（卷|ID）。 */
 private const val INTENT_SCAN_OCR_BUDGET = 24
+private const val INTENT_FIRST_PUBLICATION_OCR_ATTEMPTS = 8
 
 private data class IntentSelectionSnapshot(
     val contentDigest: String,
@@ -237,6 +237,7 @@ private data class IntentScan(
     val ocrAttempts: Int = 0,
     val cacheHits: Int = 0,
     val elapsedMillis: Long = 0,
+    val firstSegmentOcrRemaining: Int? = null,
     val benchmarkCandidateDigest: String? = intentBenchmarkCandidateDigest(images)
 )
 
@@ -353,6 +354,12 @@ class MainActivity : ComponentActivity() {
         /** Set before launching the activity from the paired Android benchmark. */
         @Volatile
         internal var intentVerdictCapacityForBenchmark: Int? = null
+
+        @Volatile
+        internal var intentEarlyPublicationForBenchmark: Boolean? = null
+
+        @Volatile
+        internal var intentDecisionTimeForBenchmark: Long? = null
     }
 
     private var hasPermission by mutableStateOf(false)
@@ -1340,7 +1347,8 @@ private fun TabulaApp(
         // 候选范围 = 暂存清理当前看到的全部照片（含未到期的，排序可以解释它们为什么排后面）
         val initialScan = checkpoint ?: IntentScan(
             images = stagedCleanupSelection?.allCandidateImages.orEmpty(),
-            nowMillis = System.currentTimeMillis(),
+            nowMillis = (if (BuildConfig.DEBUG) MainActivity.intentDecisionTimeForBenchmark else null)
+                ?: System.currentTimeMillis(),
             timeZone = java.util.TimeZone.getDefault(),
             retainedKeys = preferences.stagedCleanupRetainedIdentityKeys,
             usedTextAssist = allowAssist,
@@ -1349,10 +1357,55 @@ private fun TabulaApp(
         )
         if (selectionsToRecheck.isNotEmpty() && initialScan.images.isNotEmpty()) intentScan = initialScan
         val scanAll = continueToEnd && checkpoint != null && !allowAssist
+        val earlyPublication = checkpoint == null && !allowAssist &&
+            (!BuildConfig.DEBUG || MainActivity.intentEarlyPublicationForBenchmark != false)
 
         intentBatchJob = scope.launch {
             try {
                 var scan = initialScan
+                fun publish(
+                    analysis: IntentBatchAnalyzer.Analysis,
+                    segmentStart: IntentScan,
+                    firstSegmentOcrRemaining: Int? = null
+                ) {
+                    val checkedByKey = analysis.checkedCandidates.associateBy(::intentIdentityOf)
+                    val pendingSelections = scan.pendingSelections.filterKeys { key ->
+                        key !in checkedByKey && scan.images.any { cleanupIdentityKey(it) == key }
+                    }
+                    val updatedScan = scan.copy(
+                        checked = analysis.checkedCandidates,
+                        pendingSelections = pendingSelections,
+                        ocrAttempts = segmentStart.ocrAttempts + analysis.ocrAttemptCount,
+                        cacheHits = segmentStart.cacheHits + analysis.usedCacheCount,
+                        elapsedMillis = segmentStart.elapsedMillis + analysis.elapsedMillis,
+                        firstSegmentOcrRemaining = firstSegmentOcrRemaining
+                    )
+                    intentBatch = analysis.batch
+                    intentScan = updatedScan
+                    val validKeys = analysis.checkedCandidates
+                        .filter { it.verdict.recommendation.isCleanable }
+                        .mapTo(mutableSetOf(), ::intentIdentityOf)
+                    val restoredKeys = scan.pendingSelections.filter { (key, snapshot) ->
+                        key in validKeys && snapshot.matches(checkedByKey.getValue(key).image)
+                    }.keys
+                    val requestedKeys = intentBatchSelectedKeys + scan.pendingSelections.keys
+                    val selectedKeys = intentBatchSelectedKeys.intersect(validKeys) + restoredKeys
+                    val removed = (requestedKeys - selectedKeys - pendingSelections.keys).size
+                    if (removed > 0) intentSelectionNotice = "$removed 张已选照片无法继续提交，已取消勾选"
+                    intentBatchSelectedKeys = selectedKeys
+                    intentBatchStatus = buildString {
+                        append("本地识别 ${updatedScan.ocrAttempts} 张")
+                        if (updatedScan.cacheHits > 0) append("，复用缓存 ${updatedScan.cacheHits} 张")
+                        if (analysis.assistRequestCount > 0) append("，文字辅助 ${analysis.assistRequestCount} 次")
+                        append("，用时 ${updatedScan.elapsedMillis} ms")
+                    }
+                    if (BuildConfig.DEBUG && MainActivity.intentEarlyPublicationForBenchmark != null) {
+                        val selectable = analysis.batch.ordered.size + analysis.batch.uncertain.size
+                        Log.i("IntentBatchBenchmark", "publication=${updatedScan.ocrAttempts} " +
+                            "selectable=$selectable early=${firstSegmentOcrRemaining != null}")
+                    }
+                    scan = updatedScan
+                }
                 if (scan.images.isEmpty()) {
                     if (intentBatchGeneration.get() == generationAtStart) {
                         intentBatch = IntentBatch(emptyList(), emptyList(), emptyList(), emptyList(), 0)
@@ -1375,6 +1428,8 @@ private fun TabulaApp(
                     }
                 )
                 do {
+                    val segmentStart = scan
+                    val ocrBudget = segmentStart.firstSegmentOcrRemaining ?: INTENT_SCAN_OCR_BUDGET
                     if (scanAll) {
                         intentBatchProgress = IntentBatchProgress.Checking(scan.checked.size, scan.images.size)
                     }
@@ -1393,9 +1448,30 @@ private fun TabulaApp(
                             allowTextAssist = allowAssist,
                             startedGeneration = generationAtStart,
                             onTimings = if (BuildConfig.DEBUG) ({ timings = it }) else null,
-                            maxOcrAttempts = INTENT_SCAN_OCR_BUDGET.takeUnless { allowAssist },
-                            previouslyChecked = scan.checked,
-                            cacheReader = scan.cacheReader
+                            maxOcrAttempts = ocrBudget.takeUnless { allowAssist },
+                            previouslyChecked = segmentStart.checked,
+                            cacheReader = segmentStart.cacheReader,
+                            publishAfterOcrAttempts = INTENT_FIRST_PUBLICATION_OCR_ATTEMPTS.takeIf { earlyPublication },
+                            onPartialResult = { partial, persist ->
+                                withContext(Dispatchers.Main.immediate) {
+                                    if (intentBatchGeneration.get() == generationAtStart) {
+                                        // Cache and publish the same prefix before Stop or Submit can interleave.
+                                        persist()
+                                        intentBatchProgress = IntentBatchProgress.Checking(
+                                            partial.checkedCandidates.size, segmentStart.images.size
+                                        )
+                                        publish(partial, segmentStart, ocrBudget - partial.ocrAttemptCount)
+                                    }
+                                }
+                            },
+                            onCompleteResult = { completed, persist ->
+                                withContext(Dispatchers.Main.immediate) {
+                                    if (intentBatchGeneration.get() == generationAtStart) {
+                                        persist()
+                                        publish(completed, segmentStart)
+                                    }
+                                }
+                            }
                         ) { progress ->
                             withContext(Dispatchers.Main.immediate) {
                                 if (intentBatchGeneration.get() == generationAtStart) {
@@ -1427,37 +1503,6 @@ private fun TabulaApp(
                     }
                     intentBatchEngineNote = analysis.engineNote
                     if (!analysis.engineAvailable) return@launch
-                    intentBatch = analysis.batch
-                    val checkedByKey = analysis.checkedCandidates.associateBy(::intentIdentityOf)
-                    val pendingSelections = scan.pendingSelections.filterKeys { key ->
-                        key !in checkedByKey && scan.images.any { cleanupIdentityKey(it) == key }
-                    }
-                    val updatedScan = scan.copy(
-                        checked = analysis.checkedCandidates,
-                        pendingSelections = pendingSelections,
-                        ocrAttempts = scan.ocrAttempts + analysis.ocrAttemptCount,
-                        cacheHits = scan.cacheHits + analysis.usedCacheCount,
-                        elapsedMillis = scan.elapsedMillis + analysis.elapsedMillis
-                    )
-                    intentScan = updatedScan
-                    val validKeys = analysis.checkedCandidates
-                        .filter { it.verdict.recommendation.isCleanable }
-                        .mapTo(mutableSetOf(), ::intentIdentityOf)
-                    val restoredKeys = scan.pendingSelections.filter { (key, snapshot) ->
-                        key in validKeys && snapshot.matches(checkedByKey.getValue(key).image)
-                    }.keys
-                    val requestedKeys = intentBatchSelectedKeys + scan.pendingSelections.keys
-                    val selectedKeys = intentBatchSelectedKeys.intersect(validKeys) + restoredKeys
-                    val removed = (requestedKeys - selectedKeys - pendingSelections.keys).size
-                    if (removed > 0) intentSelectionNotice = "$removed 张已选照片无法继续提交，已取消勾选"
-                    intentBatchSelectedKeys = selectedKeys
-                    intentBatchStatus = buildString {
-                        append("本地识别 ${updatedScan.ocrAttempts} 张")
-                        if (updatedScan.cacheHits > 0) append("，复用缓存 ${updatedScan.cacheHits} 张")
-                        if (analysis.assistRequestCount > 0) append("，文字辅助 ${analysis.assistRequestCount} 次")
-                        append("，用时 ${updatedScan.elapsedMillis} ms")
-                    }
-                    scan = updatedScan
                 } while (scanAll && scan.checked.size < scan.images.size &&
                     intentBatchGeneration.get() == generationAtStart && intentMediaReady())
             } catch (e: CancellationException) {
