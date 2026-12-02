@@ -62,6 +62,7 @@ jobs:
             adb logcat -c
             timeout 240s adb shell am instrument -w -r -e allowSyntheticMediaProbe true -e class 'com.tabula.v3.SimilarGroupBaselineDeviceTest#restartedDeckUsesPersistedHashes' com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/restart-instrumentation.txt 2>&1 || true
             adb logcat -d -v threadtime -s SimilarGroupBaseline RecommendationEngine SimilarGroupDetector DeckScreen > device-results/restart-logcat.txt
+            adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/cloud-ui-failures device-results/ui || true
             cat device-results/restart-instrumentation.txt
             grep -Fx 'OK (1 test)' device-results/restart-instrumentation.txt
       - name: Verify and summarize captured counters

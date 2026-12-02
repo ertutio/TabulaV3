@@ -59,7 +59,11 @@ class SimilarGroupBaselineDeviceTest {
         val engine = RecommendationEngine.getInstance(ctx)
         val cache = ImageHashCache.getInstance(ctx)
         assertTrue(cachedHashes(cache, initial).isEmpty())
-        AppPreferences(ctx).recommendMode = RecommendMode.SIMILAR
+        AppPreferences(ctx).apply {
+            recommendMode = RecommendMode.SIMILAR
+            hasCompletedOnboarding = true
+            hasAcknowledgedDisclaimer = true
+        }
 
         val cold = measure("cold", rebuilds = 1, pairs = PAIR_COUNT, cached = 0, computes = PHOTO_COUNT) {
             engine.getNextSimilarGroup(initial)
@@ -109,7 +113,10 @@ class SimilarGroupBaselineDeviceTest {
     fun restartedDeckUsesPersistedHashes(): Unit = runBlocking {
         val rows = awaitRows(LocalImageRepository(ctx))
         try {
-            assertEquals(RecommendMode.SIMILAR, AppPreferences(ctx).recommendMode)
+            val prefs = AppPreferences(ctx)
+            assertEquals(RecommendMode.SIMILAR, prefs.recommendMode)
+            assertTrue(prefs.hasCompletedOnboarding)
+            assertTrue(prefs.hasAcknowledgedDisclaimer)
             assertEquals(PHOTO_COUNT, cachedHashes(ImageHashCache.getInstance(ctx), rows).values.count { it.isSuccess })
             val activity = measure("restart-deck", rebuilds = 1, pairs = PAIR_COUNT, cached = PHOTO_COUNT, computes = 0) {
                 ins.startActivitySync(Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
