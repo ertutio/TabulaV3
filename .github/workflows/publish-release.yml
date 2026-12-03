@@ -83,7 +83,7 @@ jobs:
           cd signed
           "$tools/apksigner" verify --verbose --print-certs "$output" > signature.txt
           grep -Fx 'Signer #1 certificate SHA-256 digest: d483b29a8f509b6f9d70d48f459da319a0395a59ba8cf451c155cef46f0e301b' signature.txt
-          grep -F 'Verified using v2 scheme (APK Signature Scheme v2): true' signature.txt
+          grep -F 'Verified using v3 scheme (APK Signature Scheme v3): true' signature.txt
           sha256sum "$output" > SHA256SUMS.txt
           printf 'Source: %s\nRun: %s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" > BUILD.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
