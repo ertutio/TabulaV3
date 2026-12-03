@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: API 35 probe, paired API 31/35, or API 36 paired alternative
+        description: API 35 probe, paired API 31/36, or API 36 paired alternative
         type: choice
         options: [probe, paired, paired-api36]
         default: probe
@@ -12,6 +12,12 @@ on:
     paths:
       - '.github/workflows/verify-archive-sheet-glass.yml'
       - 'app/src/main/java/com/tabula/v3/ui/components/AlbumSelectionSheet.kt'
+      - 'app/src/main/java/com/tabula/v3/ui/components/ArchiveAlbumDivider.kt'
+      - 'app/src/main/java/com/tabula/v3/ui/components/ArchiveDeckPhoto.kt'
+      - 'app/src/main/java/com/tabula/v3/ui/components/CardStack.kt'
+      - 'app/src/main/java/com/tabula/v3/ui/components/ImageCard.kt'
+      - 'app/src/main/java/com/tabula/v3/ui/screens/DeckScreen.kt'
+      - 'app/src/main/java/com/tabula/v3/ui/components/ArchiveSheetListProbe.kt'
       - 'app/src/androidTest/java/com/tabula/v3/ArchiveSheetGlassDeviceTest.kt'
       - 'app/src/androidTest/java/com/tabula/v3/ArchiveSheetRealDeckDeviceTest.kt'
       - 'tools/summarize-archive-glass-frames.py'
@@ -26,6 +32,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
         with:
           distribution: temurin
@@ -46,15 +53,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
-      ARCHIVE_MODE: ${{ inputs.mode == 'paired-api36' && 'paired' || inputs.mode || 'probe' }}
+      ARCHIVE_MODE: ${{ inputs.mode == 'paired-api36' && 'paired' || inputs.mode || 'paired' }}
     strategy:
       fail-fast: false
       matrix:
-        api: ${{ fromJSON(inputs.mode == 'paired-api36' && '[36]' || inputs.mode == 'paired' && '[31,35]' || '[35]') }}
+        api: ${{ fromJSON(inputs.mode == 'paired-api36' && '[36]' || inputs.mode == 'probe' && '[35]' || '[31,36]') }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: archive-sheet-apks
@@ -66,6 +74,7 @@ jobs:
           sudo udevadm trigger --name-match=kvm
       - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
+          emulator-build: 16740729
           api-level: ${{ matrix.api }}
           target: google_apis
           arch: x86_64
@@ -73,7 +82,7 @@ jobs:
           cores: 2
           ram-size: 3072M
           disk-size: 8G
-          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
+          emulator-options: -no-window -gpu ${{ matrix.api == 36 && 'swiftshader_indirect' || 'swiftshader' }} -no-snapshot -noaudio -no-boot-anim -no-metrics
           disable-animations: true
           script: bash tools/run-archive-sheet-glass.sh
       - name: Require effective frame rows
@@ -90,6 +99,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: archive-sheet-api-${{ matrix.api }}-${{ github.sha }}
+          name: archive-sheet-api-${{ matrix.api }}-${{ github.event.pull_request.head.sha || github.sha }}
           path: evidence/
           if-no-files-found: warn

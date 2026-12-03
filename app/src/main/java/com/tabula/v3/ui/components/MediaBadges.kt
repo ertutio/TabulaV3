@@ -17,7 +17,8 @@ import androidx.compose.ui.unit.sp
 @Composable
 fun MediaBadgeRow(
     badges: List<String>,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    liveBadge: (@Composable (@Composable () -> Unit) -> Unit)? = null
 ) {
     if (badges.isEmpty()) return
 
@@ -26,17 +27,22 @@ fun MediaBadgeRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         badges.forEach { badge ->
-            Text(
-                text = badge,
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 11.sp
-                ),
-                color = Color.White,
-                modifier = Modifier
-                    .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
-                    .padding(horizontal = 6.dp, vertical = 3.dp)
-            )
+            val label: @Composable (Modifier) -> Unit = { background ->
+                Text(
+                    text = badge,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp
+                    ),
+                    color = Color.White,
+                    modifier = background.padding(horizontal = 6.dp, vertical = 3.dp)
+                )
+            }
+            if (badge == CARD_LIVE_BADGE && liveBadge != null) {
+                liveBadge { label(Modifier) }
+            } else {
+                label(Modifier.background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(6.dp)))
+            }
         }
     }
 }
