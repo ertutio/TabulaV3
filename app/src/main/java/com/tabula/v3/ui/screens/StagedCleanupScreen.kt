@@ -128,14 +128,6 @@ fun StagedCleanupSourcePickerContent(
             RelayPendingEntry(relayCount, cardColor, accentColor, onOpenRelayReview)
         }
 
-        Text(
-            text = "先选来源：截图、下载，以及聊天软件保存图片的目录。" +
-                "之后每次进入会直接列出这些来源里存放超过七天的照片。",
-            color = secondaryTextColor,
-            fontSize = 13.sp,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-        )
-
         when {
             isLoading -> {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -179,7 +171,7 @@ fun StagedCleanupSourcePickerContent(
                         item(key = "hdr_recommended") {
                             SourceGroupHeader(
                                 title = "推荐清理",
-                                subtitle = "截图与下载目录，已为你勾选",
+                                subtitle = "截图与下载目录",
                                 secondaryTextColor = secondaryTextColor
                             )
                         }
@@ -200,7 +192,7 @@ fun StagedCleanupSourcePickerContent(
                         item(key = "hdr_others") {
                             SourceGroupHeader(
                                 title = "其他来源",
-                                subtitle = "相机、聊天软件等保存目录，需要你自己勾选",
+                                subtitle = "相机、聊天软件等保存目录",
                                 secondaryTextColor = secondaryTextColor
                             )
                         }
@@ -302,7 +294,6 @@ fun StagedCleanupCandidateContent(
     ) {
         StagedCleanupHeader(
             title = "暂存清理",
-            subtitle = "存放超过 ${StagedCleanupRules.DEFAULT_RETENTION_DAYS} 天的截图与下载图",
             textColor = textColor,
             secondaryTextColor = secondaryTextColor,
             onNavigateBack = onNavigateBack
@@ -609,7 +600,7 @@ fun StagedCleanupCandidateContent(
 @Composable
 private fun StagedCleanupHeader(
     title: String,
-    subtitle: String,
+    subtitle: String? = null,
     textColor: Color,
     secondaryTextColor: Color,
     onNavigateBack: () -> Unit
