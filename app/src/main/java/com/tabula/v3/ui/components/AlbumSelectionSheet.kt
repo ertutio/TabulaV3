@@ -103,6 +103,8 @@ fun AlbumSelectionSheet(
         else if (isDarkTheme) Color(0xFFAEAEB2) else Color(0xFF636366)
     val dividerColor = if (isDarkTheme) Color(0xFF38383A) else Color(0xFFE5E5EA)
     
+    val nameCounts = remember(albums) { albums.groupingBy { it.name }.eachCount() }
+
     // 图片映射
     // C1/T03-COVER：多值映射——跨卷同 ID 行不折叠。
     val imageMap = remember(allImages) { allImages.groupBy { it.id } }
@@ -221,6 +223,7 @@ fun AlbumSelectionSheet(
                         AlbumSelectionRow(
                             album = album,
                             coverImage = coverImage,
+                            sharedName = nameCounts.getValue(album.name) > 1,
                             onClick = {
                                 HapticFeedback.lightTap(context)
                                 onAlbumSelected(album)
@@ -332,6 +335,7 @@ private fun CreateNewAlbumRow(
 private fun AlbumSelectionRow(
     album: Album,
     coverImage: ImageFile?,
+    sharedName: Boolean,
     onClick: () -> Unit,
     textColor: Color,
     secondaryTextColor: Color,
@@ -346,17 +350,14 @@ private fun AlbumSelectionRow(
     // 图片加载失败状态
     var loadFailed by remember { mutableStateOf(false) }
     
-    // 计算显示的路径
-    // 如果有 systemAlbumPath，显示路径（不含图集名）
-    // 否则显示 "App 图集"
-    val displayPath = album.systemAlbumPath?.let { path ->
-        // 路径格式如：/storage/emulated/0/Pictures/AlbumName/
-        // 需要移除末尾的图集名，只显示父路径
-        val trimmed = path.trimEnd('/')
-        val parentPath = trimmed.substringBeforeLast('/', "")
-        if (parentPath.isNotEmpty()) "$parentPath/" else path
-    } ?: "App 图集"
-    
+    val parentPath = album.systemAlbumPath?.trimEnd('/')?.substringBeforeLast('/', "")
+    val displayPath = when {
+        sharedName -> album.systemAlbumPath ?: "App 图集"
+        parentPath.isNullOrEmpty() -> album.systemAlbumPath?.takeIf { it.isNotBlank() }
+        parentPath.equals("Pictures/Tabula", ignoreCase = true) -> null
+        else -> "$parentPath/"
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -419,13 +420,15 @@ private fun AlbumSelectionRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Text(
-                text = displayPath,
-                color = secondaryTextColor,
-                fontSize = 13.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            if (displayPath != null) {
+                Text(
+                    text = displayPath,
+                    color = secondaryTextColor,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
         
         Spacer(modifier = Modifier.width(12.dp))

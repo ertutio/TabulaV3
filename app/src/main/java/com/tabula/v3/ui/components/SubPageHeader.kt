@@ -42,7 +42,7 @@ import com.tabula.v3.ui.util.HapticFeedback
 @Composable
 fun SubPageHeader(
     title: String,
-    subtitle: String,
+    subtitle: String? = null,
     textColor: Color,
     secondaryTextColor: Color,
     onNavigateBack: () -> Unit,
@@ -75,7 +75,7 @@ fun SubPageHeader(
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Text(title, color = textColor, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-            Text(subtitle, color = secondaryTextColor, fontSize = 13.sp)
+            if (subtitle != null) Text(subtitle, color = secondaryTextColor, fontSize = 13.sp)
         }
         if (trailing != null) {
             trailing()

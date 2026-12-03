@@ -439,7 +439,7 @@ class IntentSubmitUndoBenchmarkTest {
         } ?: return false
         shell("input tap ${bounds.centerX()} ${bounds.centerY()}")
         return awaitValue(90_000L) {
-            true.takeIf { screenTexts().any { it.contains("只排序，处理由你确认") } }
+            true.takeIf { screenTexts().any { it.contains("文字辅助 · 实验性") } }
         } == true
     }
 
