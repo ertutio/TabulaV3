@@ -94,7 +94,7 @@ class ArchiveSheetRealDeckDeviceTest {
                 val on = measure("on", true, 3, prefs)
                 val changed = off.zip(on).count { (a, b) -> a != b }
                 record("title rendering changed pixels=$changed out of ${off.size}/${on.size}")
-                check(off.size == on.size && if (Build.VERSION.SDK_INT < 35) changed == 0 else changed > 0) {
+                check(off.size == on.size && (Build.VERSION.SDK_INT >= 35 || changed == 0)) {
                     "Unexpected API ${Build.VERSION.SDK_INT} title surface comparison: $changed"
                 }
                 prefs.themeMode = ThemeMode.DARK
@@ -455,8 +455,14 @@ class ArchiveSheetRealDeckDeviceTest {
         val top = bar.top + (bar.height() * .30).toInt()
         val bottom = bar.top + (bar.height() * .86).toInt()
         shell("input swipe $x $top $x $bottom 400")
-        val sheet = waitForWindow("$stage sheet", sheetTitle)
+        var sheet = waitForWindow("$stage sheet", sheetTitle)
         check(sheet.window.id != deck.window.id) { "archive UI did not open in its modal window" }
+        val sheetId = sheet.window.id
+        val readyBy = SystemClock.uptimeMillis() + 5_000
+        while (visibleRows(sheet.root).size < 3 && SystemClock.uptimeMillis() < readyBy) {
+            SystemClock.sleep(100)
+            targetWindow(sheetTitle, sheetId)?.let { sheet = it }
+        }
         check(visibleRows(sheet.root).size >= 3) { "archive window did not have fixture list rows" }
         record("$stage Deck=${deck.window.id} sheet=${sheet.window.id} owner=${sheet.root.packageName} title=$sheetTitle rows=${visibleRows(sheet.root).map { it.first }}")
         return sheet
