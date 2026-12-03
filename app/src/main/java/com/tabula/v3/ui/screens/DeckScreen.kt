@@ -146,6 +146,7 @@ import com.tabula.v3.ui.components.quickaction.rememberSafeArea
 import com.tabula.v3.ui.components.AlbumCleanupBottomSheet
 import com.tabula.v3.ui.components.MonthInfo
 import com.tabula.v3.ui.components.AlbumSelectionSheet
+import com.tabula.v3.ui.components.ArchiveDeckPhotoState
 import com.tabula.v3.data.repository.AlbumCleanupEngine
 import com.tabula.v3.data.repository.AlbumCleanupInfo
 import com.tabula.v3.data.repository.AlbumUsageTracker
@@ -335,6 +336,9 @@ fun DeckScreen(
     
     // ========== LIST_POPUP 模式：图集选择弹层状态 ==========
     var showAlbumSelectionSheet by remember { mutableStateOf(false) }
+    val archiveDeckPhoto = if (LocalLiquidGlassEnabled.current && tagSelectionMode == TagSelectionMode.LIST_POPUP) {
+        remember { ArchiveDeckPhotoState() }
+    } else null
 
     // 用于异步初始化批次
     val scope = androidx.compose.runtime.rememberCoroutineScope()
@@ -1126,6 +1130,7 @@ fun DeckScreen(
                         isAdaptiveCardStyle = isAdaptiveCardStyle,
                         swipeStyle = swipeStyle,
                         tagSelectionMode = tagSelectionMode,
+                        archiveDeckPhoto = archiveDeckPhoto,
                         tagsPerRow = tagsPerRow,
                         tagSwitchSpeed = tagSwitchSpeed,
                         albums = albums.filter { !it.isHidden },
@@ -1547,6 +1552,7 @@ fun DeckScreen(
             albums = visibleAlbums,
             allImages = allImages,
             recentAlbums = recentAlbums,
+            deckPhoto = archiveDeckPhoto?.photoFor(currentImage),
             onAlbumSelected = { album ->
                 showAlbumSelectionSheet = false
                 currentImage?.let { image ->
@@ -1939,6 +1945,7 @@ private fun DeckContent(
     onFixedTagAlbumClick: (Album) -> Unit = onAlbumClick,
     // LIST_POPUP 模式：下滑触发弹层回调
     onShowAlbumSelectionSheet: (() -> Unit)? = null,
+    archiveDeckPhoto: ArchiveDeckPhotoState? = null,
     // 图集清理模式参数
     isAlbumCleanupMode: Boolean = false,
     albumCleanupName: String? = null,
@@ -2094,6 +2101,7 @@ private fun DeckContent(
                         modifier = Modifier.fillMaxSize(),
                         isAdaptiveCardStyle = isAdaptiveCardStyle,
                         swipeStyle = swipeStyle,
+                        archivePhotoState = archiveDeckPhoto,
                         // 下滑归类相关参数
                         // SWIPE_AUTO: 启用下滑归类手势
                         // FIXED_TAP: 禁用下滑手势

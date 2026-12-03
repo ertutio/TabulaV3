@@ -1,6 +1,7 @@
 package com.tabula.v3.ui.components
 
 import android.graphics.Bitmap
+import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -29,9 +30,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,6 +63,8 @@ import com.tabula.v3.ui.util.gridThumbnailCacheKey
 
 import com.tabula.v3.ui.theme.LocalIsDarkTheme
 import com.tabula.v3.ui.util.HapticFeedback
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * 图集选择弹层
@@ -86,7 +92,8 @@ fun AlbumSelectionSheet(
     onDismiss: () -> Unit,
     // 路线图 #83 第 3 项：最近成功归档过的图集，置顶一排，沿用原归档操作。
     // 传空列表或省略时不显示该区块，弹层行为与改动前完全一致。
-    recentAlbums: List<Album> = emptyList()
+    recentAlbums: List<Album> = emptyList(),
+    deckPhoto: ArchiveDeckPhoto? = null
 ) {
     val context = LocalContext.current
     val isDarkTheme = LocalIsDarkTheme.current
@@ -126,6 +133,26 @@ fun AlbumSelectionSheet(
             )
         }
     ) {
+        // The selected divider changes as lazy rows come and go. Own the copy here so
+        // it follows the current decoded bitmap, independently of those divider rows.
+        val bitmap = deckPhoto?.bitmap?.takeIf { glassEnabled && Build.VERSION.SDK_INT >= 35 }
+        var prepared by remember { mutableStateOf<Pair<Bitmap, Bitmap?>?>(null) }
+        var attempts by remember { mutableStateOf(0) }
+        var hardwareCopies by remember { mutableStateOf(0) }
+        LaunchedEffect(bitmap) {
+            if (bitmap == null || prepared?.first === bitmap) return@LaunchedEffect
+            val needsCopy = bitmap.config == Bitmap.Config.HARDWARE
+            attempts += 1
+            if (needsCopy) hardwareCopies += 1
+            val decoded = if (needsCopy) withContext(Dispatchers.Default) {
+                runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+            } else bitmap
+            prepared = bitmap to decoded
+        }
+        val decoded = prepared?.takeIf { it.first === bitmap }?.second
+        val preparation by rememberUpdatedState(
+            ArchiveSheetListProbe.BitmapPreparation(attempts, hardwareCopies, bitmap?.config, decoded != null)
+        )
         val sheetContent: @Composable () -> Unit = {
             Column(
                 modifier = Modifier
@@ -147,11 +174,23 @@ fun AlbumSelectionSheet(
                 if (BuildConfig.DEBUG && ArchiveSheetListProbe.enabled) {
                     val modalView = LocalView.current
                     DisposableEffect(modalView, listState) {
-                        val sheet = ArchiveSheetListProbe.Sheet(modalView, listState)
+                        val sheet = ArchiveSheetListProbe.Sheet(modalView, listState) { preparation }
                         ArchiveSheetListProbe.active = sheet
                         onDispose {
                             if (ArchiveSheetListProbe.active === sheet) ArchiveSheetListProbe.active = null
                         }
+                    }
+                }
+                val dividerKeys = remember(albums) { albums.dropLast(1).map { it.id }.toSet() }
+                val sampledDivider by remember(listState, dividerKeys) {
+                    derivedStateOf {
+                        if (listState.isScrollInProgress) return@derivedStateOf null
+                        val layout = listState.layoutInfo
+                        val center = (layout.viewportStartOffset + layout.viewportEndOffset) / 2
+                        layout.visibleItemsInfo
+                            .filter { (it.key as? String) in dividerKeys }
+                            .minByOrNull { kotlin.math.abs(it.offset + it.size - center) }
+                            ?.key
                     }
                 }
                 // 图集列表
@@ -206,25 +245,29 @@ fun AlbumSelectionSheet(
                             resolveCoverRow(album.coverVolumeName, coverId, imageMap[coverId].orEmpty())
                         }
 
-                        AlbumSelectionRow(
-                            album = album,
-                            coverImage = coverImage,
-                            sharedName = nameCounts.getValue(album.name) > 1,
-                            onClick = {
-                                HapticFeedback.lightTap(context)
-                                onAlbumSelected(album)
-                            },
-                            textColor = textColor,
-                            secondaryTextColor = secondaryTextColor,
-                            isDarkTheme = isDarkTheme
-                        )
-
-                        // 分隔线（最后一个不显示）
-                        if (album != albums.lastOrNull()) {
-                            HorizontalDivider(
+                        val row: @Composable () -> Unit = {
+                            AlbumSelectionRow(
+                                album = album,
+                                coverImage = coverImage,
+                                sharedName = nameCounts.getValue(album.name) > 1,
+                                onClick = {
+                                    HapticFeedback.lightTap(context)
+                                    onAlbumSelected(album)
+                                },
+                                textColor = textColor,
+                                secondaryTextColor = secondaryTextColor,
+                                isDarkTheme = isDarkTheme
+                            )
+                        }
+                        if (album == albums.lastOrNull()) {
+                            row()
+                        } else {
+                            ArchiveAlbumRowWithDivider(
                                 color = dividerColor,
-                                thickness = 0.5.dp,
-                                modifier = Modifier.padding(start = 80.dp)
+                                photo = deckPhoto.takeIf { album.id == sampledDivider },
+                                decoded = decoded,
+                                isScrolling = { listState.isScrollInProgress },
+                                row = row
                             )
                         }
                     }
