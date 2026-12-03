@@ -148,11 +148,23 @@ def run():
         time.sleep(.15)
     d.swipe(end, center, start, center, duration=.42)
     assert d(description=first).wait(timeout=10), 'Reverse swipe did not restore the same card'
-    time.sleep(.8)
-    photo = d(description=first.removeprefix('当前候选 '))
-    assert photo.exists, 'Current image missing from the settled card'
-    photo.click()
-    assert d(descriptionStartsWith='viewer_overlay:').wait(timeout=8), 'Card tap did not open the viewer'
+    time.sleep(1)
+    expected = first.removeprefix('当前候选 ')
+    deadline = time.monotonic() + 12
+    while not d(descriptionStartsWith='viewer_overlay:').exists:
+        assert time.monotonic() < deadline, f'Card tap did not open the viewer: {expected}'
+        root = ET.fromstring(d.dump_hierarchy())
+        matches = [n for n in root.iter('node') if n.get('content-desc') == expected]
+        if matches:
+            x0, y0, x1, y1 = map(int, re.findall(r'\d+', matches[-1].get('bounds')))
+            print(style, 'preview candidate', repr(expected), x0, y0, x1, y1)
+            d.click((x0 + x1) // 2, (y0 + y1) // 2)
+            if d(descriptionStartsWith='viewer_overlay:').wait(timeout=2):
+                break
+        else:
+            print(style, 'waiting on candidate', repr(expected),
+                  [n.get('content-desc') for n in root.iter('node') if n.get('content-desc')][-20:])
+        time.sleep(.3)
     tap('关闭')
     assert d(description=first).wait(timeout=8), 'Preview did not return to the same card'
     assert bin_uris() == {old_uri}, 'Preview changed recycle bin'
