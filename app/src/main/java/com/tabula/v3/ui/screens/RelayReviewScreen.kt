@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -81,7 +82,7 @@ fun RelayReviewScreen(
     // 审计 #85：选中候选 → 展示确认界面 → 用户确认后写入（不直接落库）
     var confirmCandidate by remember { mutableStateOf<Pair<RelayReviewRules.ReviewRow, ImageFile>?>(null) }
 
-    Column(Modifier.fillMaxSize().background(bg)) {
+    Column(Modifier.fillMaxSize().background(bg).statusBarsPadding()) {
         SubPageHeader(
             title = if (pickingFor != null) "选择原图" else "分享待清",
             subtitle = if (pickingFor != null) {

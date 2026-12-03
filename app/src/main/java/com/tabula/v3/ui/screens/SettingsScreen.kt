@@ -374,25 +374,26 @@ fun SettingsScreen(
                     }
                 )
                 
-                Divider(isDarkTheme)
+                if (currentRecommendMode == RecommendMode.RANDOM_WALK) {
+                    Divider(isDarkTheme)
 
-                // #89：随机漫步抽样策略（仅在随机漫步模式下有意义）
-                SettingsItem(
-                    icon = Icons.Outlined.AutoAwesome,
-                    iconTint = Color(0xFF34C759), // Green
-                    title = "漫步来源策略",
-                    value = when (currentWalkStrategy) {
-                        WalkSamplingStrategy.UNIFORM -> "原随机"
-                        WalkSamplingStrategy.SOURCE_BALANCED -> "均衡来源"
-                    },
-                    textColor = textColor,
-                    secondaryTextColor = secondaryTextColor,
-                    onClick = {
-                        HapticFeedback.lightTap(context)
-                        showWalkStrategySheet = true
-                    }
-                )
-                
+                    SettingsItem(
+                        icon = Icons.Outlined.AutoAwesome,
+                        iconTint = Color(0xFF34C759), // Green
+                        title = "漫步来源策略",
+                        value = when (currentWalkStrategy) {
+                            WalkSamplingStrategy.UNIFORM -> "原随机"
+                            WalkSamplingStrategy.SOURCE_BALANCED -> "均衡来源"
+                        },
+                        textColor = textColor,
+                        secondaryTextColor = secondaryTextColor,
+                        onClick = {
+                            HapticFeedback.lightTap(context)
+                            showWalkStrategySheet = true
+                        }
+                    )
+                }
+
                 Divider(isDarkTheme)
                 
                 SettingsItem(
@@ -668,7 +669,7 @@ fun SettingsScreen(
             ) {
                 OptionItem(
                     title = "随机漫步",
-                    subtitle = "真正随机抽取，已看过的照片短期内不会再次出现",
+                    subtitle = "随机抽取，优先避开最近看过的照片",
                     isSelected = currentRecommendMode == RecommendMode.RANDOM_WALK,
                     accentColor = accentColor,
                     textColor = textColor
