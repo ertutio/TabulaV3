@@ -1,20 +1,21 @@
 package com.tabula.v3.ui.screens
 
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -46,6 +47,7 @@ internal fun IntentBatchCardReview(
     adaptiveCards: Boolean,
     enabled: Boolean,
     textColor: Color,
+    backgroundColor: Color,
     modifier: Modifier,
     onNavigate: (Int) -> Unit,
     onMark: (IntentCandidate) -> Boolean,
@@ -68,10 +70,20 @@ internal fun IntentBatchCardReview(
             color = textColor,
             fontSize = 13.sp,
             modifier = Modifier
-                .padding(top = 6.dp)
-                .semantics { contentDescription = "当前候选 ${card.image.displayName}" }
+                .fillMaxWidth()
+                .background(backgroundColor)
+                .padding(horizontal = 16.dp, vertical = 4.dp)
+                .semantics {
+                    contentDescription = "当前候选 ${card.image.displayName}"
+                    if (enabled && order.keys[order.index] !in selectedKeys) {
+                        customActions = listOf(CustomAccessibilityAction("加入待清") {
+                            mark.value(card.image)
+                            true
+                        })
+                    }
+                }
         )
-        Box(Modifier.weight(1f).fillMaxWidth()) {
+        Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
             SwipeableCardStack(
                 images = images,
                 currentIndex = order.index,
@@ -97,18 +109,13 @@ internal fun IntentBatchCardReview(
                 )
             }
         }
-        Text(card.verdict.reason, color = textColor, fontSize = 14.sp, maxLines = 2, modifier = Modifier.padding(horizontal = 16.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-            TextButton(onClick = { onNavigate(order.index - 1) }, enabled = order.index > 0) { Text("上一张") }
-            TextButton(
-                onClick = { mark.value(card.image) },
-                enabled = enabled && (order.keys[order.index] !in selectedKeys || order.index < order.keys.lastIndex)
-            ) {
-                Text(if (order.keys[order.index] in selectedKeys) "已加入待清" else "加入待清")
-            }
-            TextButton(onClick = { onNavigate(order.index + 1) }, enabled = order.index < order.keys.lastIndex) {
-                Text("下一张")
-            }
-        }
+        Text(
+            card.verdict.reason,
+            color = textColor,
+            fontSize = 13.sp,
+            maxLines = 2,
+            modifier = Modifier.fillMaxWidth().background(backgroundColor)
+                .padding(horizontal = 16.dp, vertical = 5.dp)
+        )
     }
 }

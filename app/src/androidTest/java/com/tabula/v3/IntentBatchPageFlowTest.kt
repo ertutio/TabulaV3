@@ -496,7 +496,8 @@ class IntentBatchPageFlowTest {
     private fun openIntentBatch() {
         val entry = awaitIntentBatchEntry()
         assertTrue("凑一批入口必须接收点击", entry.performAction(AccessibilityNodeInfo.ACTION_CLICK))
-        waitForTextContaining("文字辅助 · 实验性")
+        waitForTextContaining("整理选项")
+        tap("整理选项")
         tap("列表")
     }
 
@@ -1543,6 +1544,7 @@ class IntentBatchPageFlowTest {
         openStagedCleanupCandidates()
         openIntentBatch()
 
+        openAssistOptions()
         // 没有 Key 时开关不可用，提示文案要如实说明本地规则照常
         val texts = screenTexts()
         assertTrue(
@@ -1712,8 +1714,7 @@ class IntentBatchPageFlowTest {
                 row.isVisibleToUser && thumbnail.isVisibleToUser && !thumbBounds.isEmpty
             }
 
-            val keyStatus = screenTexts().single { it.contains("未配置 Key") }
-            val listTop = android.graphics.Rect().also(requireNotNull(find(keyStatus))::getBoundsInScreen).bottom
+            val listTop = android.graphics.Rect().also(requireNotNull(find("整理选项"))::getBoundsInScreen).bottom
             val footer = android.graphics.Rect().also(requireNotNull(find("长期保留"))::getBoundsInScreen)
             val inset = (12 * ctx.resources.displayMetrics.density).toInt()
             val startY = footer.top - inset * 2
@@ -2209,7 +2210,14 @@ class IntentBatchPageFlowTest {
         return false
     }
 
+    private fun openAssistOptions() {
+        if (find("本批次文字辅助") != null) return
+        if (find("文字辅助 · 实验性") == null) tap("整理选项")
+        tap("文字辅助 · 实验性")
+    }
+
     private fun tapAssistSwitchOnce(): Boolean {
+        openAssistOptions()
         val root = ins.uiAutomation.rootInActiveWindow ?: return false
 
         var checkable: AccessibilityNodeInfo? = null

@@ -33,10 +33,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
@@ -189,6 +192,12 @@ fun IntentBatchContent(
         }
     }
     var showAssistNotice by remember { mutableStateOf(false) }
+    var showOptions by remember { mutableStateOf(false) }
+    var showAssistOptions by remember { mutableStateOf(false) }
+    fun dismissOptions() {
+        showOptions = false
+        showAssistOptions = false
+    }
     // 当前服务自己的 Key 状态：优先用按服务的那张表，缺省时退回旧参数。
     val serviceKeyConfigured = assistKeyConfiguredByService[assistService] ?: assistKeyConfigured
 
@@ -209,68 +218,93 @@ fun IntentBatchContent(
                 Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回", tint = textColor)
             }
             Text(title, color = textColor, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-            if (swipeStyle != null) {
-                TextButton(onClick = {
-                    showList = !showList
-                    reviewSelected = false
-                }) { Text(if (showList) "卡片" else "列表") }
-            }
-        }
-
-        if (assistAvailable) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(
-                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable {
-                            HapticFeedback.lightTap(context)
-                            onOpenAssistSettings()
+            if (swipeStyle != null || assistAvailable) {
+                Box {
+                    IconButton(onClick = { showOptions = true }) {
+                        Icon(Icons.Outlined.MoreVert, contentDescription = "整理选项", tint = textColor)
+                    }
+                    DropdownMenu(
+                        expanded = showOptions,
+                        onDismissRequest = ::dismissOptions,
+                        containerColor = cardColor
+                    ) {
+                        if (swipeStyle != null) {
+                            DropdownMenuItem(
+                                text = { Text(if (showList) "卡片" else "列表", color = textColor) },
+                                onClick = {
+                                    showList = !showList
+                                    reviewSelected = false
+                                    dismissOptions()
+                                }
+                            )
                         }
-                        .padding(vertical = 4.dp),
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Text("文字辅助 · 实验性", color = textColor, fontSize = 13.sp)
-                    Text(
-                        when {
-                            !serviceKeyConfigured -> "未配置 Key"
-                            assistEnabledForBatch -> "本批次已启用"
-                            else -> "默认关闭"
-                        },
-                        color = secondary,
-                        fontSize = 12.sp
-                    )
-                }
-                Box(
-                    modifier = Modifier.heightIn(min = 48.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable {
-                            HapticFeedback.lightTap(context)
-                            onOpenAssistSettings()
-                        }
-                        .padding(horizontal = 4.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(assistService.displayName, color = accent, fontSize = 12.sp)
-                }
-                Switch(
-                    modifier = Modifier.semantics { contentDescription = "本批次文字辅助" },
-                    checked = assistEnabledForBatch && serviceKeyConfigured && assistNoticeAcknowledged,
-                    enabled = serviceKeyConfigured,
-                    onCheckedChange = { want ->
-                        HapticFeedback.lightTap(context)
-                        if (!want) {
-                            onToggleAssistForBatch(false)
-                        } else if (!assistNoticeAcknowledged) {
-                            showAssistNotice = true
-                        } else {
-                            onToggleAssistForBatch(true)
+                        if (assistAvailable) {
+                            DropdownMenuItem(
+                                text = { Text("文字辅助 · 实验性", color = textColor) },
+                                onClick = { showAssistOptions = !showAssistOptions }
+                            )
+                            if (showAssistOptions) {
+                                Row(
+                                    modifier = Modifier.width(288.dp).padding(horizontal = 16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable {
+                                                HapticFeedback.lightTap(context)
+                                                dismissOptions()
+                                                onOpenAssistSettings()
+                                            }
+                                            .padding(vertical = 4.dp),
+                                        verticalArrangement = Arrangement.Center
+                                    ) {
+                                        Text("管理服务", color = textColor, fontSize = 13.sp)
+                                        Text(
+                                            when {
+                                                !serviceKeyConfigured -> "未配置 Key"
+                                                assistEnabledForBatch -> "本批次已启用"
+                                                else -> "默认关闭"
+                                            },
+                                            color = secondary,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier.heightIn(min = 48.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable {
+                                                HapticFeedback.lightTap(context)
+                                                dismissOptions()
+                                                onOpenAssistSettings()
+                                            }
+                                            .padding(horizontal = 4.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(assistService.displayName, color = accent, fontSize = 12.sp)
+                                    }
+                                    Switch(
+                                        modifier = Modifier.semantics { contentDescription = "本批次文字辅助" },
+                                        checked = assistEnabledForBatch && serviceKeyConfigured && assistNoticeAcknowledged,
+                                        enabled = serviceKeyConfigured,
+                                        onCheckedChange = { want ->
+                                            HapticFeedback.lightTap(context)
+                                            if (!want) {
+                                                onToggleAssistForBatch(false)
+                                            } else if (!assistNoticeAcknowledged) {
+                                                dismissOptions()
+                                                showAssistNotice = true
+                                            } else {
+                                                onToggleAssistForBatch(true)
+                                            }
+                                        }
+                                    )
+                                }
+                            }
                         }
                     }
-                )
+                }
             }
         }
 
@@ -406,6 +440,7 @@ fun IntentBatchContent(
                     adaptiveCards = adaptiveCards,
                     enabled = !isSaving,
                     textColor = textColor,
+                    backgroundColor = backgroundColor,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     onNavigate = { index ->
                         if (index in currentOrder.keys.indices) cardOrder = currentOrder.copy(index = index)
@@ -532,7 +567,7 @@ fun IntentBatchContent(
                     .fillMaxWidth()
                     .background(cardColor)
                     .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                    .padding(horizontal = 16.dp)
             ) {
                 val selectedCount = selectedIdentityKeys.size
                 if (!showList && swipeStyle != null && currentOrder.keys.isNotEmpty()) {
@@ -586,8 +621,9 @@ fun IntentBatchContent(
                             Text("移入回收站", fontSize = 14.sp)
                         }
                     }
-                    val actionNote = if (awaitingAssistReview) "已选照片正在复核" else "可在回收站恢复"
-                    Text(actionNote, color = secondary, fontSize = 12.sp)
+                    if (awaitingAssistReview) {
+                        Text("已选照片正在复核", color = secondary, fontSize = 12.sp)
+                    }
                 }
             }
         }
