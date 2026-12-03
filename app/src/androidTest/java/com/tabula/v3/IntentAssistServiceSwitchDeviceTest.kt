@@ -253,14 +253,19 @@ class IntentAssistServiceSwitchDeviceTest {
     private fun openIntentBatch() {
         assertTrue("必须能看到入口", waitText("按整理目的凑一批", 20000))
         assertTrue("入口必须可点", tap("按整理目的凑一批"))
-        assertTrue(
-            "必须进入凑一批页",
-            waitText("文字辅助 · 实验性", 30000)
-        )
+        assertTrue("必须进入凑一批页", tap("整理选项", timeout = 30000))
+        assertTrue(tap("文字辅助 · 实验性"))
     }
 
     /** 页面上当前显示的服务名（那一行里的可点服务文本）。 */
+    private fun revealAssistOptions() {
+        if (texts().any { it.contains("管理服务") }) return
+        if (texts().none { it.contains("文字辅助 · 实验性") }) tap("整理选项")
+        tap("文字辅助 · 实验性")
+    }
+
     private fun currentServiceOnPage(): IntentAssistService? {
+        revealAssistOptions()
         val t = texts()
         // 页面服务名的显示形态就是 displayName；两个服务名不会同时出现在同一行
         return IntentAssistService.entries.firstOrNull { s ->
@@ -429,6 +434,7 @@ class IntentAssistServiceSwitchDeviceTest {
 
         // 3) 回页面：必须是关闭态，且不是自动重新开启
         val deadline = android.os.SystemClock.uptimeMillis() + 30000
+        revealAssistOptions()
         var after = texts()
         while (android.os.SystemClock.uptimeMillis() < deadline) {
             after = texts()
@@ -494,6 +500,7 @@ class IntentAssistServiceSwitchDeviceTest {
 
         // 3) 回页面：仍必须是关闭态
         val deadline = android.os.SystemClock.uptimeMillis() + 30000
+        revealAssistOptions()
         var after = texts()
         while (android.os.SystemClock.uptimeMillis() < deadline) {
             after = texts()
@@ -531,6 +538,7 @@ class IntentAssistServiceSwitchDeviceTest {
 
     /** 开关点击（Compose Switch 在无障碍树上是 checkable）。 */
     private fun tapAssistSwitch(): Boolean {
+        revealAssistOptions()
         repeat(6) {
             val checkable = allNodes().firstOrNull {
                 it.isCheckable && it.contentDescription?.toString() == "本批次文字辅助"

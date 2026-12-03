@@ -438,10 +438,13 @@ class IntentSubmitUndoBenchmarkTest {
             actionable("按整理目的凑一批")?.let { Rect().also(it::getBoundsInScreen) }
         } ?: return false
         shell("input tap ${bounds.centerX()} ${bounds.centerY()}")
+        val options = awaitValue(90_000L) { actionable("整理选项")?.let { Rect().also(it::getBoundsInScreen) } }
+            ?: return false
+        shell("input tap ${options.centerX()} ${options.centerY()}")
         val list = awaitValue(90_000L) { actionable("列表")?.let { Rect().also(it::getBoundsInScreen) } }
             ?: return false
         shell("input tap ${list.centerX()} ${list.centerY()}")
-        return awaitValue(15_000L) { true.takeIf { screenTexts().contains("卡片") } } == true
+        return awaitValue(15_000L) { true.takeIf { actionable("整理选项") != null } } == true
     }
 
     private fun log(line: JSONObject) {
