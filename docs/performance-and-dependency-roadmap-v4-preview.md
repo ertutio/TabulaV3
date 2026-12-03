@@ -1,5 +1,9 @@
 # Tabula 4.0 预览版之后的性能与依赖计划
 
+## 4.0.2 冻结状态
+
+工具链升级、OCR 进度和缓存、图库入口及批量撤销测量已合入。引擎替换、双实例和尺寸实验已归档。生产保留单实例、1600 像素策略和默认 1,200 条缓存。通用 APK 首发，可选 arm64 包待原生离线 OCR 和保数据升级验证。以下保留预览阶段的计划。[交付与测量索引](https://github.com/ertutio/TabulaV3/pull/105)
+
 全局性能对照冻结到已发布的 V4.0.1-preview，应用源码 SHA 为 `9904af78905a10e857cf286e3d3cca9aadccc081`。全局 A/B 显式传入该 SHA 和候选 SHA。单项 OCR 改动用候选的 `master` 基底作对照，避免把已有优化算进本次收益。两类测量都记录工具版本与 APK 摘要。 [V4.0.1-preview](https://github.com/ertutio/TabulaV3/releases/tag/V4.0.1-preview)
 
 ## 截至 2026-12-03 的主线状态

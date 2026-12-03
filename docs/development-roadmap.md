@@ -2,12 +2,16 @@
 
 以 `master` 的 `b56cf3a`（3.4）为原始评估起点，本路线图承接[原开发路线 PR #12](https://github.com/ertutio/TabulaV3/pull/12) 的排期。液态玻璃独立推进，性能基线已启动并转入[性能与依赖计划 #105](https://github.com/ertutio/TabulaV3/pull/105)。构建工具链升级已随 [#133](https://github.com/ertutio/TabulaV3/pull/133) 合入，运行时依赖按收益排期。
 
+## 4.0 系列首个正式版
+
+4.0.2（code 9）的功能基线为 `80538199`。暂存清理、分享待清、最近图集、连拍选片、删除前版本比对、来源均衡及本轮意图均已合入。按整理目的凑一批支持本地 OCR、首批可选、继续扫描及精确撤销。发布沿用通用 APK 和现有正式签名。后续根据用户可复现的问题安排修复与性能优化。
+
 ## 液态玻璃材质升级（独立开发）
 
 - **已合入**。[#91](https://github.com/ertutio/TabulaV3/pull/91) 交付背景采样层原型，沿用 `PhysicalLiquidGlassBox`、`PhysicalLiquidGlassConfig` 和 `FallbackGlassBox`；[#92](https://github.com/ertutio/TabulaV3/pull/92) 将采样接入查看器顶部操作。
 - **已合入的界面改动与回归范围**。[#114](https://github.com/ertutio/TabulaV3/pull/114) 调整普通查看器的关闭与分享、设置页标题栏及 OCR 复核页。用浅色和深色同位置截图核对暗色文字可读性、按钮横线和浅色图标白框。普通查看器独立验证照片稳定后采样、缩放或拖动时回退、复原后再次采样，以及关闭和分享的点击。回收站查看器保留独立回归。
 - **归档弹层已合入。** [#141](https://github.com/ertutio/TabulaV3/pull/141) 在实验室开关下使用不透明弹层玻璃表面。一加 PLR110（API 37）从设置页切换开关，在深色归档弹层完成真实滚动、合成照片归档及撤销。关、开两档分别取得 211、229 条应用窗口有效帧，仅用于确认两档实际运行。API 31 回退已验。浅色真机开关配对未测，维护者已免于本轮补测。[一加真机记录与原始数据](https://github.com/ertutio/TabulaV3/blob/82e1a2805313e50b5d2f99b7dc095dc64b476306/benchmark/results/archive-sheet-glass-oneplus-20261203/README.md)
-- **后续试点。** 真实 Deck 背景采样、卡片页和清理页扩展分别评估。用合成照片或网格验证背景采样与边缘，记录开关前后、设备和 API；低版本或采样不可用时检查普通控件回退。性能比较使用同设备、同场景的有效帧样本。
+- 卡片 Live 标记、暂存清理托盘和归档弹层已接入当前照片采样。API 35 模拟器验证滚动回退和停稳恢复，API 31 验证普通控件回退。部分 API 36 场景在模拟器断连后未完成。[#147](https://github.com/ertutio/TabulaV3/pull/147) · [#148](https://github.com/ertutio/TabulaV3/pull/148) · [#149](https://github.com/ertutio/TabulaV3/pull/149)
 - 参考实现按固定提交记录。Kyant0/AndroidLiquidGlass `896a94a`、chrisbanes/haze `a0398c5`、QmDeve/AndroidLiquidGlassView `d4238c5`。复用代码时按对应许可证保留声明，并在 PR 列明来源。
 
 ## 优先解决两类暂存图片
