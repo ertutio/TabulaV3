@@ -14,7 +14,7 @@ images = 'content://media/external_primary/images/media'
 sample = Path('app/src/test/resources/intent_samples/coupon-expired-01.png')
 evidence = Path('evidence')
 old = next(Path('old').glob('*.apk'))
-new = next(Path('new').glob('*.apk'))
+
 
 
 def adb(*args, input_data=None):
@@ -83,6 +83,8 @@ def run():
     time.sleep(4)
     verify_seed(old_uri)
     sh(f'am force-stop {pkg}')
+    subprocess.run(['bash', 'tools/fetch-stable-candidate.sh'], check=True)
+    new = next(Path('new').glob('*.apk'))
     assert 'Success' in adb('install', '-r', str(new))
     assert sh(f'stat -c %u {data}') == uid
     assert 'versionCode=9 ' in sh(f'dumpsys package {pkg}')

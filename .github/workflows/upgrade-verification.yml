@@ -23,15 +23,7 @@ jobs:
           set -euo pipefail
           mkdir -p evidence old new
           gh release download "$OLD" -p '*.apk' -D old
-          for attempt in {1..30}; do
-            state=$(gh run view 47057595565 --json status,conclusion --jq 'if .status == "completed" then .conclusion else .status end')
-            case "$state" in success) break ;; failure|cancelled|timed_out) exit 1 ;; esac
-            sleep 15
-          done
-          gh run download 47057595565 --name signed-stable --dir new
-          grep -Fx 'Source: 39d4555ea1c6461926f2091f919b55101082341d' new/BUILD.txt
-          (cd new && sha256sum -c SHA256SUMS.txt)
-          for apk in old/*.apk new/*.apk; do
+          for apk in old/*.apk; do
             "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk" | grep -Fx 'Signer #1 certificate SHA-256 digest: d483b29a8f509b6f9d70d48f459da319a0395a59ba8cf451c155cef46f0e301b'
             sha256sum "$apk" >> evidence/apks.txt
           done
@@ -42,6 +34,8 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        env:
+          GH_TOKEN: ${{ github.token }}
         with:
           api-level: 34
           target: google_apis
