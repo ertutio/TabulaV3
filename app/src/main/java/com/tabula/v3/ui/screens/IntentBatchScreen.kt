@@ -203,7 +203,6 @@ fun IntentBatchContent(
                 Column(
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(8.dp))
-                    .clickable(role = Role.Button, onClick = onPreview)
                         .clickable {
                             HapticFeedback.lightTap(context)
                             onOpenAssistSettings()
@@ -225,7 +224,6 @@ fun IntentBatchContent(
                 Box(
                     modifier = Modifier.heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(8.dp))
-                    .clickable(role = Role.Button, onClick = onPreview)
                         .clickable {
                             HapticFeedback.lightTap(context)
                             onOpenAssistSettings()
@@ -893,7 +891,6 @@ fun IntentAssistKeyDialog(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(8.dp))
-                    .clickable(role = Role.Button, onClick = onPreview)
                                     .background(accent.copy(alpha = 0.10f))
                                     .clickable {
                                         onUseService(editing)
