@@ -59,7 +59,12 @@ internal fun ArchiveAlbumDivider(color: Color, photo: ArchiveDeckPhoto?, isScrol
     }
     val state = rememberLiquidGlassBackdropState()
     val view = LocalView.current
-    var target by remember { mutableStateOf<Pair<IntRect, IntRect>?>(null) }
+    var glassBounds by remember { mutableStateOf<IntRect?>(null) }
+    var modalOrigin by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    val target = glassBounds?.let { glass ->
+        modalOrigin?.let { (x, y) -> photo.screenBounds.inWindow(intArrayOf(x, y)) to glass }
+    }
+    val currentTarget by androidx.compose.runtime.rememberUpdatedState(target)
     val stableTarget by produceState<Pair<IntRect, IntRect>?>(null, target, photo) {
         value = null
         withFrameNanos { }
@@ -68,7 +73,7 @@ internal fun ArchiveAlbumDivider(color: Color, photo: ArchiveDeckPhoto?, isScrol
     }
     val source = stableTarget?.takeIf { it == target }?.first
     val probe = remember(state, view) {
-        { target?.let { (source, glass) ->
+        { currentTarget?.let { (source, glass) ->
             val (x, y) = windowOriginOnScreen(view)
             fun IntRect.onScreen() = IntRect(left + x, top + y, right + x, bottom + y)
             ArchiveSheetListProbe.Backdrop(
@@ -123,16 +128,18 @@ internal fun ArchiveAlbumDivider(color: Color, photo: ArchiveDeckPhoto?, isScrol
             content = { if (sampling != null) sampling.BackdropLayer(shape, density) else Box(Modifier) },
             modifier = Modifier.width(96.dp).height(8.dp).clip(shape)
                 .drawWithContent {
-                    if (draw != null && state.content === draw && !isScrolling()) drawContent()
+                    if (draw != null && target == stableTarget && state.content === draw && !isScrolling()) {
+                        drawContent()
+                    }
                 }
                 .liquidGlassBackdropPosition(sampling)
                 .onGloballyPositioned {
                     val bounds = it.boundsInWindow()
-                    val sourceInModal = photo.screenBounds.inWindow(windowOriginOnScreen(view))
-                    val glass = IntRect(
+                    val (x, y) = windowOriginOnScreen(view)
+                    modalOrigin = x to y
+                    glassBounds = IntRect(
                         bounds.left.toInt(), bounds.top.toInt(), bounds.right.toInt(), bounds.bottom.toInt()
                     )
-                    target = sourceInModal to glass
                 }
         ) { children, constraints ->
             val width = constraints.maxWidth

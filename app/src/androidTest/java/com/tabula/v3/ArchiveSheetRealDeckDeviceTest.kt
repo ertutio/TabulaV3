@@ -71,7 +71,7 @@ class ArchiveSheetRealDeckDeviceTest {
         val originalDisclaimer = prefs.hasAcknowledgedDisclaimer
         val manager = AlbumManager.getInstance(context)
         val albumIds = mutableListOf<String>()
-        var media: Uri? = null
+        val media = mutableListOf<Uri>()
         try {
             instrumentation.runOnMainSync { ArchiveSheetListProbe.enabled = observeNativeList }
             prefs.hasCompletedOnboarding = true
@@ -81,7 +81,7 @@ class ArchiveSheetRealDeckDeviceTest {
             val permission = if (Build.VERSION.SDK_INT >= 33) "android.permission.READ_MEDIA_IMAGES"
                 else "android.permission.READ_EXTERNAL_STORAGE"
             shell("pm grant ${context.packageName} $permission")
-            media = insertPhoto()
+            val warmPhoto = insertPhoto().also(media::add)
             runBlocking {
                 manager.initialize()
                 for (index in 1..25) albumIds += manager.createAlbum(albumName(index)).id
@@ -100,37 +100,59 @@ class ArchiveSheetRealDeckDeviceTest {
                     screenshot("dark-off", openSheet("dark-off"))
                     check(readBackdrop()?.sampled != true)
                 }
+                val coolPhoto = insertPhoto(warm = false).also(media::add)
                 prefs.liquidGlassLabEnabled = true
-                val warm = if (observeNativeList) requireNotNull(warmPatch) else null
-                check(context.contentResolver.delete(requireNotNull(media), null, null) == 1)
-                val coolPhoto = insertPhoto(warm = false)
-                media = coolPhoto
                 ActivityScenario.launch(MainActivity::class.java).use {
-                    val window = openSheet("dark-on")
+                    val first = deckPalette("first fixture")
+                    val reference = captureDeck("first-deck")
+                    var window = openSheet("dark-on")
                     screenshot("dark-on", window)
-                    if (warm != null) {
-                        val cool = readPatch("cool-dark")
-                        check(cool.bounds == warm.bounds) { "photo switch moved archive patch: warm=$warm cool=$cool" }
-                        check(warm.red - warm.blue > 30 && cool.blue - cool.red > 30)
+                    val firstPatch = if (observeNativeList) readPatch("dark-first", reference) else null
+                    reference.recycle()
+                    if (firstPatch != null) check(firstPatch.isWarm() == first)
+                    else check(readBackdrop()?.sampled != true)
+                    shell("input keyevent KEYCODE_BACK")
+                    val deck = waitForWindow("switch Deck photo", deckHint)
+                    val screen = Rect().also(deck.window::getBoundsInScreen)
+                    val x = screen.centerX()
+                    val y = screen.centerY()
+                    val distance = (screen.width() * .42).toInt()
+                    shell("input swipe $x $y ${x - distance} $y 420")
+                    if (runCatching { deckPalette("left swipe", !first, 3_000) }.isFailure) {
+                        shell("input swipe $x $y ${x + distance} $y 420")
+                    }
+                    val second = deckPalette("second fixture", !first)
+                    val newReference = captureDeck("second-deck")
+                    window = openSheet("dark-after-switch")
+                    screenshot("dark-after-switch", window)
+                    if (firstPatch != null) {
+                        val secondPatch = readPatch("dark-second", newReference)
+                        check(secondPatch.bounds == firstPatch.bounds && secondPatch.isWarm() == second)
                     } else check(readBackdrop()?.sampled != true)
+                    newReference.recycle()
                     val album = visibleRows(window.root).minBy { it.first }
                     tap(bounds(album.second))
                     waitForWindow("archive selection", "已添加到「${albumName(album.first)}」")
                     check(targetWindow(sheetTitle) == null) { "sheet remained open after archive selection" }
-                    val photoId = ContentUris.parseId(coolPhoto)
+                    val selected = if (second) warmPhoto else coolPhoto
+                    val photoId = ContentUris.parseId(selected)
                     val albumId = albumIds[album.first - 1]
-                    check(runBlocking { photoId in manager.getImageIdsForAlbum(albumId) })
+                    val action = requireNotNull(manager.getLastPendingArchive()) { "archive was not queued" }
+                    check(action.imageId == photoId && action.imageUri == selected.toString() &&
+                        action.albumId == albumId) { "archive selected an unexpected photo or album: $action" }
                     record("selected ${albumName(album.first)} and observed actual Deck archive confirmation")
                     waitForWindow("undo archive", "撤销").let { undo ->
                         tap(bounds(requireNotNull(find(undo.root, "撤销"))))
                     }
                     waitForWindow("after archive undo", deckHint)
                     val until = SystemClock.uptimeMillis() + 5_000
-                    while (runBlocking { photoId in manager.getImageIdsForAlbum(albumId) }) {
+                    while (manager.getLastPendingArchive()?.id == action.id) {
                         check(SystemClock.uptimeMillis() < until) { "archive undo did not remove fixture $photoId from $albumId" }
                         SystemClock.sleep(100)
                     }
-                    record("archive membership added and removed for media=$photoId album=$albumId")
+                    check(deckPalette("undo restored fixture", second) == second)
+                    check(runBlocking { manager.getImageIdsForAlbum(albumId).isEmpty() })
+                    record("archive queued and undo canceled for media=$photoId album=$albumId")
                 }
             }
         } finally {
@@ -148,13 +170,39 @@ class ArchiveSheetRealDeckDeviceTest {
             prefs.recommendMode = originalRecommend
             prefs.hasCompletedOnboarding = originalOnboarding
             prefs.hasAcknowledgedDisclaimer = originalDisclaimer
-            media?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+            media.forEach { runCatching { context.contentResolver.delete(it, null, null) } }
             runBlocking { albumIds.forEach { runCatching { manager.deleteAlbum(it) } } }
         }
     }
 
-    private data class Patch(val bounds: androidx.compose.ui.unit.IntRect, val red: Int, val blue: Int)
-    private var warmPatch: Patch? = null
+    private data class Patch(val bounds: androidx.compose.ui.unit.IntRect, val red: Int, val blue: Int) {
+        fun isWarm(): Boolean {
+            check(abs(red - blue) > 30) { "wrong photo palette: $this" }
+            return red > blue
+        }
+    }
+
+    private fun captureDeck(label: String): Bitmap {
+        val bitmap = requireNotNull(automation.takeScreenshot())
+        File(out, "$label.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        return bitmap
+    }
+
+    private fun deckPalette(label: String, expected: Boolean? = null, timeout: Long = 10_000): Boolean {
+        val until = SystemClock.uptimeMillis() + timeout
+        var previous: Boolean? = null
+        do {
+            val bitmap = requireNotNull(automation.takeScreenshot())
+            val pixel = try { bitmap.getPixel(bitmap.width / 2, bitmap.height / 2) }
+            finally { bitmap.recycle() }
+            val delta = Color.red(pixel) - Color.blue(pixel)
+            val current = (delta > 0).takeIf { abs(delta) > 65 }
+            if (current != null && current == previous && (expected == null || current == expected)) return current
+            previous = current
+            SystemClock.sleep(120)
+        } while (SystemClock.uptimeMillis() < until)
+        error("$label did not show the expected Deck fixture palette (expected=$expected last=$previous)")
+    }
 
     private fun readBackdrop(): ArchiveSheetListProbe.Backdrop? {
         var reading: ArchiveSheetListProbe.Backdrop? = null
@@ -162,7 +210,7 @@ class ArchiveSheetRealDeckDeviceTest {
         return reading
     }
 
-    private fun readPatch(label: String): Patch {
+    private fun readPatch(label: String, deck: Bitmap? = null): Patch {
         val until = SystemClock.uptimeMillis() + 8_000
         var reading = readBackdrop()
         while (reading?.sampled != true && SystemClock.uptimeMillis() < until) {
@@ -184,6 +232,19 @@ class ArchiveSheetRealDeckDeviceTest {
             }
         }
         check(points.isNotEmpty())
+        if (deck != null) {
+            fun greenDelta(bitmap: Bitmap): Double {
+                fun half(from: Int, to: Int): Double = (from until to).map { x ->
+                    Color.green(bitmap.getPixel(x, patch.top + 3))
+                }.average()
+                return half(patch.left + patch.width / 8, patch.left + patch.width / 3) -
+                    half(patch.right - patch.width / 3, patch.right - patch.width / 8)
+            }
+            val deckDelta = greenDelta(deck)
+            val patchDelta = greenDelta(screenshot)
+            record("$label spatial landmark at $patch: deck=$deckDelta sampled=$patchDelta")
+            check(abs(deckDelta) > 18 && abs(patchDelta) > 8 && deckDelta * patchDelta > 0)
+        }
         save(screenshot, "sample-$label")
         val result = Patch(patch, points.map(Color::red).average().toInt(), points.map(Color::blue).average().toInt())
         record("$label source=$source patch=$result pixels=" + points.size)
@@ -201,7 +262,6 @@ class ArchiveSheetRealDeckDeviceTest {
             val pixels = screenshot(label, window)
             if (enabled && observeNativeList) {
                 val patch = readPatch("warm-light")
-                warmPatch = patch
                 check(patch.red - patch.blue > 30)
             } else check(readBackdrop()?.sampled != true)
             shell("dumpsys gfxinfo ${context.packageName} reset")
@@ -454,11 +514,15 @@ class ArchiveSheetRealDeckDeviceTest {
                 val paint = Paint()
                 if (warm) {
                     canvas.drawColor(0xffed2514.toInt())
-                    paint.color = 0xffa81238.toInt()
+                    paint.color = 0xffed7b14.toInt()
+                    canvas.drawRect(160f, 0f, 320f, 240f, paint)
+                    paint.color = 0x20900010
                     for (x in 0 until 320 step 38) canvas.drawRect(x.toFloat(), 0f, x + 12f, 240f, paint)
                 } else {
-                    canvas.drawColor(0xff1469ed.toInt())
-                    paint.color = 0xff1433ab.toInt()
+                    canvas.drawColor(0xff147bed.toInt())
+                    paint.color = 0xff1420ed.toInt()
+                    canvas.drawRect(160f, 0f, 320f, 240f, paint)
+                    paint.color = 0x20001090
                     for (y in 0 until 240 step 34) canvas.drawRect(0f, y.toFloat(), 320f, y + 11f, paint)
                 }
                 requireNotNull(resolver.openOutputStream(photo)).use {
