@@ -282,9 +282,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - api: 35
+          - api: 36
             theme: light
-          - api: 35
+          - api: 36
             theme: dark
           - api: 31
             theme: light

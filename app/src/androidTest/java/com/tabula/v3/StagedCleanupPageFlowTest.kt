@@ -389,13 +389,20 @@ class StagedCleanupPageFlowTest {
     private fun openCandidateForEvidence() {
         openStagedCleanup()
         val end = now() + 25_000
+        var pickerSubmitted = false
         while (now() < end) {
             val texts = screenTexts()
             if ("选择要移入回收站的照片" in texts) {
                 awaitEvidence("candidate layout") { it.band != null }
                 return
             }
-            texts.firstOrNull { it.startsWith("查看") && it.endsWith("个来源的旧图") }?.let { tap(it) }
+            if (!pickerSubmitted) {
+                val confirm = texts.firstOrNull { it.startsWith("查看") && it.endsWith("个来源的旧图") }
+                if (confirm != null) {
+                    tap(confirm)
+                    pickerSubmitted = true
+                }
+            }
             android.os.SystemClock.sleep(150)
         }
         error("Candidate page not available: " + screenTexts())
