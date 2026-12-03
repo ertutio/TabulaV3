@@ -1,11 +1,11 @@
-name: Attach verified APK to the 4.0.2 draft
+name: Attach verified APK to the 4.0.3 draft
 on: workflow_dispatch
 permissions:
   contents: write
   actions: read
 jobs:
   attach:
-    if: github.repository == 'ertutio/TabulaV3' && github.ref == 'refs/heads/ci/attach-4.0.2'
+    if: github.repository == 'ertutio/TabulaV3' && github.ref == 'refs/heads/ci/attach-4.0.3'
     runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ github.token }}
@@ -14,10 +14,15 @@ jobs:
       - name: Verify frozen build, signed bytes and draft identity
         run: |
           set -euo pipefail
-          gh api repos/ertutio/TabulaV3/actions/runs/47058806133 | jq -e '.head_sha=="3f2162372c0a792131c922f548ac96672e2d883c" and .head_branch=="master" and .conclusion=="success" and .path==".github/workflows/publish-release.yml"'
-          gh run download 47058806133 -n signed-stable -D candidate
+          for attempt in {1..60}; do
+            state=$(gh run view 47069855026 --json status,conclusion --jq 'if .status == "completed" then .conclusion else .status end')
+            case "$state" in success) break ;; failure|cancelled|timed_out) exit 1 ;; esac
+            sleep 15
+          done
+          gh api repos/ertutio/TabulaV3/actions/runs/47069855026 | jq -e '.head_sha=="35304ae24e4ffda580502b192f15fbb7e993460b" and .head_branch=="master" and .conclusion=="success" and .path==".github/workflows/publish-release.yml"'
+          gh run download 47069855026 -n signed-stable -D candidate
           cd candidate
-          grep -Fx '89dc803726b58cd6391b2cf2f1c5586e4403339ad1218afba24cb5c69de10e04  TabulaV3-4.0.2-code9-signed.apk' SHA256SUMS.txt
+          grep -Fx "Source: 35304ae24e4ffda580502b192f15fbb7e993460b" BUILD.txt
           sha256sum -c SHA256SUMS.txt
-          gh api repos/ertutio/TabulaV3/releases/467393240 | jq -e '.draft and .tag_name=="V4.0.2" and .target_commitish=="3f2162372c0a792131c922f548ac96672e2d883c"'
-          gh release upload V4.0.2 TabulaV3-4.0.2-code9-signed.apk SHA256SUMS.txt
+          gh api repos/ertutio/TabulaV3/releases/467460859 | jq -e '.draft and .tag_name=="V4.0.3" and .target_commitish=="35304ae24e4ffda580502b192f15fbb7e993460b"'
+          gh release upload V4.0.3 TabulaV3-4.0.3-code10-signed.apk SHA256SUMS.txt
