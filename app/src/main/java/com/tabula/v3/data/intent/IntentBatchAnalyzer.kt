@@ -66,7 +66,8 @@ class IntentBatchAnalyzer(
      * 默认 "assist"，于是 #95 的缓存键（`assist-on` / `assist-off`）**逐字不变**，
      * 老用户升级后不丢已有缓存；OpenCode Go 传 "assist-opencode-go"。
      */
-    private val assistCachePrefix: String = "assist"
+    private val assistCachePrefix: String = "assist",
+    private val ocrMemory: IntentOcrMemory? = null
 ) {
 
     /** 一次分析的结果。 */
@@ -107,6 +108,7 @@ class IntentBatchAnalyzer(
         publishAfterOcrAttempts: Int? = null,
         onPartialResult: (suspend (Analysis, commit: (() -> Unit) -> Boolean) -> Boolean)? = null,
         onCompleteResult: (suspend (Analysis, commit: (() -> Unit) -> Boolean) -> Boolean)? = null,
+        publishLocalBeforeAssist: Int? = null,
         onProgress: (suspend (IntentBatchProgress) -> Unit)? = null
     ): Analysis = withContext(Dispatchers.Default) {
         val startedAt = System.currentTimeMillis()
@@ -230,7 +232,18 @@ class IntentBatchAnalyzer(
         }
 
         publishChecked(previouslyChecked.size)
+        // Local previews are provisional and must never populate an assisted verdict cache.
+        suspend fun publishLocal(classified: List<IntentBatchBuilder.Classified>) {
+            if (classified.any { it.verdict.recommendation.isCleanable }) {
+                publishResult(result(classified), emptyList(), onPartialResult)
+            }
+        }
+
         for (index in previouslyChecked.size until images.size) {
+            if (assistEnabled && inputs.size == publishLocalBeforeAssist) {
+                classifiedPrefix = classify(fromIndex = 0)
+                publishLocal(classifiedPrefix)
+            }
             val image = images[index]
             ensureActive()
             if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
@@ -252,11 +265,21 @@ class IntentBatchAnalyzer(
                 continue
             }
             if (maxOcrAttempts != null && ocrCount == maxOcrAttempts) break
-            val ocr = runCatching { recognizeOne(image, timings) }.getOrElse { error ->
+            val remembered = ocrMemory?.read(recognizer.engineId, fingerprint)
+            val ocr = remembered ?: runCatching { recognizeOne(image, timings) }.getOrElse { error ->
                 if (error is CancellationException) throw error
                 OcrResult.Failed(error.javaClass.simpleName)
             }
-            ocrCount++
+            if (remembered == null) {
+                ocrCount++
+                synchronized(cache) {
+                    ensureActive()
+                    if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
+                    ocrMemory?.write(recognizer.engineId, fingerprint, ocr)
+                }
+            } else {
+                cachedCount++
+            }
             // Retention is batch context, and its protective override isn't part of the cache key.
             if ((ocr is OcrResult.Success || ocr == OcrResult.Empty) && identity !in retainedIdentityKeys) {
                 cacheableFingerprints[inputs.size] = fingerprint
@@ -285,7 +308,7 @@ class IntentBatchAnalyzer(
                 ocrConfidence = confidence
             )
             publishChecked(index + 1)
-            if (ocrCount == publishAfterOcrAttempts && index + 1 < images.size) {
+            if (remembered == null && ocrCount == publishAfterOcrAttempts && index + 1 < images.size) {
                 ensureActive()
                 if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
                 classifiedPrefix = classify(fromIndex = 0)
@@ -308,6 +331,7 @@ class IntentBatchAnalyzer(
         } else {
             null
         }
+        if (assistEnabled && publishLocalBeforeAssist != null) publishLocal(classified)
         val refined = IntentBatchBuilder.refineWithAssist(classified, countingAssist)
         val analysis = result(refined)
 

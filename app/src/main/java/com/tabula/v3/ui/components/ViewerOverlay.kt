@@ -118,7 +118,8 @@ fun ViewerOverlay(
     showHdr: Boolean = false,
     showMotionPhoto: Boolean = false,
     playMotionSound: Boolean = true,
-    motionSoundVolume: Int = 100
+    motionSoundVolume: Int = 100,
+    allowShare: Boolean = true
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -476,7 +477,7 @@ fun ViewerOverlay(
                 photoIdentity = photoIdentity,
                 sampleBitmapSize = viewerBackdropPhoto?.let { IntSize(it.width, it.height) }
             )
-            if (decision.pilotActive) {
+            if (decision.pilotActive || !allowShare) {
                 ViewerControl(
                     icon = Icons.Outlined.Close,
                     contentDescription = "关闭",
@@ -484,10 +485,10 @@ fun ViewerOverlay(
                     enabled = !isExiting,
                     sampled = decision.sampling,
                     modifier = Modifier.align(Alignment.TopEnd),
-                    endInset = ViewerControlInset + ViewerControlSize + ViewerControlGap
+                    endInset = if (allowShare) ViewerControlInset + ViewerControlSize + ViewerControlGap else ViewerControlInset
                 )
             }
-            ViewerControl(
+            if (allowShare) ViewerControl(
                 icon = Icons.Outlined.Share,
                 contentDescription = "分享当前照片",
                 onClick = { sharePhoto(image) },

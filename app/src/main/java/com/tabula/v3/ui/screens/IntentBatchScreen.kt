@@ -46,6 +46,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,6 +75,9 @@ import com.tabula.v3.data.intent.IntentBatchProgress
 import com.tabula.v3.data.intent.IntentCandidate
 import com.tabula.v3.data.intent.IntentCategory
 import com.tabula.v3.data.intent.IntentRecommendation
+import com.tabula.v3.ui.components.SourceRect
+import com.tabula.v3.ui.components.ViewerOverlay
+import com.tabula.v3.ui.components.ViewerState
 import com.tabula.v3.ui.theme.LocalIsDarkTheme
 import com.tabula.v3.di.CoilSetup
 import com.tabula.v3.ui.util.HapticFeedback
@@ -137,7 +141,8 @@ fun IntentBatchContent(
     selectionNotice: String? = null,
     selectedOutsideResult: List<IntentCandidate> = emptyList(),
     onContinue: () -> Unit = {},
-    onContinueAll: (() -> Unit)? = null
+    onContinueAll: (() -> Unit)? = null,
+    awaitingAssistReview: Boolean = false
 ) {
     val context = LocalContext.current
     val isDark = LocalIsDarkTheme.current
@@ -151,6 +156,21 @@ fun IntentBatchContent(
     val imageLoader = remember(context) { CoilSetup.getImageLoader(context) }
     // 「开启前确认」对话框：每次进页面回到 false，不跨批次记住。
     val listState = rememberLazyListState()
+    var preview by remember { mutableStateOf<ViewerState?>(null) }
+    val openPreview: (IntentCandidate) -> Unit = { preview = ViewerState(it.image, SourceRect()) }
+    val visiblePreview = preview?.takeIf { state ->
+        (batch?.ordered.orEmpty() + batch?.uncertain.orEmpty() + selectedOutsideResult).any {
+            it.image == state.image
+        }
+    }
+    LaunchedEffect(visiblePreview) {
+        if (visiblePreview == null) preview = null
+    }
+    visiblePreview?.let { state ->
+        Dialog(onDismissRequest = { preview = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            ViewerOverlay(viewerState = state, onDismiss = { preview = null }, allowShare = false)
+        }
+    }
     var showAssistNotice by remember { mutableStateOf(false) }
     // 当前服务自己的 Key 状态：优先用按服务的那张表，缺省时退回旧参数。
     val serviceKeyConfigured = assistKeyConfiguredByService[assistService] ?: assistKeyConfigured
@@ -183,6 +203,7 @@ fun IntentBatchContent(
                 Column(
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(8.dp))
+                    .clickable(role = Role.Button, onClick = onPreview)
                         .clickable {
                             HapticFeedback.lightTap(context)
                             onOpenAssistSettings()
@@ -204,6 +225,7 @@ fun IntentBatchContent(
                 Box(
                     modifier = Modifier.heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(8.dp))
+                    .clickable(role = Role.Button, onClick = onPreview)
                         .clickable {
                             HapticFeedback.lightTap(context)
                             onOpenAssistSettings()
@@ -386,6 +408,7 @@ fun IntentBatchContent(
                             secondary = secondary,
                             accent = accent,
                             imageLoader = imageLoader,
+                            onPreview = { openPreview(candidate) },
                             onToggle = { onToggleImage(candidate) }
                         )
                     }
@@ -404,6 +427,7 @@ fun IntentBatchContent(
                         secondary = secondary,
                         accent = accent,
                         imageLoader = imageLoader,
+                        onPreview = { openPreview(candidate) },
                         onToggle = { onToggleImage(candidate) }
                     )
                 }
@@ -425,6 +449,7 @@ fun IntentBatchContent(
                             secondary = secondary,
                             accent = accent,
                             imageLoader = imageLoader,
+                            onPreview = { openPreview(candidate) },
                             onToggle = { onToggleImage(candidate) }
                         )
                     }
@@ -495,7 +520,7 @@ fun IntentBatchContent(
                     }
                     Button(
                         onClick = { HapticFeedback.mediumTap(context); onConfirm() },
-                        enabled = canAct,
+                        enabled = canAct && !awaitingAssistReview,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = recycleColor,
                             contentColor = recycleContent
@@ -507,7 +532,8 @@ fun IntentBatchContent(
                         Text("移入回收站", fontSize = 14.sp)
                     }
                 }
-                Text("可在回收站恢复", color = secondary, fontSize = 12.sp)
+                val actionNote = if (awaitingAssistReview) "已选照片正在复核" else "可在回收站恢复"
+                Text(actionNote, color = secondary, fontSize = 12.sp)
             }
         }
     }
@@ -611,6 +637,7 @@ private fun IntentCandidateRow(
     secondary: Color,
     accent: Color,
     imageLoader: coil.ImageLoader,
+    onPreview: () -> Unit,
     onToggle: () -> Unit
 ) {
     val verdict = candidate.verdict
@@ -629,13 +656,12 @@ private fun IntentCandidateRow(
             AsyncImage(
                 model = candidate.image.uri,
                 imageLoader = imageLoader,
-                // 缩略图必须有无障碍标签：读屏用户与设备测试都靠它定位这张图。
-                // 用文件名（不含路径），既是稳定标识也不泄露目录结构。
-                contentDescription = candidate.image.displayName,
+                contentDescription = "预览 ${candidate.image.displayName}",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .size(width = 62.dp, height = 72.dp)
                     .clip(RoundedCornerShape(8.dp))
+                    .clickable(role = Role.Button, onClick = onPreview)
             )
             if (checked) {
                 Icon(
@@ -648,7 +674,7 @@ private fun IntentCandidateRow(
         }
         Spacer(Modifier.width(10.dp))
         Column(
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.weight(1f).semantics { contentDescription = candidate.image.displayName },
             verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             Text(categoryLabel(verdict.category), color = accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
@@ -867,6 +893,7 @@ fun IntentAssistKeyDialog(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(8.dp))
+                    .clickable(role = Role.Button, onClick = onPreview)
                                     .background(accent.copy(alpha = 0.10f))
                                     .clickable {
                                         onUseService(editing)
