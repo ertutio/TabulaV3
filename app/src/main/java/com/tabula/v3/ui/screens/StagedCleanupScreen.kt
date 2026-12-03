@@ -70,6 +70,7 @@ import com.tabula.v3.ui.components.LocalLiquidGlassEnabled
 import com.tabula.v3.ui.components.SubPageHeader
 import com.tabula.v3.ui.screens.StagedCleanupViewportProbe.register
 import com.tabula.v3.ui.theme.LocalIsDarkTheme
+import com.tabula.v3.ui.theme.TabulaColors
 import com.tabula.v3.ui.util.HapticFeedback
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -565,6 +566,8 @@ fun StagedCleanupCandidateContent(
                             }
                         }
 
+                        // Keep the ordinary tray palette when the app-wide glass theme changes onSurface.
+                        val disabledSubmitColor = if (isDarkTheme) Color.White else TabulaColors.CatBlack
                         Button(
                             onClick = {
                                 HapticFeedback.mediumTap(context)
@@ -573,7 +576,9 @@ fun StagedCleanupCandidateContent(
                             enabled = selectedIdentityKeys.isNotEmpty() && !isSaving,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = if (isDarkTheme) Color(0xFFFFC078) else Color(0xFF99520D),
-                                contentColor = if (isDarkTheme) Color(0xFF271605) else Color.White
+                                contentColor = if (isDarkTheme) Color(0xFF271605) else Color.White,
+                                disabledContainerColor = disabledSubmitColor.copy(alpha = 0.12f),
+                                disabledContentColor = disabledSubmitColor.copy(alpha = 0.38f)
                             ),
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
