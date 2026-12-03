@@ -429,7 +429,8 @@ class IntentVerdictCacheTest {
                 assertTrue(localPublished)
                 assertTrue(snippet.sendable)
                 remoteCalls++
-                return AssistSuggestion(IntentRecommendation.KEEP, "保护")
+                val recommendation = if (remoteCalls == 1) IntentRecommendation.KEEP else IntentRecommendation.UNCERTAIN
+                return AssistSuggestion(recommendation, "")
             }
         }
         IntentBatchAnalyzer(context, recognizer, cache, ocrMemory = memory)
@@ -450,7 +451,8 @@ class IntentVerdictCacheTest {
                 }
             )
             assertEquals(0, result.ocrAttemptCount)
-            assertEquals(IntentRecommendation.KEEP, result.checkedCandidates.single().verdict.recommendation)
+            val expected = if (provider == "assist") IntentRecommendation.KEEP else IntentRecommendation.UNCERTAIN
+            assertEquals(expected, result.checkedCandidates.single().verdict.recommendation)
         }
         assertEquals(1, recognizer.calls)
         assertEquals(2, remoteCalls)

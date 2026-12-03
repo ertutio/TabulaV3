@@ -46,6 +46,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -162,7 +163,7 @@ fun IntentBatchContent(
             it.image == state.image
         }
     }
-    androidx.compose.runtime.LaunchedEffect(visiblePreview) {
+    LaunchedEffect(visiblePreview) {
         if (visiblePreview == null) preview = null
     }
     visiblePreview?.let { state ->
@@ -408,7 +409,7 @@ fun IntentBatchContent(
                             accent = accent,
                             imageLoader = imageLoader,
                             onPreview = { openPreview(candidate) },
-                        onToggle = { onToggleImage(candidate) }
+                            onToggle = { onToggleImage(candidate) }
                         )
                     }
                 }
@@ -449,7 +450,7 @@ fun IntentBatchContent(
                             accent = accent,
                             imageLoader = imageLoader,
                             onPreview = { openPreview(candidate) },
-                        onToggle = { onToggleImage(candidate) }
+                            onToggle = { onToggleImage(candidate) }
                         )
                     }
                 }
