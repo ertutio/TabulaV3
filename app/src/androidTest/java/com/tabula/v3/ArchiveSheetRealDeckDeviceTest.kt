@@ -282,6 +282,7 @@ class ArchiveSheetRealDeckDeviceTest {
             var window = openSheet(label)
             phase("$label modal visible")
             var measuredModal: NativeArchiveList? = null
+            var firstModal: NativeArchiveList? = null
             val pixels = screenshot(label, window)
             val initialPatch = if (enabled && observeNativeList) {
                 readPatch("warm-light").also {
@@ -310,7 +311,10 @@ class ArchiveSheetRealDeckDeviceTest {
                     val list = requireNotNull(scrollableList(window.root)) { "archive list did not expose a scrollable node" }
                     val listBounds = bounds(list)
                     val from = bounds(before[before.lastIndex - 1].second).centerY()
-                    val to = bounds(before[1].second).centerY()
+                    // Scroll toward the end without pulling the bottom sheet down at list start.
+                    val to = if (observeNativeList) {
+                        bounds(before[before.lastIndex - 3].second).centerY()
+                    } else bounds(before[1].second).centerY()
                     val x = listBounds.centerX()
                     check(from - to > 120 && listBounds.contains(x, from) && listBounds.contains(x, to)) {
                         "too little visible list for a real swipe"
@@ -323,8 +327,12 @@ class ArchiveSheetRealDeckDeviceTest {
                         }) { "archive list did not bind to focused modal ${window.window.id}" }
                     } else null
                     if (nativeBefore != null) record("$label round=$round native before=${nativeBefore.describe()}")
-                    val forward = !observeNativeList || round % 2 == 0
-                    touchSwipe(x, if (forward) from else to, if (forward) to else from) {
+                    if (nativeBefore != null) {
+                        val initialModal = firstModal
+                        if (initialModal == null) firstModal = nativeBefore
+                        else check(nativeBefore.sameModal(initialModal)) { "archive sheet remounted between scrolls" }
+                    }
+                    touchSwipe(x, from, to) {
                         if (initialPatch != null) {
                             check(readBackdrop()?.sampled != true) {
                                 "photo sample remained active during a moving album list"
@@ -345,13 +353,8 @@ class ArchiveSheetRealDeckDeviceTest {
                     }
                     val advancedTo = if (nativeBefore != null) {
                         val moved = awaitNativeList("after physical swipe in window ${window.window.id}") {
-                            val changed = if (forward) {
-                                it.snapshot.firstIndex > nativeBefore.snapshot.firstIndex &&
-                                    (it.firstAlbum() ?: 0) > first.first
-                            } else {
-                                it.snapshot.firstIndex < nativeBefore.snapshot.firstIndex &&
-                                    (it.firstAlbum() ?: 0) < first.first
-                            }
+                            val changed = it.snapshot.firstIndex > nativeBefore.snapshot.firstIndex &&
+                                (it.firstAlbum() ?: 0) > first.first
                             it.sameModal(nativeBefore) && changed
                         }
                         measuredModal = moved
