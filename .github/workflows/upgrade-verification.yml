@@ -10,8 +10,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        old: [V4.0.3]
-        style: [DRAW]
+        old: [V4.0.4]
+        style: [SHUFFLE]
+        theme: [LIGHT, DARK]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -38,6 +39,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CARD_STYLE: ${{ matrix.style }}
+          TABULA_THEME: ${{ matrix.theme }}
         with:
           api-level: 34
           target: google_apis
@@ -49,5 +51,5 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: overlay-${{ matrix.old }}-${{ matrix.style }}
+          name: overlay-${{ matrix.old }}-${{ matrix.theme }}
           path: evidence

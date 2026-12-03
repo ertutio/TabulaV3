@@ -63,7 +63,7 @@ def bin_uris():
 
 def verify_seed(bin_uri):
     prefs = ET.fromstring(sh(f'cat {data}/shared_prefs/tabula_prefs.xml'))
-    assert prefs.find("string[@name='theme_mode']").text == 'DARK'
+    assert prefs.find("string[@name='theme_mode']").text == os.environ['TABULA_THEME']
     albums = json.loads(sh(f'cat {data}/files/albums_metadata.json'))
     assert any(a['name'] == 'ReleaseAlbum' for a in albums)
     assert bin_uris() == {bin_uri}
@@ -89,6 +89,7 @@ def run():
     uid = sh(f'stat -c %u {data}')
     sh(f'mkdir -p {data}/files {data}/shared_prefs && chown {uid}:{uid} {data}/files {data}/shared_prefs && restorecon -R {data}/files {data}/shared_prefs')
     prefs = """<map><boolean name="has_completed_onboarding" value="true"/><boolean name="has_acknowledged_disclaimer" value="true"/><string name="theme_mode">DARK</string><boolean name="staged_cleanup_source_chosen" value="true"/><set name="staged_cleanup_sources"><string>external_primary|dcim/screenshots</string></set></map>"""
+    prefs = prefs.replace('>DARK<', f'>{os.environ["TABULA_THEME"]}<')
     prefs = prefs.replace('</map>', f'<string name="swipe_style">{style}</string></map>')
     put_file('shared_prefs/tabula_prefs.xml', prefs, uid)
     put_file('files/albums_metadata.json', json.dumps([dict(name='ReleaseAlbum', order=0, createdAt=1)]), uid)
@@ -102,7 +103,7 @@ def run():
     new = next(Path('new').glob('*.apk'))
     assert 'Success' in adb('install', '-r', str(new))
     assert sh(f'stat -c %u {data}') == uid
-    assert 'versionCode=11 ' in sh(f'dumpsys package {pkg}')
+    assert 'versionCode=12 ' in sh(f'dumpsys package {pkg}')
     age_row = sh(f'content query --uri {coupon} --projection date_added')
     added = int(re.search(r'date_added=(\d+)', age_row).group(1))
     if int(sh('date +%s')) - added < 8 * 86400:
@@ -141,7 +142,19 @@ def run():
     left, right, mid = int(width * .29), int(width * .71), width // 2
     center = int(height * .52)
     start, end = (right, left) if style == 'SHUFFLE' else (left, right)
-    assert d(text='下一张').wait(timeout=12) and d(text='下一张').info['enabled']
+    assert d(textContains='/ 2 ·').wait(timeout=18)
+    assert not d(text='上一张').exists and not d(text='下一张').exists
+    assert not d(textContains='文字辅助 · 实验性').exists
+    d.screenshot(str(evidence/'cards-collapsed.png'))
+    tap('整理选项')
+    tap('文字辅助 · 实验性')
+    assert d(description='本批次文字辅助').exists
+    d.screenshot(str(evidence/'assist-expanded.png'))
+    tap('文字辅助 · 实验性')
+    assert not d(description='本批次文字辅助').exists
+    d.press('back')
+    assert card.wait(timeout=8)
+    time.sleep(.5)
     d.swipe(start, center, end, center, duration=.42)
     deadline = time.monotonic() + 10
     while card.info['contentDescription'] == first:
@@ -171,8 +184,14 @@ def run():
     assert bin_uris() == {old_uri}, 'Preview changed recycle bin'
     time.sleep(.8)
     d.swipe(mid, int(height * .61), mid, int(height * .35), duration=.42)
+    assert d(text='复核已选 1 张').wait(timeout=8)
+    tap('返回')
+    tap('按整理目的凑一批')
+    assert d(text='复核已选 1 张').wait(timeout=8), 'Re-entry lost selection or the resumed deck'
     tap('复核已选 1 张')
     assert d(text='已选 1 张').wait(timeout=8)
+    assert d(text='已恢复 2 张检查结果').wait(timeout=8), 'Re-entry did not expose restored local checks'
+    print('Same-source re-entry retained two checks and one selection')
     assert bin_uris() == {old_uri}, 'Marking a card wrote to recycle bin before confirmation'
     coupon = coupon if first.endswith('release-coupon.png') else second_coupon
     print(style, 'horizontal next/back, preview return and up-swipe pending mark passed', first, coupon)
