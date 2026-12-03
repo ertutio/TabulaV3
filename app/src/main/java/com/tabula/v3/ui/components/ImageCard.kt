@@ -1,28 +1,43 @@
 package com.tabula.v3.ui.components
 
+import android.graphics.Bitmap
+import android.graphics.drawable.BitmapDrawable
+import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.CachePolicy
 import coil.request.ImageRequest
 import coil.size.Size
+import com.tabula.v3.BuildConfig
 import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.di.CoilSetup
 import com.tabula.v3.di.cardMemoryCacheKey
+import com.tabula.v3.ui.components.liquidglass.rememberLiquidGlassBackdropState
+import com.tabula.v3.ui.components.liquidglass.toIntRect
 
 /**
  * 图片卡片组件
@@ -49,7 +64,10 @@ fun ImageCard(
     cornerRadius: Dp = 16.dp,
     elevation: Dp = 8.dp,
     badges: List<String> = emptyList(),
-    contentScaleMode: ContentScale = ContentScale.Crop
+    contentScaleMode: ContentScale = ContentScale.Crop,
+    isCurrentDeckCard: Boolean = false,
+    isDeckCardSettled: Boolean = false,
+    onPhotoDecoded: ((ImageFile, Bitmap?) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val imageLoader = CoilSetup.getImageLoader(context)
@@ -89,6 +107,44 @@ fun ImageCard(
     // 都重算；普通重组两键不变，无多余请求变化
     val cacheKey = remember(imageFile.uri, imageFile.dateModified) { cardMemoryCacheKey(imageFile) }
 
+    val useLiveBadgeBackdrop = isCurrentDeckCard && CARD_LIVE_BADGE in badges &&
+        LocalLiquidGlassEnabled.current && Build.VERSION.SDK_INT >= 35
+    val observeBadge = BuildConfig.DEBUG && isCurrentDeckCard && CardLiveBadgeProbe.enabled
+    val currentCacheKey by rememberUpdatedState(cacheKey)
+    val currentImageFile by rememberUpdatedState(imageFile)
+    val currentPhotoDecoded by rememberUpdatedState(onPhotoDecoded)
+    val observePhotoDecode = isCurrentDeckCard || onPhotoDecoded != null
+    var decodedBitmap by remember(cacheKey) { mutableStateOf<Bitmap?>(null) }
+    var imageWindow by remember(cacheKey) { mutableStateOf<IntRect?>(null) }
+    var badgeWindow by remember(cacheKey) { mutableStateOf<IntRect?>(null) }
+    val source = rememberCurrentCardPhotoSource(
+        useLiveBadgeBackdrop, isDeckCardSettled, decodedBitmap, imageWindow, contentScaleMode
+    )
+    val backdrop = if (isCurrentDeckCard) rememberLiquidGlassBackdropState() else null
+
+    fun recordPhotoDecode(bitmap: Bitmap?) {
+        if (cacheKey != currentCacheKey) return
+        if (isCurrentDeckCard) decodedBitmap = bitmap
+        currentPhotoDecoded?.invoke(currentImageFile, bitmap)
+    }
+
+    if (observeBadge) {
+        val observer: () -> CardLiveBadgeObservation = {
+            CardLiveBadgeObservation(
+                imageFile.uri.toString(), isDeckCardSettled, imageWindow, badgeWindow,
+                decodedBitmap != null, source != null, backdrop.takeIf { source != null }
+            )
+        }
+        SideEffect { CardLiveBadgeProbe.active = observer }
+        DisposableEffect(cacheKey) {
+            onDispose {
+                if (CardLiveBadgeProbe.active?.invoke()?.photoUri == imageFile.uri.toString()) {
+                    CardLiveBadgeProbe.active = null
+                }
+            }
+        }
+    }
+
     Box(
         modifier = modifier
             .shadow(
@@ -114,19 +170,42 @@ fun ImageCard(
                 // 性能优化：启用硬件位图加速解码和渲染
                 // Genie 动画需要的 Bitmap 会单独加载（allowHardware=false）
                 .allowHardware(true)
-                .crossfade(100)
+                .crossfade(CARD_IMAGE_CROSSFADE_MS)
                 .build(),
             contentDescription = imageFile.displayName,
             imageLoader = imageLoader,
             contentScale = contentScaleMode,
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier.fillMaxSize().then(
+                if (useLiveBadgeBackdrop || observeBadge) {
+                    Modifier.onGloballyPositioned { imageWindow = it.boundsInWindow().toIntRect() }
+                } else Modifier
+            ),
+            onLoading = if (observePhotoDecode) ({ recordPhotoDecode(null) }) else null,
+            onError = if (observePhotoDecode) ({ state ->
+                if (state.result.request.memoryCacheKey?.key == cacheKey) recordPhotoDecode(null)
+            }) else null,
+            onSuccess = if (observePhotoDecode) ({ state ->
+                if (state.result.request.memoryCacheKey?.key == cacheKey && cacheKey == currentCacheKey) {
+                    recordPhotoDecode((state.result.drawable as? BitmapDrawable)?.bitmap)
+                }
+            }) else null
         )
 
         MediaBadgeRow(
             badges = badges,
             modifier = Modifier
                 .align(Alignment.TopStart)
-                .padding(8.dp)
+                .padding(8.dp),
+            liveBadge = if (backdrop != null && (source != null || observeBadge)) { content ->
+                CardLiveBadge(
+                    source = source,
+                    backdrop = backdrop,
+                    modifier = if (observeBadge) {
+                        Modifier.onGloballyPositioned { badgeWindow = it.boundsInWindow().toIntRect() }
+                    } else Modifier,
+                    content = content
+                )
+            } else null
         )
     }
 }
