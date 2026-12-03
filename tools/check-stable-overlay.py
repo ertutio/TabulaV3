@@ -97,7 +97,7 @@ def run():
     new = next(Path('new').glob('*.apk'))
     assert 'Success' in adb('install', '-r', str(new))
     assert sh(f'stat -c %u {data}') == uid
-    assert 'versionCode=9 ' in sh(f'dumpsys package {pkg}')
+    assert 'versionCode=10 ' in sh(f'dumpsys package {pkg}')
     age_row = sh(f'content query --uri {coupon} --projection date_added')
     added = int(re.search(r'date_added=(\d+)', age_row).group(1))
     if int(sh('date +%s')) - added < 8 * 86400:
@@ -125,10 +125,19 @@ def run():
     tap('设置')
     tap('暂存清理')
     tap('按整理目的凑一批')
-    thumb = d(description='release-coupon.png')
+    thumb = d(description='预览 release-coupon.png')
     assert thumb.wait(timeout=90), 'OCR coupon thumbnail missing'
+    assert d(text='未选择照片').exists
     thumb.click()
+    assert d(descriptionStartsWith='viewer_overlay:').wait(timeout=8), 'Full-size viewer did not open'
+    tap('关闭')
+    assert d(text='未选择照片').wait(timeout=8), 'Opening preview changed selection'
+    tap('release-coupon.png')
     assert d(text='已选 1 张').wait(timeout=6)
+    thumb.click()
+    assert d(descriptionStartsWith='viewer_overlay:').wait(timeout=8)
+    tap('关闭')
+    assert d(text='已选 1 张').wait(timeout=8), 'Preview lost the selected photo'
     tap('移入回收站')
     deadline = time.monotonic() + 8
     while bin_uris() != {old_uri, coupon}:
