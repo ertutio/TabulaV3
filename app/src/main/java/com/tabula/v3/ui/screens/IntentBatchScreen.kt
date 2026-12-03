@@ -47,6 +47,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -75,6 +76,7 @@ import com.tabula.v3.data.intent.IntentBatchProgress
 import com.tabula.v3.data.intent.IntentCandidate
 import com.tabula.v3.data.intent.IntentCategory
 import com.tabula.v3.data.intent.IntentRecommendation
+import com.tabula.v3.data.preferences.SwipeStyle
 import com.tabula.v3.ui.components.SourceRect
 import com.tabula.v3.ui.components.ViewerOverlay
 import com.tabula.v3.ui.components.ViewerState
@@ -142,7 +144,11 @@ fun IntentBatchContent(
     selectedOutsideResult: List<IntentCandidate> = emptyList(),
     onContinue: () -> Unit = {},
     onContinueAll: (() -> Unit)? = null,
-    awaitingAssistReview: Boolean = false
+    awaitingAssistReview: Boolean = false,
+    swipeStyle: SwipeStyle? = null,
+    adaptiveCards: Boolean = false,
+    checkedCards: List<IntentCandidate> = emptyList(),
+    onMarkImage: (IntentCandidate) -> Boolean = { false }
 ) {
     val context = LocalContext.current
     val isDark = LocalIsDarkTheme.current
@@ -156,12 +162,23 @@ fun IntentBatchContent(
     val imageLoader = remember(context) { CoilSetup.getImageLoader(context) }
     // 「开启前确认」对话框：每次进页面回到 false，不跨批次记住。
     val listState = rememberLazyListState()
+    var showList by remember { mutableStateOf(swipeStyle == null) }
+    var reviewSelected by remember { mutableStateOf(false) }
+    var cardOrder by remember { mutableStateOf(IntentCardOrder()) }
+    val published = remember(batch) { batch?.let { it.ordered + it.uncertain }.orEmpty() }
+    val cardCandidates = remember(checkedCards, published) {
+        (checkedCards + published).filter { it.verdict.recommendation.isCleanable }.associateBy(::intentIdentity)
+    }
+    val currentOrder = remember(cardOrder, cardCandidates, published, batch) {
+        if (batch == null) cardOrder else cardOrder.update(cardCandidates.keys, published.map(::intentIdentity))
+    }
+    SideEffect {
+        if (cardOrder != currentOrder) cardOrder = currentOrder
+    }
     var preview by remember { mutableStateOf<ViewerState?>(null) }
     val openPreview: (IntentCandidate) -> Unit = { preview = ViewerState(it.image, SourceRect()) }
     val visiblePreview = preview?.takeIf { state ->
-        (batch?.ordered.orEmpty() + batch?.uncertain.orEmpty() + selectedOutsideResult).any {
-            it.image == state.image
-        }
+        batch != null && (cardCandidates.values + selectedOutsideResult).any { it.image == state.image }
     }
     LaunchedEffect(visiblePreview) {
         if (visiblePreview == null) preview = null
@@ -191,7 +208,13 @@ fun IntentBatchContent(
             IconButton(onClick = onNavigateBack) {
                 Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回", tint = textColor)
             }
-            Text(title, color = textColor, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+            Text(title, color = textColor, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            if (swipeStyle != null) {
+                TextButton(onClick = {
+                    showList = !showList
+                    reviewSelected = false
+                }) { Text(if (showList) "卡片" else "列表") }
+            }
         }
 
         if (assistAvailable) {
@@ -374,7 +397,23 @@ fun IntentBatchContent(
         } else {
             // Published results may have no cleanup candidates.
             val visibleBatch = requireNotNull(batch) { "settleState == null 时 batch 必须非空" }
-            LazyColumn(
+            if (!showList && swipeStyle != null && currentOrder.keys.isNotEmpty()) {
+                IntentBatchCardReview(
+                    order = currentOrder,
+                    candidates = cardCandidates,
+                    selectedKeys = selectedIdentityKeys,
+                    swipeStyle = swipeStyle,
+                    adaptiveCards = adaptiveCards,
+                    enabled = !isSaving,
+                    textColor = textColor,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    onNavigate = { index ->
+                        if (index in currentOrder.keys.indices) cardOrder = currentOrder.copy(index = index)
+                    },
+                    onMark = onMarkImage,
+                    onPreview = { preview = it }
+                )
+            } else LazyColumn(
                 state = listState,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
@@ -411,12 +450,16 @@ fun IntentBatchContent(
                         )
                     }
                 }
-                if (visibleBatch.isEmpty && selectedOutsideResult.isEmpty()) {
+                if (reviewSelected && selectedIdentityKeys.isEmpty()) {
+                    item(key = "empty_selection") {
+                        Text("待清单为空", color = textColor, fontSize = 14.sp)
+                    }
+                } else if (visibleBatch.isEmpty && selectedOutsideResult.isEmpty()) {
                     item(key = "empty_results") {
                         Text("已检查的照片里暂无清理候选", color = textColor, fontSize = 14.sp)
                     }
                 }
-                items(visibleBatch.ordered, key = { intentIdentity(it) }) { candidate ->
+                items(visibleBatch.ordered.filter { !reviewSelected || intentIdentity(it) in selectedIdentityKeys }, key = { intentIdentity(it) }) { candidate ->
                     IntentCandidateRow(
                         candidate = candidate,
                         checked = intentIdentity(candidate) in selectedIdentityKeys,
@@ -429,7 +472,8 @@ fun IntentBatchContent(
                         onToggle = { onToggleImage(candidate) }
                     )
                 }
-                if (visibleBatch.uncertain.isNotEmpty()) {
+                val uncertain = visibleBatch.uncertain.filter { !reviewSelected || intentIdentity(it) in selectedIdentityKeys }
+                if (uncertain.isNotEmpty()) {
                     item(key = "uncertain_header") {
                         Text(
                             "待定 · 需自行确认",
@@ -438,7 +482,7 @@ fun IntentBatchContent(
                             modifier = Modifier.padding(top = 8.dp)
                         )
                     }
-                    items(visibleBatch.uncertain, key = { intentIdentity(it) }) { candidate ->
+                    items(uncertain, key = { intentIdentity(it) }) { candidate ->
                         IntentCandidateRow(
                             candidate = candidate,
                             checked = intentIdentity(candidate) in selectedIdentityKeys,
@@ -491,47 +535,60 @@ fun IntentBatchContent(
                     .padding(horizontal = 16.dp, vertical = 6.dp)
             ) {
                 val selectedCount = selectedIdentityKeys.size
-                val canAct = selectedCount > 0 && !isSaving
-                Text(
-                    text = when {
-                        isSaving -> "正在移入回收站…"
-                        selectedCount > 0 -> "已选 $selectedCount 张"
-                        else -> "未选择照片"
-                    },
-                    color = if (selectedCount > 0 || isSaving) textColor else secondary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = { HapticFeedback.lightTap(context); onRetainSelected() },
-                        enabled = canAct,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = textColor),
-                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                if (!showList && swipeStyle != null && currentOrder.keys.isNotEmpty()) {
+                    TextButton(
+                        onClick = {
+                            showList = true
+                            reviewSelected = true
+                        },
+                        enabled = selectedCount > 0 && !isSaving,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("长期保留", fontSize = 14.sp)
+                        Text(if (selectedCount > 0) "复核已选 $selectedCount 张" else "待清 0 张")
                     }
-                    Button(
-                        onClick = { HapticFeedback.mediumTap(context); onConfirm() },
-                        enabled = canAct && !awaitingAssistReview,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = recycleColor,
-                            contentColor = recycleContent
-                        ),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                } else {
+                    val canAct = selectedCount > 0 && !isSaving
+                    Text(
+                        text = when {
+                            isSaving -> "正在移入回收站…"
+                            selectedCount > 0 -> "已选 $selectedCount 张"
+                            else -> "未选择照片"
+                        },
+                        color = if (selectedCount > 0 || isSaving) textColor else secondary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("移入回收站", fontSize = 14.sp)
+                        OutlinedButton(
+                            onClick = { HapticFeedback.lightTap(context); onRetainSelected() },
+                            enabled = canAct,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = textColor),
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                        ) {
+                            Text("长期保留", fontSize = 14.sp)
+                        }
+                        Button(
+                            onClick = { HapticFeedback.mediumTap(context); onConfirm() },
+                            enabled = canAct && !awaitingAssistReview,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = recycleColor,
+                                contentColor = recycleContent
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                        ) {
+                            Text("移入回收站", fontSize = 14.sp)
+                        }
                     }
+                    val actionNote = if (awaitingAssistReview) "已选照片正在复核" else "可在回收站恢复"
+                    Text(actionNote, color = secondary, fontSize = 12.sp)
                 }
-                val actionNote = if (awaitingAssistReview) "已选照片正在复核" else "可在回收站恢复"
-                Text(actionNote, color = secondary, fontSize = 12.sp)
             }
         }
     }

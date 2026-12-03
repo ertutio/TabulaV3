@@ -497,6 +497,7 @@ class IntentBatchPageFlowTest {
         val entry = awaitIntentBatchEntry()
         assertTrue("凑一批入口必须接收点击", entry.performAction(AccessibilityNodeInfo.ACTION_CLICK))
         waitForTextContaining("文字辅助 · 实验性")
+        tap("列表")
     }
 
     @Test
