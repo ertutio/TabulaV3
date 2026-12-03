@@ -1,38 +1,47 @@
 package com.tabula.v3.ui.components
 
+import android.graphics.Bitmap
+import android.graphics.drawable.BitmapDrawable
+import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import android.graphics.Bitmap
-import android.graphics.drawable.BitmapDrawable
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.layout.onGloballyPositioned
-import kotlinx.coroutines.delay
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.CachePolicy
 import coil.request.ImageRequest
 import coil.size.Size
+import com.tabula.v3.BuildConfig
 import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.di.CoilSetup
 import com.tabula.v3.di.cardMemoryCacheKey
+import com.tabula.v3.ui.components.liquidglass.rememberLiquidGlassBackdropState
+import com.tabula.v3.ui.components.liquidglass.toIntRect
+import kotlinx.coroutines.delay
 
 /**
  * 图片卡片组件
@@ -60,12 +69,14 @@ fun ImageCard(
     elevation: Dp = 8.dp,
     badges: List<String> = emptyList(),
     contentScaleMode: ContentScale = ContentScale.Crop,
-    archivePhotoState: ArchiveDeckPhotoState? = null,
-    archivePhotoSettled: Boolean = false
+    isCurrentDeckCard: Boolean = false,
+    isDeckCardSettled: Boolean = false,
+    onPhotoDecoded: ((ImageFile, Bitmap?) -> Unit)? = null,
+    archivePhotoState: ArchiveDeckPhotoState? = null
 ) {
     val context = LocalContext.current
     val imageLoader = CoilSetup.getImageLoader(context)
-    val view = androidx.compose.ui.platform.LocalView.current
+    val view = LocalView.current
     val shape = RoundedCornerShape(cornerRadius)
     
     // 性能优化：使用 720px 尺寸以加快解码速度
@@ -102,25 +113,61 @@ fun ImageCard(
     // 都重算；普通重组两键不变，无多余请求变化
     val cacheKey = remember(imageFile.uri, imageFile.dateModified) { cardMemoryCacheKey(imageFile) }
 
-    val photoOwner = remember(cacheKey) { Any() }
-    var decoded by remember(cacheKey) { mutableStateOf<Bitmap?>(null) }
-    var displayed by remember(cacheKey) { mutableStateOf<Bitmap?>(null) }
-    var photoBounds by remember(cacheKey) { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
+    val useLiveBadgeBackdrop = isCurrentDeckCard && CARD_LIVE_BADGE in badges &&
+        LocalLiquidGlassEnabled.current && Build.VERSION.SDK_INT >= 35
+    val observeBadge = BuildConfig.DEBUG && isCurrentDeckCard && CardLiveBadgeProbe.enabled
+    val currentCacheKey by rememberUpdatedState(cacheKey)
+    val currentImageFile by rememberUpdatedState(imageFile)
+    val currentPhotoDecoded by rememberUpdatedState(onPhotoDecoded)
+    val observePhotoDecode = isCurrentDeckCard || onPhotoDecoded != null || archivePhotoState != null
+    var decodedBitmap by remember(cacheKey) { mutableStateOf<Bitmap?>(null) }
+    var imageWindow by remember(cacheKey) { mutableStateOf<IntRect?>(null) }
+    var badgeWindow by remember(cacheKey) { mutableStateOf<IntRect?>(null) }
+    val source = rememberCurrentCardPhotoSource(
+        useLiveBadgeBackdrop, isDeckCardSettled, decodedBitmap, imageWindow, contentScaleMode
+    )
+    val backdrop = if (isCurrentDeckCard) rememberLiquidGlassBackdropState() else null
 
+    fun recordPhotoDecode(bitmap: Bitmap?) {
+        if (cacheKey != currentCacheKey) return
+        if (isCurrentDeckCard || archivePhotoState != null) decodedBitmap = bitmap
+        currentPhotoDecoded?.invoke(currentImageFile, bitmap)
+    }
+
+    var photoBounds by remember(cacheKey) { mutableStateOf<Rect?>(null) }
     if (archivePhotoState != null) {
+        val photoOwner = remember(cacheKey) { Any() }
+        var displayed by remember(cacheKey) { mutableStateOf<Bitmap?>(null) }
         DisposableEffect(archivePhotoState, photoOwner) {
             onDispose { archivePhotoState.clear(photoOwner) }
         }
-        LaunchedEffect(decoded) {
+        LaunchedEffect(decodedBitmap) {
             displayed = null
-            val loaded = decoded ?: return@LaunchedEffect
-            delay(100) // Match the displayed Coil request's crossfade before sampling it.
+            val loaded = decodedBitmap ?: return@LaunchedEffect
+            delay(CARD_IMAGE_CROSSFADE_MS.toLong())
             displayed = loaded
         }
         SideEffect {
             archivePhotoState.update(
-                photoOwner, cacheKey, displayed.takeIf { it === decoded }, photoBounds, archivePhotoSettled
+                photoOwner, cacheKey, displayed.takeIf { it === decodedBitmap }, photoBounds, isDeckCardSettled
             )
+        }
+    }
+
+    if (observeBadge) {
+        val observer: () -> CardLiveBadgeObservation = {
+            CardLiveBadgeObservation(
+                imageFile.uri.toString(), isDeckCardSettled, imageWindow, badgeWindow,
+                decodedBitmap != null, source != null, backdrop.takeIf { source != null }
+            )
+        }
+        SideEffect { CardLiveBadgeProbe.active = observer }
+        DisposableEffect(cacheKey) {
+            onDispose {
+                if (CardLiveBadgeProbe.active?.invoke()?.photoUri == imageFile.uri.toString()) {
+                    CardLiveBadgeProbe.active = null
+                }
+            }
         }
     }
 
@@ -149,28 +196,45 @@ fun ImageCard(
                 // 性能优化：启用硬件位图加速解码和渲染
                 // Genie 动画需要的 Bitmap 会单独加载（allowHardware=false）
                 .allowHardware(true)
-                .crossfade(100)
+                .crossfade(CARD_IMAGE_CROSSFADE_MS)
                 .build(),
             contentDescription = imageFile.displayName,
             imageLoader = imageLoader,
             contentScale = contentScaleMode,
-            onLoading = if (archivePhotoState != null) { { decoded = null } } else null,
-            onError = if (archivePhotoState != null) { { decoded = null } } else null,
-            onSuccess = if (archivePhotoState != null) {
-                { decoded = (it.result.drawable as? BitmapDrawable)?.bitmap }
-            } else null,
             modifier = Modifier.fillMaxSize().then(
-                if (archivePhotoState == null) Modifier else Modifier.onGloballyPositioned {
-                    photoBounds = fullyVisibleBoundsOnScreen(it, view)
+                if (useLiveBadgeBackdrop || observeBadge || archivePhotoState != null) {
+                    Modifier.onGloballyPositioned {
+                        if (useLiveBadgeBackdrop || observeBadge) imageWindow = it.boundsInWindow().toIntRect()
+                        if (archivePhotoState != null) photoBounds = fullyVisibleBoundsOnScreen(it, view)
+                    }
+                } else Modifier
+            ),
+            onLoading = if (observePhotoDecode) ({ recordPhotoDecode(null) }) else null,
+            onError = if (observePhotoDecode) ({ state ->
+                if (state.result.request.memoryCacheKey?.key == cacheKey) recordPhotoDecode(null)
+            }) else null,
+            onSuccess = if (observePhotoDecode) ({ state ->
+                if (state.result.request.memoryCacheKey?.key == cacheKey && cacheKey == currentCacheKey) {
+                    recordPhotoDecode((state.result.drawable as? BitmapDrawable)?.bitmap)
                 }
-            )
+            }) else null
         )
 
         MediaBadgeRow(
             badges = badges,
             modifier = Modifier
                 .align(Alignment.TopStart)
-                .padding(8.dp)
+                .padding(8.dp),
+            liveBadge = if (backdrop != null && (source != null || observeBadge)) { content ->
+                CardLiveBadge(
+                    source = source,
+                    backdrop = backdrop,
+                    modifier = if (observeBadge) {
+                        Modifier.onGloballyPositioned { badgeWindow = it.boundsInWindow().toIntRect() }
+                    } else Modifier,
+                    content = content
+                )
+            } else null
         )
     }
 }
