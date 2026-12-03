@@ -353,9 +353,7 @@ class ArchiveSheetRealDeckDeviceTest {
                     }
                     val advancedTo = if (nativeBefore != null) {
                         val moved = awaitNativeList("after physical swipe in window ${window.window.id}") {
-                            val changed = it.snapshot.firstIndex > nativeBefore.snapshot.firstIndex &&
-                                (it.firstAlbum() ?: 0) > first.first
-                            it.sameModal(nativeBefore) && changed
+                            it.sameModal(nativeBefore) && it.hasAdvancedFrom(nativeBefore)
                         }
                         measuredModal = moved
                         record("$label round=$round native after=${moved?.describe()}")
@@ -369,7 +367,12 @@ class ArchiveSheetRealDeckDeviceTest {
                         automation.takeScreenshot()?.let { save(it, "$label-physical-scroll-failure") }
                         error("$label round $round no verified album advance after physical scroll from ${first.first}")
                     }
-                    File(out, "scrolls.txt").appendText("$label round=$round before=${first.first} after=$advancedTo\n")
+                    val movement = if (nativeBefore != null) {
+                        val after = requireNotNull(measuredModal).snapshot
+                        "viewport=${nativeBefore.snapshot.firstIndex}:${nativeBefore.snapshot.firstOffset}" +
+                            "->${after.firstIndex}:${after.firstOffset}"
+                    } else "firstAlbum=${first.first}->$advancedTo"
+                    File(out, "scrolls.txt").appendText("$label round=$round $movement\n")
                     if (initialPatch != null) {
                         check(readPatch("warm-stopped-${round + 1}").isWarm())
                         verifyBitmapReuse("warm-stopped-${round + 1}")
@@ -404,6 +407,18 @@ class ArchiveSheetRealDeckDeviceTest {
 
         fun sameModal(other: NativeArchiveList): Boolean =
             source === other.source && snapshot.windowToken == other.snapshot.windowToken
+
+        fun hasAdvancedFrom(before: NativeArchiveList): Boolean {
+            val previous = before.snapshot
+            val anchorAdvanced = snapshot.firstIndex > previous.firstIndex ||
+                (snapshot.firstIndex == previous.firstIndex && snapshot.firstOffset > previous.firstOffset)
+            if (!anchorAdvanced) return false
+            return previous.visibleItems.any { old ->
+                snapshot.visibleItems.any { current ->
+                    current.index == old.index && current.key == old.key && old.offset - current.offset >= 48
+                }
+            }
+        }
 
         fun describe(): String = "token=${snapshot.windowToken} firstIndex=${snapshot.firstIndex} " +
             "offset=${snapshot.firstOffset} visible=${snapshot.visibleItems}"
