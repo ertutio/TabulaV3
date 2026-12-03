@@ -1520,7 +1520,11 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                         },
                     cornerRadius = 16.dp,
                     elevation = 8.dp,
-                    badges = rememberImageBadges(currentImage, showHdrBadges, showMotionBadges)
+                    badges = rememberImageBadges(currentImage, showHdrBadges, showMotionBadges),
+                    isCurrentDeckCard = true,
+                    isDeckCardSettled = sharingAvailable && dragOffsetX.value == 0f &&
+                        dragOffsetY.value == 0f && dragRotation.value == 0f &&
+                        dragScale.value == 1f && dragAlpha.value == 1f
                 )
             }
         }
@@ -3247,7 +3251,11 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                         },
                     cornerRadius = 16.dp,
                     elevation = 8.dp,
-                    badges = rememberImageBadges(centerCard, showHdrBadges, showMotionBadges)
+                    badges = rememberImageBadges(centerCard, showHdrBadges, showMotionBadges),
+                    isCurrentDeckCard = true,
+                    isDeckCardSettled = sharingAvailable && centerDragOffsetX.value == 0f &&
+                        centerDragOffsetY.value == 0f && centerDragRotation.value == 0f &&
+                        centerDragScale.value == 1f && centerDragAlpha.value == 1f
                 )
             }
         }
