@@ -195,14 +195,15 @@ fun PredictiveBackContainer(
             .background(Color.Black) 
     ) {
         // ========== 背景层 ==========
-        // 始终渲染背景内容，避免闪烁
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .zIndex(0f)
         ) {
-            // 背景内容始终渲染
-            backgroundContent()
+            // 暂存清理列表只在凑一批返回动画期间可见，避免在 OCR 时同时加载两页缩略图。
+            if (currentScreen != AppScreen.INTENT_BATCH || isAnimating) {
+                backgroundContent()
+            }
             
             // 背景遮罩：仅在返回手势动画期间显示
             // 注意：进入动画不显示遮罩，避免"变暗再变亮"的闪烁感

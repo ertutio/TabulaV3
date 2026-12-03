@@ -51,7 +51,6 @@ class IntentBatchVolumeSelectionComposeTest {
                 isSaving = false,
                 engineNote = null,
                 statusLine = "本地识别",
-                sourceCount = 2,
                 assistAvailable = false,
                 assistKeyConfigured = false,
                 assistEnabledForBatch = false,
@@ -84,7 +83,7 @@ class IntentBatchVolumeSelectionComposeTest {
         primaryRow.assertIsOff().performClick().assertIsOn()
         removableRow.assertIsOff()
 
-        composeRule.onNodeWithText("继续扫描").performClick()
+        composeRule.onNodeWithText("扫描下一段").performClick()
         composeRule.onNodeWithText("仍可提交的已选照片").assertIsDisplayed()
         primaryRow.assertIsOn()
         removableRow.assertIsOff()

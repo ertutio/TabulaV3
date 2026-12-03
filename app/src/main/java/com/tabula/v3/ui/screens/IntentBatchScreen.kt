@@ -99,7 +99,6 @@ fun IntentBatchContent(
     isSaving: Boolean,
     engineNote: String?,
     statusLine: String,
-    sourceCount: Int,
     assistAvailable: Boolean,
     assistKeyConfigured: Boolean,
     /**
@@ -172,14 +171,7 @@ fun IntentBatchContent(
             IconButton(onClick = onNavigateBack) {
                 Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回", tint = textColor)
             }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(title, color = textColor, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
-                Text(
-                    "$sourceCount 个来源 · 只排序，处理由你确认",
-                    color = secondary,
-                    fontSize = 12.sp
-                )
-            }
+            Text(title, color = textColor, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
         }
 
         if (assistAvailable) {
@@ -310,13 +302,13 @@ fun IntentBatchContent(
                         color = textColor, fontSize = 13.sp
                     )
                     if (remaining != null && remaining > 0) {
-                        val unscanned = totalCount - liveChecked
                         val scanNote = when {
                             analysisProgress == IntentBatchProgress.Stopped -> "已停止检查 · 剩余 $remaining 张"
                             analysisProgress is IntentBatchProgress.OrganizingChecked -> "正在整理结果"
-                            else -> "剩余 $unscanned 张"
+                            checking -> null
+                            else -> "剩余 $remaining 张"
                         }
-                        Text(scanNote, color = secondary, fontSize = 12.sp)
+                        if (scanNote != null) Text(scanNote, color = secondary, fontSize = 12.sp)
                     }
                     if (engineNote != null) Text(engineNote, color = secondary, fontSize = 12.sp)
                 }
@@ -325,9 +317,9 @@ fun IntentBatchContent(
                 } else if (remaining != null && remaining > 0) {
                     Column(horizontalAlignment = Alignment.End) {
                         if (onContinueAll != null) {
-                            TextButton(onClick = onContinueAll, enabled = !isSaving) { Text("继续扫完") }
+                            TextButton(onClick = onContinueAll, enabled = !isSaving) { Text("扫完剩余照片") }
                         }
-                        TextButton(onClick = onContinue, enabled = !isSaving) { Text("继续扫描") }
+                        TextButton(onClick = onContinue, enabled = !isSaving) { Text("扫描下一段") }
                     }
                 }
             }

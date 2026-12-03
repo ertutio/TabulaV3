@@ -132,11 +132,25 @@ internal fun ColumnScope.StagedCleanupGlassListAndTray(
     backgroundColor: Color,
     trayColor: Color,
     list: @Composable ColumnScope.(Dp) -> Unit,
-    tray: @Composable ColumnScope.(Dp) -> Unit
+    tray: @Composable ColumnScope.(Dp, Modifier) -> Unit
 ) {
-    if (glass == null && (!BuildConfig.DEBUG || !StagedCleanupGlassProbe.enabled)) {
+    val probing = BuildConfig.DEBUG && StagedCleanupGlassProbe.enabled
+    if (glass == null) {
         list(0.dp)
-        tray(0.dp)
+        if (probing) {
+            val density = LocalDensity.current
+            val edgeHeight = with(density) { trayEdgeHeight.roundToPx() }
+            val inset = with(density) { 16.dp.roundToPx() }
+            var band by remember { mutableStateOf<Rect?>(null) }
+            val backdrop = rememberLiquidGlassBackdropState()
+            ObserveStagedCleanupGlass(band, backdrop, false, listState, 0)
+            tray(0.dp, Modifier.onGloballyPositioned {
+                val bounds = it.unclippedWindowRect()
+                band = Rect(bounds.left + inset, bounds.top, bounds.right - inset, bounds.top + edgeHeight)
+            })
+        } else {
+            tray(0.dp, Modifier)
+        }
         return
     }
 
@@ -147,7 +161,7 @@ internal fun ColumnScope.StagedCleanupGlassListAndTray(
     var bandRect by remember { mutableStateOf<Rect?>(null) }
     val backdrop = rememberLiquidGlassBackdropState()
     val moving = listState.isScrollInProgress
-    val slices = if (glass != null && !moving) {
+    val slices = if (!moving) {
         thumbnailSlices(glass, bandRect, selectedKeys, samplingMargin, checkMarkExclusion)
     } else emptyList()
     val host = hostRect
@@ -172,52 +186,41 @@ internal fun ColumnScope.StagedCleanupGlassListAndTray(
             }
         }
     }
-    if (BuildConfig.DEBUG && StagedCleanupGlassProbe.enabled) {
-        val probe = StagedCleanupGlassProbe.Reading(
-            band, backdrop, active, moving, slices.size, listState
-        )
-        DisposableEffect(probe) {
-            StagedCleanupGlassProbe.current = probe
-            onDispose {
-                if (StagedCleanupGlassProbe.current === probe) StagedCleanupGlassProbe.current = null
-            }
-        }
+    if (probing) {
+        ObserveStagedCleanupGlass(band, backdrop, active, listState, slices.size)
     }
 
     Box(Modifier.weight(1f).fillMaxWidth().onGloballyPositioned { hostRect = it.unclippedWindowRect() }) {
         if (active) {
             LiquidGlassBackdropHost(backdrop, Modifier.fillMaxSize(), source)
         }
-        val transferred = if (glass != null) trayEdgeHeight else 0.dp
+        val transferred = trayEdgeHeight
         Layout(
             modifier = Modifier.fillMaxSize(),
             content = {
                 Column { list(transferred) }
-                Column { tray(transferred) }
+                Column { tray(transferred, Modifier) }
                 Box(
                     Modifier.fillMaxWidth()
                         .background(trayColor)
-                        .then(if (glass != null) Modifier.pointerInput(Unit) {
+                        .pointerInput(Unit) {
                             awaitPointerEventScope {
                                 while (true) {
                                     awaitPointerEvent().changes.forEach { it.consume() }
                                 }
                             }
-                        } else Modifier)
-                ) {
-                    val bandModifier = Modifier
+                        }
                         .padding(horizontal = 16.dp)
-                        .fillMaxSize()
-                        .onGloballyPositioned { bandRect = it.unclippedWindowRect() }
-                    if (active) {
-                        StagedCleanupTrayEdge(
-                            backdrop,
-                            bandModifier.drawWithContent {
-                                if (!listState.isScrollInProgress) drawContent()
-                            }
-                        )
-                    } else {
-                        Box(bandModifier)
+                ) {
+                    Box(Modifier.fillMaxSize().onGloballyPositioned { bandRect = it.unclippedWindowRect() }) {
+                        if (active) {
+                            StagedCleanupTrayEdge(
+                                backdrop,
+                                Modifier.fillMaxSize().drawWithContent {
+                                    if (!listState.isScrollInProgress) drawContent()
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -299,6 +302,31 @@ private fun StagedCleanupTrayEdge(backdrop: LiquidGlassBackdropState, modifier: 
     }
 }
 
+@Composable
+private fun ObserveStagedCleanupGlass(
+    band: Rect?,
+    backdrop: LiquidGlassBackdropState,
+    requested: Boolean,
+    listState: LazyListState,
+    thumbnailCount: Int
+) {
+    val reading = StagedCleanupGlassProbe.Reading(
+        band,
+        backdrop,
+        requested,
+        listState.isScrollInProgress,
+        thumbnailCount,
+        listState.firstVisibleItemIndex,
+        listState.firstVisibleItemScrollOffset
+    )
+    DisposableEffect(reading) {
+        StagedCleanupGlassProbe.current = reading
+        onDispose {
+            if (StagedCleanupGlassProbe.current === reading) StagedCleanupGlassProbe.current = null
+        }
+    }
+}
+
 internal object StagedCleanupGlassProbe {
     @Volatile var enabled = false
     @Volatile var current: Reading? = null
@@ -309,6 +337,7 @@ internal object StagedCleanupGlassProbe {
         val requested: Boolean,
         val scrolling: Boolean,
         val thumbnailCount: Int,
-        val listState: LazyListState
+        val firstVisibleItemIndex: Int,
+        val firstVisibleItemScrollOffset: Int
     )
 }

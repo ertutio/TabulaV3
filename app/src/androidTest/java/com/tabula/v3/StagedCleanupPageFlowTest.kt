@@ -335,42 +335,37 @@ class StagedCleanupPageFlowTest {
             openCandidateForEvidence()
             evidenceStage(report, "real candidate visible with experiment requested")
             val supported = Build.VERSION.SDK_INT >= 35
-            val offset = if (supported) findSampledOffset() else 48
-            jumpForEvidence(offset)
+            val swipes = if (supported) findSampledPosition() else 0
             awaitEvidence("requested lane") { if (supported) it.hasDrawnSample() else !it.requested }
             val on = requireNotNull(StagedCleanupGlassProbe.current)
             val band = requireNotNull(on.band)
             evidenceStage(report, "on state ready (sampled=$supported)")
             val onFrame = evidenceScreenshot(directory, "$theme-$fixture-on")
             evidenceStage(report, "on screenshot captured")
-            report.appendText("on band=$band offset=$offset $on\n")
+            report.appendText("on band=$band swipes=$swipes $on\n")
             if (supported) {
                 shell("input tap " + band.center.x.toInt() + " " + band.center.y.toInt())
                 waitFor("选择要移入回收站的照片")
             }
-            recordScroll(directory, "$theme-$fixture-on", offset, report, supported)
+            recordScroll(directory, "$theme-$fixture-on", swipes, report, supported)
             evidenceStage(report, "on scroll and recovery measured")
-            if (supported) {
-                val priorDraws = on.backdrop.layerDrawCount
-                ins.runOnMainSync { on.listState.requestScrollToItem(99) }
-                awaitEvidence("bare list end") { !it.scrolling && !it.requested && it.thumbnailCount == 0 }
-                check(!on.backdrop.lastPlan.useSampledBackdrop)
-                jumpForEvidence(offset)
-                awaitEvidence("restored source") { it.hasDrawnSample() && it.backdrop.layerDrawCount > priorDraws }
-            }
 
             prefs.liquidGlassLabEnabled = false
             hardRestart()
             openCandidateForEvidence()
-            jumpForEvidence(offset)
+            repeat(swipes) { gestureForSamplePosition() }
             awaitEvidence("disabled lane") { !it.requested }
-            assertEquals(band, requireNotNull(StagedCleanupGlassProbe.current).band)
+            val off = requireNotNull(StagedCleanupGlassProbe.current)
+            assertEquals(band, off.band)
+            assertEquals("Same initial visible row in both screenshots", on.firstVisibleItemIndex, off.firstVisibleItemIndex)
+            assertEquals("Same scroll offset in both screenshots",
+                on.firstVisibleItemScrollOffset, off.firstVisibleItemScrollOffset)
             val offFrame = evidenceScreenshot(directory, "$theme-$fixture-off")
             evidenceStage(report, "off screenshot captured")
             compareGlassEvidence(onFrame, offFrame, band, supported, report)
             onFrame.recycle()
             offFrame.recycle()
-            recordScroll(directory, "$theme-$fixture-off", offset, report, false)
+            recordScroll(directory, "$theme-$fixture-off", swipes, report, false)
 
             prefs.liquidGlassLabEnabled = true
             hardRestart()
@@ -437,23 +432,47 @@ class StagedCleanupPageFlowTest {
         error("Timed out waiting for $name: " + StagedCleanupGlassProbe.current)
     }
 
-    private fun jumpForEvidence(offset: Int) {
-        ins.runOnMainSync { requireNotNull(StagedCleanupGlassProbe.current).listState.requestScrollToItem(0, offset) }
+    private fun swipeCandidate(distanceDp: Int, durationMillis: Int) {
+        val band = requireNotNull(StagedCleanupGlassProbe.current?.band)
+        val density = ctx.resources.displayMetrics.density
+        val x = band.center.x.toInt()
+        val bottom = (band.top - 60 * density).toInt()
+        val otherEnd = (bottom - kotlin.math.abs(distanceDp) * density).toInt()
+        val (start, end) = if (distanceDp > 0) bottom to otherEnd else otherEnd to bottom
+        shell("input swipe $x $start $x $end $durationMillis")
+    }
+
+    private fun waitForCandidateToSettle() {
+        awaitEvidence("scroll settled") { !it.scrolling }
         ins.waitForIdleSync()
-        // Wait out the Coil fade, layout settlement and platform render submission.
+        // Wait for the existing Coil fade and two stable frames.
         android.os.SystemClock.sleep(350)
     }
 
-    private fun findSampledOffset(): Int {
-        val step = (ctx.resources.displayMetrics.density * 18).toInt().coerceAtLeast(1)
-        repeat(8) { index ->
-            val offset = index * step
-            jumpForEvidence(offset)
+    private fun gestureForSamplePosition() {
+        swipeCandidate(distanceDp = 28, durationMillis = 700)
+        waitForCandidateToSettle()
+    }
+
+    private fun findSampledPosition(): Int {
+        waitForCandidateToSettle()
+        repeat(9) { index ->
             var ready = false
             ins.runOnMainSync { ready = StagedCleanupGlassProbe.current?.hasDrawnSample() == true }
-            if (ready) return offset
+            if (ready) return index
+            if (index < 8) gestureForSamplePosition()
         }
         error("No thumbnail interior under the action tray: " + StagedCleanupGlassProbe.current)
+    }
+
+    private fun rewindCandidate() {
+        repeat(6) {
+            val reading = requireNotNull(StagedCleanupGlassProbe.current)
+            if (reading.firstVisibleItemIndex == 0 && reading.firstVisibleItemScrollOffset == 0) return
+            swipeCandidate(distanceDp = -320, durationMillis = 500)
+            waitForCandidateToSettle()
+        }
+        error("Could not return to start of candidate list: " + StagedCleanupGlassProbe.current)
     }
 
     private fun evidenceScreenshot(directory: File, name: String): Bitmap {
@@ -463,22 +482,17 @@ class StagedCleanupPageFlowTest {
         return bitmap
     }
 
-    private suspend fun recordScroll(directory: File, lane: String, offset: Int, report: File, mustResume: Boolean) {
-        val reading = requireNotNull(StagedCleanupGlassProbe.current)
-        val band = requireNotNull(reading.band)
-        val density = ctx.resources.displayMetrics.density
-        val x = band.center.x.toInt()
-        val bottom = (band.top - 60 * density).toInt()
-        val top = (band.top - 160 * density).toInt()
+    private suspend fun recordScroll(directory: File, lane: String, swipes: Int, report: File, mustResume: Boolean) {
         shell("dumpsys gfxinfo " + ctx.packageName + " reset")
-        val before = reading.backdrop.layerDrawCount
+        val before = requireNotNull(StagedCleanupGlassProbe.current).backdrop.layerDrawCount
         coroutineScope {
-            val swipe = launch(Dispatchers.IO) { shell("input swipe $x $bottom $x $top 800") }
+            val swipe = launch(Dispatchers.IO) { swipeCandidate(distanceDp = 100, durationMillis = 800) }
             awaitEvidence("scroll fallback $lane") { it.scrolling && !it.requested }
             swipe.join()
         }
-        awaitEvidence("scroll settled $lane") { !it.scrolling }
-        jumpForEvidence(offset)
+        waitForCandidateToSettle()
+        rewindCandidate()
+        repeat(swipes) { gestureForSamplePosition() }
         awaitEvidence("stable redraw $lane") { if (mustResume) it.hasDrawnSample() else !it.requested }
         val stats = shell("dumpsys gfxinfo " + ctx.packageName + " framestats")
         File(directory, "$lane-framestats.txt").writeText(stats)

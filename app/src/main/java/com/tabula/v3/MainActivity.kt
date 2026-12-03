@@ -3338,7 +3338,6 @@ private fun TabulaApp(
             isSaving = intentBatchSaving,
             engineNote = intentBatchEngineNote.takeIf { mediaReady },
             statusLine = if (mediaReady) intentBatchStatus else "正在刷新图库",
-            sourceCount = preferences.stagedCleanupSourceKeys.size,
             assistAvailable = true,
             assistKeyConfigured = intentAssistKeyStates[intentAssistService] == true,
             // 两个服务各自的 Key 状态：界面据此显示「哪家已配 Key」，也让对话框并列展示。
@@ -3904,7 +3903,7 @@ private fun TabulaApp(
             val previous = if (relayReviewOrigin == AppScreen.STAGED_CLEANUP) stagedCleanupContent else settingsContent
             previous to relayReviewContent
         }
-        AppScreen.INTENT_BATCH -> deckContent to intentBatchContent
+        AppScreen.INTENT_BATCH -> stagedCleanupContent to intentBatchContent
         AppScreen.VIBRATION_SOUND -> settingsContent to vibrationSoundContent
         AppScreen.DISPLAY_SETTINGS -> settingsContent to displaySettingsContent
         AppScreen.LAB -> settingsContent to labContent
