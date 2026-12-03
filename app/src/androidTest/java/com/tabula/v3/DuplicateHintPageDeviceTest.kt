@@ -3,22 +3,32 @@ package com.tabula.v3
 import android.content.ContentValues
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Shader
 import android.net.Uri
 import android.provider.MediaStore
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.data.preferences.AppPreferences
+import com.tabula.v3.data.duplicate.ContentDigestCalculator
+import com.tabula.v3.data.repository.PerceptualHash
 import com.tabula.v3.data.repository.RecycleBinManager
 import com.tabula.v3.data.repository.mediaIdentityKey
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.UUID
+import java.io.File
 
 /**
  * #88 二轮审计：**真实回收站页面**上的副本提示与删除门。
@@ -127,12 +137,17 @@ class DuplicateHintPageDeviceTest {
 
     private fun now() = android.os.SystemClock.uptimeMillis()
 
-    private fun find(target: String): android.view.accessibility.AccessibilityNodeInfo? {
+    private fun find(
+        target: String,
+        contentDescriptionOnly: Boolean = false
+    ): android.view.accessibility.AccessibilityNodeInfo? {
         val root = ins.uiAutomation.rootInActiveWindow ?: return null
         var hit: android.view.accessibility.AccessibilityNodeInfo? = null
         fun walk(n: android.view.accessibility.AccessibilityNodeInfo?, depth: Int) {
             if (n == null || hit != null || depth > 24) return
-            if (n.text?.toString() == target || n.contentDescription?.toString() == target) {
+            if (n.contentDescription?.toString() == target ||
+                (!contentDescriptionOnly && n.text?.toString() == target)
+            ) {
                 hit = n; return
             }
             for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
@@ -154,10 +169,10 @@ class DuplicateHintPageDeviceTest {
         return out
     }
 
-    private fun waitFor(target: String, timeout: Long = 30000) {
+    private fun waitFor(target: String, timeout: Long = 30000, contentDescriptionOnly: Boolean = false) {
         val end = now() + timeout
         while (now() < end) {
-            if (find(target) != null) return
+            if (find(target, contentDescriptionOnly) != null) return
             android.os.SystemClock.sleep(200)
         }
         error("waitFor timeout: $target （屏幕：${screenTexts()}）")
@@ -330,6 +345,56 @@ class DuplicateHintPageDeviceTest {
         return dump.lineSequence()
             .firstOrNull { it.contains("mCurrentFocus") }
             ?.contains("providers.media") == true
+    }
+
+    private fun denyVisualCollisionDelete(sourceName: String) {
+        val deadline = now() + 20_000
+        var denyWindow: Int? = null
+        while (now() < deadline) {
+            val root = ins.uiAutomation.rootInActiveWindow
+            val provider = root?.packageName?.toString()
+            if (root != null && provider?.contains(".providers.media") == true) {
+                val label = find("Deny")?.takeIf { it.isVisibleToUser && it.isEnabled }
+                val button = generateSequence(label) { it.parent }.take(4)
+                    .takeWhile { it.windowId == root.windowId && it.packageName?.toString() == provider }
+                    .firstOrNull { it.isVisibleToUser && it.isEnabled && it.isClickable }
+                if (button != null && find(sourceName)?.windowId == root.windowId) {
+                    val bounds = android.graphics.Rect().also(button::getBoundsInScreen)
+                    android.util.Log.i(
+                        "DupHintPage", "system Deny: window=${root.windowId} package=$provider " +
+                            "class=${button.className} id=${button.viewIdResourceName} bounds=$bounds"
+                    )
+                    saveVisualEvidence("recycle-visual-deny-before")
+                    check(button.refresh() && ins.uiAutomation.rootInActiveWindow?.windowId == root.windowId) {
+                        "MediaProvider 窗口在 Deny 操作前已改变"
+                    }
+                    assertTrue(
+                        "系统删除框内的 Deny 必须接收 ACTION_CLICK",
+                        button.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
+                    )
+                    denyWindow = root.windowId
+                    break
+                }
+            }
+            android.os.SystemClock.sleep(150)
+        }
+        assertTrue("须找到当前 MediaProvider 系统删除框的可操作 Deny", denyWindow != null)
+        val returnDeadline = now() + 20_000
+        while (now() < returnDeadline) {
+            val root = ins.uiAutomation.rootInActiveWindow
+            if (root != null && root.windowId != denyWindow && root.packageName?.toString() == ctx.packageName &&
+                find("1 项待处理")?.windowId == root.windowId &&
+                find(sourceName, contentDescriptionOnly = true)?.windowId == root.windowId
+            ) {
+                android.util.Log.i("DupHintPage", "system Deny returned: window=${root.windowId} package=${root.packageName}")
+                saveVisualEvidence("recycle-visual-deny-returned")
+                return
+            }
+            android.os.SystemClock.sleep(150)
+        }
+        saveVisualEvidence("recycle-visual-deny-return-timeout")
+        val root = ins.uiAutomation.rootInActiveWindow
+        error("Deny 后未返回原照片所在回收站：window=${root?.windowId} package=${root?.packageName} screen=${screenTexts()}")
     }
 
     // ==================== 用例 ====================
@@ -609,5 +674,173 @@ class DuplicateHintPageDeviceTest {
             "主图必须仍在回收站",
             bin.loadRecycleBin().any { it.mediaIdentityKey() == mainKey }
         )
+    }
+
+    @Test
+    fun visualCollisionShowsMetadataWithoutSettingExactDeletionEvidence(): Unit = runBlocking {
+        val source = awaitImageOf(insertVisualVersion("100", "Visual originals", 92))
+        val candidate = awaitImageOf(insertVisualVersion("900", "Visual exports", 75))
+        val sourceHash = PerceptualHash.computeDHash(ctx, source.uri)
+        assertTrue(sourceHash is PerceptualHash.HashResult.Success)
+        assertEquals(sourceHash, PerceptualHash.computeDHash(ctx, candidate.uri))
+        val digests = ContentDigestCalculator(ctx.contentResolver)
+        val sourceDigest = digests.digest(source) as ContentDigestCalculator.Result.Success
+        val candidateDigest = digests.digest(candidate) as ContentDigestCalculator.Result.Success
+        assertNotEquals(sourceDigest.version.sha256, candidateDigest.version.sha256)
+
+        val bin = RecycleBinManager.getInstance(ctx)
+        bin.addAllToRecycleBin(listOf(source))
+        startApp()
+        assertEquals(null, openRecycleBinAndSelect(source.displayName))
+        tap("可能是其他版本")
+        waitFor("回收站照片")
+        waitFor("Visual originals")
+        waitForTextContaining("900 × 650")
+        waitForTextContaining("字节")
+        waitFor(source.displayName, contentDescriptionOnly = true)
+        saveVisualEvidence("recycle-visual-source")
+        tap("下一张")
+        waitFor(candidate.displayName, contentDescriptionOnly = true)
+        waitFor("Visual exports")
+        waitFor("外观相似的照片可能内容不同，删除前请核对。")
+        saveVisualEvidence("recycle-visual-candidate")
+        tap("上一张")
+        waitFor("Visual originals")
+        shell("input keyevent KEYCODE_BACK")
+        waitFor("已选 1 项")
+        assertFalse(screenTexts().any { it.contains("还留有字节相同的副本") })
+        assertTrue(DuplicateReverifyTestHook.snapshot().isEmpty())
+        assertEquals(listOf(source.mediaIdentityKey()), bin.loadRecycleBin().map { it.mediaIdentityKey() })
+
+        tap("删除所选")
+        val deadline = now() + 20_000
+        while (DuplicateReverifyTestHook.snapshot().isEmpty() && now() < deadline) {
+            android.os.SystemClock.sleep(150)
+        }
+        val verdict = DuplicateReverifyTestHook.snapshot().single()
+        assertEquals(setOf(source.mediaIdentityKey()), verdict.targetKeys)
+        assertTrue(verdict.passed)
+        assertTrue(verdict.invalidatedKeys.isEmpty())
+        assertEquals(0, verdict.remainingHintKeys)
+        denyVisualCollisionDelete(source.displayName)
+        assertFalse("下一条用例开始前系统删除框必须关闭", systemDeleteDialogFocused())
+        assertEquals(ctx.packageName, ins.uiAutomation.rootInActiveWindow?.packageName?.toString())
+        assertEquals(
+            listOf(source.mediaIdentityKey()),
+            bin.loadRecycleBin().map { it.mediaIdentityKey() }
+        )
+        assertEquals(sourceDigest, digests.digest(source))
+        assertEquals(candidateDigest, digests.digest(candidate))
+        android.util.Log.i("DupHintPage", "visual collision: clicked system Deny, app foreground, source and bin record unchanged")
+    }
+
+    @Test
+    fun visualComparisonClosesWhenCandidateDisappearsAndExcludesOtherRecycledPhoto(): Unit = runBlocking {
+        val source = awaitImageOf(insertVisualVersion("100", "Visual originals", 92))
+        val recycled = awaitImageOf(insertVisualVersion("101", "Another recycled album", 87))
+        val candidate = awaitImageOf(insertVisualVersion("900", "Visual exports", 75))
+        val bin = RecycleBinManager.getInstance(ctx)
+        bin.addAllToRecycleBin(listOf(source, recycled))
+        startApp()
+        openRecycleBinAndSelect(source.displayName)
+        tap("可能是其他版本")
+        waitFor("Visual originals")
+        tap("下一张")
+        waitFor("Visual exports")
+        waitFor(candidate.displayName)
+        assertEquals(1, ctx.contentResolver.delete(candidate.uri, null, null))
+        waitFor("已选 1 项")
+        assertFalse(screenTexts().contains(candidate.displayName))
+        assertEquals("删除的候选 URI 必须从 MediaStore 消失", null, visualFixtureIdentity(candidate.uri))
+        assertEquals(source.mediaIdentityKey(), visualFixtureIdentity(source.uri))
+        assertEquals(recycled.mediaIdentityKey(), visualFixtureIdentity(recycled.uri))
+
+        tap("可能是其他版本")
+        val terminalMessages = setOf("在已检查的图库照片中未找到可能的版本", "无法读取待比较的图库照片")
+        val deadline = now() + 30_000
+        var reopenedTexts = emptySet<String>()
+        while (now() < deadline) {
+            reopenedTexts = screenTexts()
+            if (reopenedTexts.any { it in terminalMessages }) break
+            android.os.SystemClock.sleep(200)
+        }
+        val result = reopenedTexts.singleOrNull { it in terminalMessages }
+        assertTrue("重开比对必须完成且无可显示候选，实际为 $reopenedTexts", result != null)
+        assertTrue("必须观察比对窗口", "返回回收站" in reopenedTexts)
+        assertFalse("不得显示已删除候选", candidate.displayName in reopenedTexts)
+        assertFalse("不得比较另一个回收站成员", recycled.displayName in reopenedTexts)
+        assertFalse("无候选时不得显示下一张", "下一张" in reopenedTexts)
+        android.util.Log.i("DupHintPage", "visual candidate removed: exact MediaStore identities checked; reopen result=$result")
+        saveVisualEvidence("recycle-visual-candidate-removed")
+        shell("input keyevent KEYCODE_BACK")
+        waitFor("已选 1 项")
+        assertTrue(tapByBounds(recycled.displayName))
+        waitFor("已选 2 项")
+        assertFalse(screenTexts().contains("可能是其他版本"))
+        assertEquals(
+            setOf(source.mediaIdentityKey(), recycled.mediaIdentityKey()),
+            bin.loadRecycleBin().map { it.mediaIdentityKey() }.toSet()
+        )
+    }
+
+    private fun visualFixtureIdentity(uri: Uri): String? {
+        val projection = arrayOf(MediaStore.MediaColumns.VOLUME_NAME, MediaStore.MediaColumns._ID)
+        val cursor = checkNotNull(ctx.contentResolver.query(uri, projection, null, null, null)) {
+            "MediaStore did not return a cursor for fixture $uri"
+        }
+        return cursor.use {
+            if (!it.moveToFirst()) return@use null
+            assertEquals("Fixture URI must identify exactly one row: $uri", 1, it.count)
+            "${it.getString(0)}|${it.getLong(1)}"
+        }
+    }
+
+    private fun insertVisualVersion(amount: String, album: String, quality: Int): Uri {
+        val name = "balance-$amount-${UUID.randomUUID().toString().take(6)}.jpg"
+        val uri = requireNotNull(ctx.contentResolver.insert(
+            MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+            ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/$album/")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+        ))
+        inserted += uri
+        val photo = Bitmap.createBitmap(900, 650, Bitmap.Config.ARGB_8888)
+        try {
+            val canvas = Canvas(photo)
+            val gradient = Paint().apply {
+                shader = LinearGradient(0f, 0f, 900f, 0f, Color.DKGRAY, Color.WHITE, Shader.TileMode.CLAMP)
+            }
+            canvas.drawRect(0f, 0f, 900f, 650f, gradient)
+            val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(113, 113, 113)
+                textSize = 35f
+            }
+            canvas.drawText("Balance $amount", 295f, 320f, text)
+            requireNotNull(ctx.contentResolver.openOutputStream(uri)).use {
+                check(photo.compress(Bitmap.CompressFormat.JPEG, quality, it))
+            }
+        } finally {
+            photo.recycle()
+        }
+        check(ctx.contentResolver.update(uri, ContentValues().apply {
+            put(MediaStore.MediaColumns.IS_PENDING, 0)
+        }, null, null) == 1)
+        return uri
+    }
+
+    private fun saveVisualEvidence(name: String) {
+        val directory = File(requireNotNull(ctx.getExternalFilesDir(null)), "recycle-visual-evidence")
+        check(directory.isDirectory || directory.mkdirs())
+        val screenshot = requireNotNull(ins.uiAutomation.takeScreenshot())
+        try {
+            File(directory, "$name.png").outputStream().use {
+                check(screenshot.compress(Bitmap.CompressFormat.PNG, 100, it))
+            }
+        } finally {
+            screenshot.recycle()
+        }
     }
 }

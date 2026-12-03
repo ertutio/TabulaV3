@@ -154,7 +154,9 @@ fun RecycleBinScreen(
     // 路线图 #83 第 5 项：选中照片时的"还剩哪个版本"提示。
     // 每个身份键 → 与它字节相同的其他照片数量（0 或缺省 = 不提示）。
     duplicateCounts: Map<String, Int> = emptyMap(),
-    duplicateDetails: Map<String, List<ImageFile>> = emptyMap()
+    duplicateDetails: Map<String, List<ImageFile>> = emptyMap(),
+    visualComparisonLibrary: List<ImageFile> = emptyList(),
+    visualComparisonMediaRevision: Int = 0
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -176,6 +178,12 @@ fun RecycleBinScreen(
     var isSelectionMode by remember { mutableStateOf(false) }
     // T03：选择集以媒体身份键（卷|ID）为粒度，跨卷同数值 ID 记录独立选中。
     var selectedImages by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var comparingVisualVersions by remember(selectedImages, visualComparisonMediaRevision) {
+        mutableStateOf(false)
+    }
+    val comparisonSource = selectedImages.singleOrNull()?.let { key ->
+        deletedImages.firstOrNull { it.mediaIdentityKey() == key }
+    }
     
     // 长按操作菜单
     val sheetState = rememberModalBottomSheetState()
@@ -271,6 +279,14 @@ fun RecycleBinScreen(
                     // 这只是提示，不阻止删除——用户仍然可以全部删掉。
                     duplicateHint = buildDuplicateHint(selectedImages, duplicateDetails)
                 )
+                if (comparisonSource != null) {
+                    TextButton(
+                        onClick = { comparingVisualVersions = true },
+                        modifier = Modifier.align(Alignment.CenterHorizontally)
+                    ) {
+                        Text("可能是其他版本")
+                    }
+                }
             } else {
                 RecycleBinTopBar(
                     itemCount = deletedImages.size,
@@ -404,6 +420,17 @@ fun RecycleBinScreen(
     }
 
     // ========== 弹窗区域 ==========
+    if (comparingVisualVersions && comparisonSource != null) {
+        val excludedKeys = remember(deletedImages, selectedImages) {
+            deletedImages.mapTo(selectedImages.toMutableSet()) { it.mediaIdentityKey() }
+        }
+        RecycleVisualComparison(
+            source = comparisonSource,
+            library = visualComparisonLibrary,
+            excludedKeys = excludedKeys,
+            onClose = { comparingVisualVersions = false }
+        )
+    }
     
     // 0. 帮助提示对话框
     if (showHelpDialog) {
