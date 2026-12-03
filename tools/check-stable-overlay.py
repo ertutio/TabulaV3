@@ -119,6 +119,10 @@ def run():
         print('tap', label)
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline:
+            if d(textContains="Pixel Launcher isn't responding").exists:
+                d(text='Close app').click()
+                time.sleep(1)
+                launch()
             for attr in ('text', 'description'):
                 item = d(**{attr:label})
                 if item.exists:
@@ -144,11 +148,15 @@ def run():
         time.sleep(.15)
     d.swipe(end, center, start, center, duration=.42)
     assert d(description=first).wait(timeout=10), 'Reverse swipe did not restore the same card'
-    d.click(mid, center)
+    time.sleep(.8)
+    photo = d(description=first.removeprefix('当前候选 '))
+    assert photo.exists, 'Current image missing from the settled card'
+    photo.click()
     assert d(descriptionStartsWith='viewer_overlay:').wait(timeout=8), 'Card tap did not open the viewer'
     tap('关闭')
     assert d(description=first).wait(timeout=8), 'Preview did not return to the same card'
     assert bin_uris() == {old_uri}, 'Preview changed recycle bin'
+    time.sleep(.8)
     d.swipe(mid, int(height * .61), mid, int(height * .35), duration=.42)
     tap('复核已选 1 张')
     assert d(text='已选 1 张').wait(timeout=8)
