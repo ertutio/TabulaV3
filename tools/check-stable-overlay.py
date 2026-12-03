@@ -1,5 +1,6 @@
 """Black-box signing/upgrade checks. Run only on a fresh, rooted emulator."""
 import json
+import os
 import re
 import subprocess
 import time
@@ -80,11 +81,14 @@ def run():
     assert 'Success' in adb('install', '-g', str(old))
     old_id, old_uri = put_media('release-bin.png', 'Pictures/Tabula/ReleaseAlbum/')
     _, coupon = put_media('release-coupon.png', 'DCIM/Screenshots/')
+    _, second_coupon = put_media('release-other.png', 'DCIM/Screenshots/')
+    style = os.environ['CARD_STYLE']
     launch()
     sh(f'am force-stop {pkg}')
     uid = sh(f'stat -c %u {data}')
     sh(f'mkdir -p {data}/files {data}/shared_prefs && chown {uid}:{uid} {data}/files {data}/shared_prefs && restorecon -R {data}/files {data}/shared_prefs')
     prefs = """<map><boolean name="has_completed_onboarding" value="true"/><boolean name="has_acknowledged_disclaimer" value="true"/><string name="theme_mode">DARK</string><boolean name="staged_cleanup_source_chosen" value="true"/><set name="staged_cleanup_sources"><string>external_primary|dcim/screenshots</string></set></map>"""
+    prefs = prefs.replace('</map>', f'<string name="swipe_style">{style}</string></map>')
     put_file('shared_prefs/tabula_prefs.xml', prefs, uid)
     put_file('files/albums_metadata.json', json.dumps([dict(name='ReleaseAlbum', order=0, createdAt=1)]), uid)
     record = dict(id=old_id, uri=old_uri, displayName='release-bin.png', dateModified=int(time.time())*1000, size=sample.stat().st_size, width=720, height=1280, deletedAt=int(time.time())*1000, volumeName='external_primary', relativePath='Pictures/Tabula/ReleaseAlbum/')
@@ -97,7 +101,7 @@ def run():
     new = next(Path('new').glob('*.apk'))
     assert 'Success' in adb('install', '-r', str(new))
     assert sh(f'stat -c %u {data}') == uid
-    assert 'versionCode=10 ' in sh(f'dumpsys package {pkg}')
+    assert 'versionCode=11 ' in sh(f'dumpsys package {pkg}')
     age_row = sh(f'content query --uri {coupon} --projection date_added')
     added = int(re.search(r'date_added=(\d+)', age_row).group(1))
     if int(sh('date +%s')) - added < 8 * 86400:
@@ -125,19 +129,32 @@ def run():
     tap('设置')
     tap('暂存清理')
     tap('按整理目的凑一批')
-    thumb = d(description='预览 release-coupon.png')
-    assert thumb.wait(timeout=90), 'OCR coupon thumbnail missing'
-    assert d(text='未选择照片').exists
-    thumb.click()
-    assert d(descriptionStartsWith='viewer_overlay:').wait(timeout=8), 'Full-size viewer did not open'
+    card = d(descriptionStartsWith='当前候选 ')
+    assert card.wait(timeout=90), 'OCR candidate card missing'
+    first = card.info['contentDescription']
+    width, height = d.window_size()
+    left, right, mid = int(width * .29), int(width * .71), width // 2
+    center = int(height * .52)
+    start, end = (right, left) if style == 'SHUFFLE' else (left, right)
+    assert d(text='下一张').wait(timeout=12) and d(text='下一张').info['enabled']
+    d.swipe(start, center, end, center, duration=.42)
+    deadline = time.monotonic() + 10
+    while card.info['contentDescription'] == first:
+        assert time.monotonic() < deadline, 'Horizontal swipe did not advance'
+        time.sleep(.15)
+    d.swipe(end, center, start, center, duration=.42)
+    assert d(description=first).wait(timeout=10), 'Reverse swipe did not restore the same card'
+    d.click(mid, center)
+    assert d(descriptionStartsWith='viewer_overlay:').wait(timeout=8), 'Card tap did not open the viewer'
     tap('关闭')
-    assert d(text='未选择照片').wait(timeout=8), 'Opening preview changed selection'
-    tap('release-coupon.png')
-    assert d(text='已选 1 张').wait(timeout=6)
-    thumb.click()
-    assert d(descriptionStartsWith='viewer_overlay:').wait(timeout=8)
-    tap('关闭')
-    assert d(text='已选 1 张').wait(timeout=8), 'Preview lost the selected photo'
+    assert d(description=first).wait(timeout=8), 'Preview did not return to the same card'
+    assert bin_uris() == {old_uri}, 'Preview changed recycle bin'
+    d.swipe(mid, int(height * .61), mid, int(height * .35), duration=.42)
+    tap('复核已选 1 张')
+    assert d(text='已选 1 张').wait(timeout=8)
+    assert bin_uris() == {old_uri}, 'Marking a card wrote to recycle bin before confirmation'
+    coupon = coupon if first.endswith('release-coupon.png') else second_coupon
+    print(style, 'horizontal next/back, preview return and up-swipe pending mark passed', first, coupon)
     tap('移入回收站')
     deadline = time.monotonic() + 8
     while bin_uris() != {old_uri, coupon}:

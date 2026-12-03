@@ -10,7 +10,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        old: [V4.0.2]
+        old: [V4.0.3]
+        style: [SHUFFLE, DRAW]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -36,6 +37,7 @@ jobs:
       - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         env:
           GH_TOKEN: ${{ github.token }}
+          CARD_STYLE: ${{ matrix.style }}
         with:
           api-level: 34
           target: google_apis
@@ -47,5 +49,5 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: overlay-${{ matrix.old }}
+          name: overlay-${{ matrix.old }}-${{ matrix.style }}
           path: evidence
