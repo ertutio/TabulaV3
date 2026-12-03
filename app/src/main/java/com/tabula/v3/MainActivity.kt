@@ -3345,6 +3345,19 @@ private fun TabulaApp(
                 if (currentScreen == AppScreen.INTENT_BATCH) batchUndoContent(modifier)
             },
             title = "按整理目的凑一批",
+            swipeStyle = preferences.swipeStyle,
+            adaptiveCards = preferences.cardStyleMode == CardStyleMode.ADAPTIVE,
+            checkedCards = intentScan?.checked.orEmpty().takeIf { mediaReady }.orEmpty(),
+            onMarkImage = { candidate ->
+                if (intentBatchSaving || !intentMediaReady() || candidate !in intentScan?.checked.orEmpty() ||
+                    !candidate.verdict.recommendation.isCleanable
+                ) {
+                    false
+                } else {
+                    intentBatchSelectedKeys += intentIdentityOf(candidate)
+                    true
+                }
+            },
             batch = intentBatch.takeIf { mediaReady },
             checkedCount = intentScan?.checked?.size ?: 0,
             totalCount = intentScan?.images?.size?.takeIf { mediaReady },
