@@ -36,6 +36,7 @@ class CardLiveBadgeRealDeckDeviceTest {
     private val context = test.targetContext
     private val evidence = File(requireNotNull(context.getExternalFilesDir(null)), "card-live-glass")
     private val resolver = context.contentResolver
+    private val fixtureCleanup = CloudFixtureCleanup(context, test)
 
     @Test
     fun shuffleBetweenPhotos() = measureSameBadgeAndSwipeBetweenPhotos(SwipeStyle.SHUFFLE)
@@ -51,7 +52,8 @@ class CardLiveBadgeRealDeckDeviceTest {
             prefs.hasAcknowledgedDisclaimer, prefs.recommendMode, prefs.tagSelectionMode,
             prefs.swipeStyle, prefs.cardStyleMode, prefs.showMotionBadges
         )
-        val photos = mutableListOf<Uri>()
+        val fixtures = mutableListOf<CloudFixtureCleanup.Fixture>()
+        var failure: Throwable? = null
         try {
             test.runOnMainSync { CardLiveBadgeProbe.enabled = true }
             prefs.hasCompletedOnboarding = true
@@ -64,8 +66,10 @@ class CardLiveBadgeRealDeckDeviceTest {
             val permission = if (Build.VERSION.SDK_INT >= 33) "android.permission.READ_MEDIA_IMAGES"
                 else "android.permission.READ_EXTERNAL_STORAGE"
             shell("pm grant ${context.packageName} $permission")
-            photos += putPhoto(0)
-            photos += putPhoto(1)
+            requireEmptyPhotoLibrary()
+            putPhoto(0, fixtures)
+            putPhoto(1, fixtures)
+            val photos = fixtures.map { it.uri }
             for (theme in listOf(ThemeMode.LIGHT, ThemeMode.DARK)) {
                 prefs.themeMode = theme
                 val off = measure(style, theme, false, prefs, photos)
@@ -106,9 +110,12 @@ class CardLiveBadgeRealDeckDeviceTest {
                     "$theme badge did not visibly follow the newly displayed photo"
                 }
             }
-        } catch (failure: Throwable) {
-            automation.takeScreenshot()?.let { save(it, "${style.name.lowercase()}-failure") }
-            throw failure
+        } catch (error: Throwable) {
+            failure = error
+            runCatching {
+                automation.takeScreenshot()?.let { save(it, "${style.name.lowercase()}-failure") }
+            }.exceptionOrNull()?.let(error::addSuppressed)
+            throw error
         } finally {
             test.runOnMainSync {
                 CardLiveBadgeProbe.enabled = false
@@ -123,7 +130,15 @@ class CardLiveBadgeRealDeckDeviceTest {
             prefs.swipeStyle = oldSettings[6] as SwipeStyle
             prefs.cardStyleMode = oldSettings[7] as CardStyleMode
             prefs.showMotionBadges = oldSettings[8] as Boolean
-            photos.forEach { resolver.delete(it, null, null) }
+            var cleanupFailure: Throwable? = null
+            for (fixture in fixtures) {
+                runCatching { fixtureCleanup.removeFixture(fixture) }.exceptionOrNull()?.let { error ->
+                    record("fixture cleanup failed for ${fixture.volume}|${fixture.id}: $error")
+                    val prior = failure ?: cleanupFailure
+                    if (prior == null) cleanupFailure = error else prior.addSuppressed(error)
+                }
+            }
+            cleanupFailure?.let { throw it }
         }
     }
 
@@ -355,41 +370,47 @@ class CardLiveBadgeRealDeckDeviceTest {
         }
     }
 
-    private fun putPhoto(index: Int): Uri {
+    private fun requireEmptyPhotoLibrary() {
+        val columns = arrayOf(MediaStore.MediaColumns.VOLUME_NAME, MediaStore.MediaColumns._ID)
+        val images = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+        val existing = requireNotNull(resolver.query(images, columns, null, null, null)).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) add("${cursor.getString(0)}|${cursor.getLong(1)}")
+            }
+        }
+        check(existing.isEmpty()) { "Card test requires an empty emulator photo library. Existing rows: $existing" }
+    }
+
+    private fun putPhoto(index: Int, fixtures: MutableList<CloudFixtureCleanup.Fixture>) {
         val uri = requireNotNull(resolver.insert(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "card-live-badge-$index.jpg")
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
             put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/CardLiveBadge/")
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }))
-        try {
-            val palette = if (index == 0) intArrayOf(0xffffdf17.toInt(), 0xff1b0b03.toInt())
-                else intArrayOf(0xff132ade.toInt(), 0xff28fce2.toInt())
-            val pixels = IntArray(480 * 640) { position ->
-                val x = position % 480
-                val y = position / 480
-                palette[if (index == 0) (x / 11 + y / 11) % 2 else (x / 23 + y / 5) % 2]
-            }
-            val photo = Bitmap.createBitmap(pixels, 480, 640, Bitmap.Config.ARGB_8888)
-            val jpeg = ByteArrayOutputStream()
-            try { check(photo.compress(Bitmap.CompressFormat.JPEG, 96, jpeg)) }
-            finally { photo.recycle() }
-            // The real media-feature detector reads the embedded-motion container marker.
-            // This fixture exercises the badge, so the trailing payload needs no playable track.
-            val trailer = ByteArray(2048)
-            byteArrayOf(0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109).copyInto(trailer)
-            requireNotNull(resolver.openOutputStream(uri)).use {
-                jpeg.writeTo(it)
-                it.write(trailer)
-            }
-            check(resolver.update(uri, ContentValues().apply {
-                put(MediaStore.MediaColumns.IS_PENDING, 0)
-            }, null, null) == 1)
-            return uri
-        } catch (failure: Exception) {
-            resolver.delete(uri, null, null)
-            throw failure
+        fixtures += fixtureCleanup.fixture(uri)
+        val palette = if (index == 0) intArrayOf(0xffffdf17.toInt(), 0xff1b0b03.toInt())
+            else intArrayOf(0xff132ade.toInt(), 0xff28fce2.toInt())
+        val pixels = IntArray(480 * 640) { position ->
+            val x = position % 480
+            val y = position / 480
+            palette[if (index == 0) (x / 11 + y / 11) % 2 else (x / 23 + y / 5) % 2]
         }
+        val photo = Bitmap.createBitmap(pixels, 480, 640, Bitmap.Config.ARGB_8888)
+        val jpeg = ByteArrayOutputStream()
+        try { check(photo.compress(Bitmap.CompressFormat.JPEG, 96, jpeg)) }
+        finally { photo.recycle() }
+        // The real media-feature detector reads the embedded-motion container marker.
+        // This fixture exercises the badge, so the trailing payload needs no playable track.
+        val trailer = ByteArray(2048)
+        byteArrayOf(0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109).copyInto(trailer)
+        requireNotNull(resolver.openOutputStream(uri)).use {
+            jpeg.writeTo(it)
+            it.write(trailer)
+        }
+        check(resolver.update(uri, ContentValues().apply {
+            put(MediaStore.MediaColumns.IS_PENDING, 0)
+        }, null, null) == 1)
     }
 
     private fun save(bitmap: Bitmap, label: String) {
