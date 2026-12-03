@@ -1,95 +1,23 @@
-name: Build signed stable candidate
-
+name: Attach verified APK to the 4.0.2 draft
 on: workflow_dispatch
-
 permissions:
-  contents: read
-
+  contents: write
+  actions: read
 jobs:
-  build:
-    if: github.repository == 'ertutio/TabulaV3' && github.ref == 'refs/heads/master'
+  attach:
+    if: github.repository == 'ertutio/TabulaV3' && github.ref == 'refs/heads/ci/attach-4.0.2'
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ertutio/TabulaV3
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
-        with:
-          distribution: temurin
-          java-version: '17'
-          cache: gradle
-      - run: bash tools/prefetch-robolectric-jar.sh
-        continue-on-error: true
-      - run: bash tools/run-ci-gradle.sh --no-daemon :app:testReleaseUnitTest :app:assembleRelease
-      - name: Collect optimized APK and test counts
+      - name: Verify frozen build, signed bytes and draft identity
         run: |
           set -euo pipefail
-          test -s app/build/outputs/mapping/release/mapping.txt
-          python3 - <<'PY'
-          from pathlib import Path
-          import xml.etree.ElementTree as ET
-          suites = [ET.parse(p).getroot() for p in Path('app/build/test-results/testReleaseUnitTest').glob('TEST-*.xml')]
-          counts = {k:sum(int(s.get(k, 0)) for s in suites) for k in ('tests','failures','errors','skipped')}
-          print(counts)
-          assert counts['tests'] > counts['skipped'] and counts['errors'] == counts['failures'] == 0
-          PY
-          mkdir unsigned
-          cp app/build/outputs/apk/release/app-release-unsigned.apk unsigned/
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: unsigned-stable
-          path: unsigned/
-          if-no-files-found: error
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: stable-build-reports
-          path: |
-            app/build/test-results/testReleaseUnitTest/
-            app/build/outputs/mapping/release/mapping.txt
-  sign:
-    needs: build
-    runs-on: ubuntu-24.04
-    environment: release-signing
-    timeout-minutes: 15
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: unsigned-stable
-          path: unsigned
-      - name: Install signing tools
-        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0"'
-      - name: Sign verified stable package
-        env:
-          TABULA_KEYSTORE_BASE64: ${{ secrets.TABULA_KEYSTORE_BASE64 }}
-          TABULA_STORE_PASSWORD: ${{ secrets.TABULA_STORE_PASSWORD }}
-          TABULA_KEY_ALIAS: ${{ secrets.TABULA_KEY_ALIAS }}
-          TABULA_KEY_PASSWORD: ${{ secrets.TABULA_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          umask 077
-          tools="$ANDROID_HOME/build-tools/35.0.0"
-          apk=unsigned/app-release-unsigned.apk
-          "$tools/aapt" dump badging "$apk" > badging.txt
-          grep -F "package: name='com.tabula.v3' versionCode='9' versionName='4.0.2'" badging.txt
-          if grep -q '^application-debuggable' badging.txt; then exit 1; fi
-          keystore=$(mktemp "$RUNNER_TEMP/tabula.XXXXXX")
-          trap 'rm -f "$keystore"' EXIT
-          printf '%s' "$TABULA_KEYSTORE_BASE64" | base64 --decode > "$keystore"
-          unset TABULA_KEYSTORE_BASE64
-          mkdir signed
-          output=TabulaV3-4.0.2-code9-signed.apk
-          "$tools/apksigner" sign --ks "$keystore" --ks-key-alias "$TABULA_KEY_ALIAS" --ks-pass env:TABULA_STORE_PASSWORD --key-pass env:TABULA_KEY_PASSWORD --out "signed/$output" "$apk"
-          cd signed
-          "$tools/apksigner" verify --verbose --print-certs "$output" > signature.txt
-          grep -Fx 'Signer #1 certificate SHA-256 digest: d483b29a8f509b6f9d70d48f459da319a0395a59ba8cf451c155cef46f0e301b' signature.txt
-          grep -F 'Verified using v3 scheme (APK Signature Scheme v3): true' signature.txt
-          sha256sum "$output" > SHA256SUMS.txt
-          printf 'Source: %s\nRun: %s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" > BUILD.txt
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: signed-stable
-          path: |
-            signed/*.apk
-            signed/*.txt
-          if-no-files-found: error
+          gh api repos/ertutio/TabulaV3/actions/runs/47058806133 | jq -e '.head_sha=="3f2162372c0a792131c922f548ac96672e2d883c" and .head_branch=="master" and .conclusion=="success" and .path==".github/workflows/publish-release.yml"'
+          gh run download 47058806133 -n signed-stable -D candidate
+          cd candidate
+          grep -Fx '89dc803726b58cd6391b2cf2f1c5586e4403339ad1218afba24cb5c69de10e04  TabulaV3-4.0.2-code9-signed.apk' SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          gh api repos/ertutio/TabulaV3/releases/467393240 | jq -e '.draft and .tag_name=="V4.0.2" and .target_commitish=="3f2162372c0a792131c922f548ac96672e2d883c"'
+          gh release upload V4.0.2 TabulaV3-4.0.2-code9-signed.apk SHA256SUMS.txt
