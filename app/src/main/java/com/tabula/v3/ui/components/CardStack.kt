@@ -188,7 +188,8 @@ fun SwipeableCardStack(
     // 固定标签 Genie 动画完成回调
     onFixedTagAnimationComplete: (() -> Unit)? = null,
     genieController: GenieAnimationController,
-    shareState: CardShareState? = null
+    shareState: CardShareState? = null,
+    archivePhotoState: ArchiveDeckPhotoState? = null
 ) {
     DisposableEffect(shareState) { onDispose { shareState?.clear() } }
     if (images.isEmpty()) {
@@ -225,7 +226,8 @@ fun SwipeableCardStack(
             fixedTagTriggerIndex = fixedTagTriggerIndex,
             onFixedTagAnimationComplete = onFixedTagAnimationComplete,
             genieController = genieController,
-            shareState = shareState
+            shareState = shareState,
+            archivePhotoState = archivePhotoState
         )
         return
     }
@@ -1099,6 +1101,8 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
 
                 ImageCard(
                     imageFile = currentImage,
+                    archivePhotoState = archivePhotoState,
+                    archivePhotoSettled = sharingAvailable,
                     modifier = Modifier
                         .zIndex(if (isTransitioning && pendingIndexChange != 0) -1f else 2f)
                         .fillMaxWidth(0.85f)
@@ -1591,7 +1595,8 @@ private fun DrawModeCardStack(
     fixedTagTriggerIndex: Int? = null,
     onFixedTagAnimationComplete: (() -> Unit)? = null,
     genieController: GenieAnimationController,
-    shareState: CardShareState? = null
+    shareState: CardShareState? = null,
+    archivePhotoState: ArchiveDeckPhotoState? = null
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -2803,6 +2808,8 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
 
                 ImageCard(
                     imageFile = centerCard,
+                    archivePhotoState = archivePhotoState,
+                    archivePhotoSettled = sharingAvailable,
                     modifier = Modifier
                         .zIndex(1f)
                         .fillMaxWidth(0.85f)

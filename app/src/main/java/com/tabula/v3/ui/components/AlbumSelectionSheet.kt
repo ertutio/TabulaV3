@@ -29,6 +29,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -86,7 +87,8 @@ fun AlbumSelectionSheet(
     onDismiss: () -> Unit,
     // 路线图 #83 第 3 项：最近成功归档过的图集，置顶一排，沿用原归档操作。
     // 传空列表或省略时不显示该区块，弹层行为与改动前完全一致。
-    recentAlbums: List<Album> = emptyList()
+    recentAlbums: List<Album> = emptyList(),
+    deckPhoto: ArchiveDeckPhoto? = null
 ) {
     val context = LocalContext.current
     val isDarkTheme = LocalIsDarkTheme.current
@@ -150,6 +152,18 @@ fun AlbumSelectionSheet(
                         onDispose {
                             if (ArchiveSheetListProbe.active === sheet) ArchiveSheetListProbe.active = null
                         }
+                    }
+                }
+                val dividerKeys = remember(albums) { albums.dropLast(1).map { it.id }.toSet() }
+                val sampledDivider by remember(listState, dividerKeys) {
+                    derivedStateOf {
+                        if (listState.isScrollInProgress) return@derivedStateOf null
+                        val layout = listState.layoutInfo
+                        val center = (layout.viewportStartOffset + layout.viewportEndOffset) / 2
+                        layout.visibleItemsInfo
+                            .filter { (it.key as? String) in dividerKeys }
+                            .minByOrNull { kotlin.math.abs(it.offset + it.size - center) }
+                            ?.key
                     }
                 }
                 // 图集列表
@@ -218,10 +232,10 @@ fun AlbumSelectionSheet(
 
                         // 分隔线（最后一个不显示）
                         if (album != albums.lastOrNull()) {
-                            HorizontalDivider(
+                            ArchiveAlbumDivider(
                                 color = dividerColor,
-                                thickness = 0.5.dp,
-                                modifier = Modifier.padding(start = 80.dp)
+                                photo = deckPhoto.takeIf { glassEnabled && album.id == sampledDivider },
+                                isScrolling = { listState.isScrollInProgress }
                             )
                         }
                     }

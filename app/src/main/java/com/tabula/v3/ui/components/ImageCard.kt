@@ -5,7 +5,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import android.graphics.Bitmap
+import android.graphics.drawable.BitmapDrawable
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.layout.onGloballyPositioned
+import kotlinx.coroutines.delay
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,10 +59,13 @@ fun ImageCard(
     cornerRadius: Dp = 16.dp,
     elevation: Dp = 8.dp,
     badges: List<String> = emptyList(),
-    contentScaleMode: ContentScale = ContentScale.Crop
+    contentScaleMode: ContentScale = ContentScale.Crop,
+    archivePhotoState: ArchiveDeckPhotoState? = null,
+    archivePhotoSettled: Boolean = false
 ) {
     val context = LocalContext.current
     val imageLoader = CoilSetup.getImageLoader(context)
+    val view = androidx.compose.ui.platform.LocalView.current
     val shape = RoundedCornerShape(cornerRadius)
     
     // 性能优化：使用 720px 尺寸以加快解码速度
@@ -89,6 +102,28 @@ fun ImageCard(
     // 都重算；普通重组两键不变，无多余请求变化
     val cacheKey = remember(imageFile.uri, imageFile.dateModified) { cardMemoryCacheKey(imageFile) }
 
+    val photoOwner = remember(cacheKey) { Any() }
+    var decoded by remember(cacheKey) { mutableStateOf<Bitmap?>(null) }
+    var displayed by remember(cacheKey) { mutableStateOf<Bitmap?>(null) }
+    var photoBounds by remember(cacheKey) { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
+
+    if (archivePhotoState != null) {
+        DisposableEffect(archivePhotoState, photoOwner) {
+            onDispose { archivePhotoState.clear(photoOwner) }
+        }
+        LaunchedEffect(decoded) {
+            displayed = null
+            val loaded = decoded ?: return@LaunchedEffect
+            delay(100) // Match the displayed Coil request's crossfade before sampling it.
+            displayed = loaded
+        }
+        SideEffect {
+            archivePhotoState.update(
+                photoOwner, cacheKey, displayed.takeIf { it === decoded }, photoBounds, archivePhotoSettled
+            )
+        }
+    }
+
     Box(
         modifier = modifier
             .shadow(
@@ -119,7 +154,16 @@ fun ImageCard(
             contentDescription = imageFile.displayName,
             imageLoader = imageLoader,
             contentScale = contentScaleMode,
-            modifier = Modifier.fillMaxSize()
+            onLoading = if (archivePhotoState != null) { { decoded = null } } else null,
+            onError = if (archivePhotoState != null) { { decoded = null } } else null,
+            onSuccess = if (archivePhotoState != null) {
+                { decoded = (it.result.drawable as? BitmapDrawable)?.bitmap }
+            } else null,
+            modifier = Modifier.fillMaxSize().then(
+                if (archivePhotoState == null) Modifier else Modifier.onGloballyPositioned {
+                    photoBounds = fullyVisibleBoundsOnScreen(it, view)
+                }
+            )
         )
 
         MediaBadgeRow(

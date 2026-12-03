@@ -3,11 +3,15 @@ package com.tabula.v3.ui.components
 import android.os.IBinder
 import android.view.View
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.ui.unit.IntRect
 
 /** Read-only observation of the archive list, enabled by the device test on the main thread. */
 internal object ArchiveSheetListProbe {
     var enabled = false
     var active: Sheet? = null
+    var backdrop: (() -> Backdrop?)? = null
+
+    data class Backdrop(val source: IntRect, val patch: IntRect, val sampled: Boolean)
 
     data class VisibleItem(val index: Int, val key: String, val offset: Int)
 
