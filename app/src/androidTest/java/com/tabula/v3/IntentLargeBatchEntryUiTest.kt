@@ -647,7 +647,7 @@ internal class IntentBatchPageBenchmark {
             shell("input swipe ${list.centerX()} $from ${list.centerX()} $to 650")
             SystemClock.sleep(400)
         }
-        error("Did not reach the completed candidate footer after reading ${rankedNames.size} rows")
+        error("Did not reach the completed candidate footer after reading ${seenNames.size} rows")
     }
 
     fun measurePaired(order: String?, candidateCount: Int?, setCapacity: (Int?) -> Unit) {
