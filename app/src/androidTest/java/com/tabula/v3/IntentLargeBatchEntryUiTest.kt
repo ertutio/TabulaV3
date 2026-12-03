@@ -624,10 +624,14 @@ internal class IntentBatchPageBenchmark {
             if (frame.isNotEmpty() && observedRows.lastOrNull() != frame) observedRows += frame
             seenNames += frame
             val tiers = tierSummary
-            if (tiers != null && protectedSummary.isNotEmpty()) {
-                val count = Regex("\\d+").findAll(tiers).sumOf { it.value.toInt() }
-                assertTrue("The fixture must exercise ranked candidates", count > 0)
-                assertEquals("Every ranked candidate must be read from the list: $observedRows", count, seenNames.size)
+            val expectedCount = tiers?.let { text ->
+                Regex("\\d+").findAll(text).sumOf { it.value.toInt() }
+            }
+            // The footer can be exposed while the last thumbnail is still clipped. Keep
+            // scrolling until every advertised row has been seen fully inside the viewport.
+            if (tiers != null && expectedCount != null && seenNames.size >= expectedCount && protectedSummary.isNotEmpty()) {
+                assertTrue("The fixture must exercise ranked candidates", expectedCount > 0)
+                assertEquals("Every ranked candidate must be read from the list: $observedRows", expectedCount, seenNames.size)
                 // 部分可见的行可能稍后才出现在无障碍树中。用同屏上下关系拼出顺序，
                 // 只有每一步都能唯一确定下一行时才接受结果。
                 val predecessors = seenNames.associateWith { mutableSetOf<String>() }.toMutableMap()
@@ -652,7 +656,7 @@ internal class IntentBatchPageBenchmark {
             shell("input swipe ${list.centerX()} $from ${list.centerX()} $to 650")
             SystemClock.sleep(400)
         }
-        error("Did not reach the completed candidate footer after reading ${seenNames.size} rows")
+        error("Incomplete ranked list after scrolling: ${seenNames.size} rows, $tierSummary, $observedRows")
     }
 
     fun measurePaired(order: String?, candidateCount: Int?, setCapacity: (Int?) -> Unit) {
