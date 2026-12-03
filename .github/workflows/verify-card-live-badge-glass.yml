@@ -66,7 +66,8 @@ jobs:
           cores: 2
           ram-size: 3072M
           disk-size: 8G
-          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
+          emulator-build: ${{ matrix.api == 36 && '16740729' || '' }}
+          emulator-options: -no-window -gpu ${{ matrix.api == 36 && 'swiftshader_indirect' || 'swiftshader' }} -no-snapshot -noaudio -no-boot-anim -no-metrics
           disable-animations: true
           script: bash tools/run-card-live-badge-glass.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

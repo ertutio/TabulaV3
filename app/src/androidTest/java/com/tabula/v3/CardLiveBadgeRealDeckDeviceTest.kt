@@ -69,7 +69,12 @@ class CardLiveBadgeRealDeckDeviceTest {
                     val a = off.getValue(photo.toString())
                     val b = on.getValue(photo.toString())
                     check(a.bounds == b.bounds) { "$theme badge moved for $photo: ${a.bounds} / ${b.bounds}" }
-                    val changed = a.pixels.zip(b.pixels).count { (p, q) -> colorDistance(p, q) > 6 }
+                    val changed = changedPixels(a.pixels, b.pixels)
+                    val photoChanged = changedPixels(a.adjacentPhoto, b.adjacentPhoto)
+                    val textChanged = a.pixels.zip(b.pixels).count { (p, q) ->
+                        (colorDistance(p, android.graphics.Color.WHITE) < 30) !=
+                            (colorDistance(q, android.graphics.Color.WHITE) < 30)
+                    }
                     val interiorChanged = a.pixels.zip(b.pixels).withIndex().count { (index, pair) ->
                         val x = index % a.bounds.width
                         val y = index / a.bounds.width
@@ -77,10 +82,18 @@ class CardLiveBadgeRealDeckDeviceTest {
                             colorDistance(pair.first, pair.second) > 6
                     }
                     val expected = Build.VERSION.SDK_INT >= 35
-                    check(if (expected) changed > 10 && interiorChanged > 2 else changed == 0) {
-                        "$theme unexpected sample pixels for $photo, changed=$changed, edge=$interiorChanged"
+                    // Across Activity launches the unmodified image can be rasterized slightly differently.
+                    // Compare against the same-sized photo region immediately beside the badge.
+                    check(if (expected) {
+                        changed > 10 && interiorChanged > 2 && changed > photoChanged
+                    } else {
+                        changed <= photoChanged && textChanged == 0
+                    }) {
+                        "$theme unexpected sample pixels for $photo: badge=$changed, edge=$interiorChanged, " +
+                            "plainPhoto=$photoChanged, text=$textChanged"
                     }
-                    record("$theme photo=$photo badge=${a.bounds} area=${a.pixels.size} changed=$changed edgeChanged=$interiorChanged")
+                    record("$theme photo=$photo badge=${a.bounds} area=${a.pixels.size} " +
+                        "changed=$changed edgeChanged=$interiorChanged plainPhotoChanged=$photoChanged textChanged=$textChanged")
                 }
                 val a = on.getValue(photos[0].toString()).pixels
                 val b = on.getValue(photos[1].toString()).pixels
@@ -231,7 +244,11 @@ class CardLiveBadgeRealDeckDeviceTest {
         }
     }
 
-    private data class Capture(val bounds: IntRect, val pixels: List<Int>)
+    private data class Capture(
+        val bounds: IntRect,
+        val pixels: IntArray,
+        val adjacentPhoto: IntArray
+    )
 
     private fun capture(
         label: String,
@@ -256,6 +273,8 @@ class CardLiveBadgeRealDeckDeviceTest {
             }
         }
         val rect = Rect(bounds.left + offset[0], bounds.top + offset[1], bounds.right + offset[0], bounds.bottom + offset[1])
+        val controlLeft = rect.right + rect.height() / 3
+        check(controlLeft + rect.width() <= source.right + offset[0])
         val photoId = observation.photoUri.substringAfterLast('/')
         val name = "$label-$photoId"
         val coolPhoto = photoId == fixtureUris[1].lastPathSegment
@@ -276,18 +295,23 @@ class CardLiveBadgeRealDeckDeviceTest {
             } > pixels.size / 8
             val visuallySettled = readable && expectedPhoto && previous?.contentEquals(pixels) == true
             if (visuallySettled || SystemClock.uptimeMillis() >= limit) {
+                val adjacent = IntArray(pixels.size)
+                screenshot.getPixels(adjacent, 0, rect.width(), controlLeft, rect.top, rect.width(), rect.height())
                 save(Bitmap.createBitmap(screenshot, rect.left, rect.top, rect.width(), rect.height()), "$name-badge")
                 save(screenshot, name)
                 record("$name screenshot card=$source badge=$rect readable=$readable " +
                     "sameFixture=$expectedPhoto visuallySettled=$visuallySettled")
                 check(visuallySettled) { "$name never displayed two matching badge frames on its fixture photo" }
-                return Capture(bounds, pixels.toList())
+                return Capture(bounds, pixels, adjacent)
             }
             previous = pixels
             screenshot.recycle()
             SystemClock.sleep(75)
         }
     }
+
+    private fun changedPixels(a: IntArray, b: IntArray): Int =
+        a.indices.count { colorDistance(a[it], b[it]) > 6 }
 
     private fun colorDistance(a: Int, b: Int): Int = maxOf(
         abs(((a shr 16) and 255) - ((b shr 16) and 255)),
