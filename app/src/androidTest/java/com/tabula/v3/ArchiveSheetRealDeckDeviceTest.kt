@@ -405,7 +405,7 @@ class ArchiveSheetRealDeckDeviceTest {
             val sameModal = if (finalModal != null) {
                 readNativeList()?.sameModal(finalModal) == true
             } else {
-                targetWindow(sheetTitle, window.window.id) != null
+                targetWindow(windowId = window.window.id) != null
             }
             check(sameModal) { "archive modal changed after the measured scroll" }
             if (initialPatch != null) check(readPatch("warm-after-scroll").isWarm())
@@ -479,7 +479,7 @@ class ArchiveSheetRealDeckDeviceTest {
         val readyBy = SystemClock.uptimeMillis() + 5_000
         while (visibleRows(sheet.root).size < 3 && SystemClock.uptimeMillis() < readyBy) {
             SystemClock.sleep(100)
-            targetWindow(sheetTitle, sheetId)?.let { sheet = it }
+            targetWindow(windowId = sheetId)?.let { sheet = it }
         }
         check(visibleRows(sheet.root).size >= 3) { "archive window did not have fixture list rows" }
         record("$stage Deck=${deck.window.id} sheet=${sheet.window.id} owner=${sheet.root.packageName} title=$sheetTitle rows=${visibleRows(sheet.root).map { it.first }}")
@@ -493,14 +493,16 @@ class ArchiveSheetRealDeckDeviceTest {
 
     private fun waitForScrollWindow(label: String, round: Int, windowId: Int): ScrollWindow {
         val end = SystemClock.uptimeMillis() + 6_000
-        var observation = "no fresh root"
+        var observation = "no matching focused or active window"
         do {
-            val current = targetWindow(sheetTitle, windowId)
+            val current = targetWindow(windowId = windowId) { observation = it }
             if (current != null) {
                 val rows = visibleRows(current.root).sortedBy { bounds(it.second).centerY() }
                 val list = scrollableList(current.root)
                 if (rows.size >= 4 && list != null) return ScrollWindow(rows, list)
-                observation = "rows=${rows.size} scrollable=${list != null}"
+                val title = find(current.root, sheetTitle)
+                observation = "owner=${current.root.packageName} titlePresent=${title != null} " +
+                    "titleVisible=${title?.isVisibleToUser} rows=${rows.size} scrollable=${list != null}"
             }
             SystemClock.sleep(100)
         } while (SystemClock.uptimeMillis() < end)
@@ -513,7 +515,12 @@ class ArchiveSheetRealDeckDeviceTest {
         error(failure)
     }
 
-    private fun targetWindow(title: String, windowId: Int? = null): AppWindow? {
+    private fun targetWindow(
+        title: String? = null,
+        windowId: Int? = null,
+        onUnavailable: (String) -> Unit = {}
+    ): AppWindow? {
+        require(title != null || windowId != null)
         // A scrolled Dialog can keep serving cached descendants from its previous viewport.
         if (Build.VERSION.SDK_INT >= 34) {
             automation.clearCache()
@@ -521,13 +528,19 @@ class ArchiveSheetRealDeckDeviceTest {
             // Android 12 clears the client cache when it reapplies these unchanged settings.
             automation.serviceInfo = automation.serviceInfo
         }
-        return automation.windows.asSequence().filter {
+        val candidates = automation.windows.filter {
             it.type == AccessibilityWindowInfo.TYPE_APPLICATION && (it.isFocused || it.isActive) &&
                 (windowId == null || it.id == windowId)
         }
-            .mapNotNull { window -> window.root?.let { AppWindow(window, it) } }
-            .firstOrNull { it.root.packageName?.toString() == context.packageName &&
-                find(it.root, title)?.isVisibleToUser == true }
+        for (window in candidates) {
+            val root = window.root
+            if (root?.packageName?.toString() == context.packageName && root != null &&
+                (title == null || find(root, title)?.isVisibleToUser == true)
+            ) return AppWindow(window, root)
+            onUnavailable(if (root == null) "window present but root missing" else "owner=${root.packageName}")
+        }
+        if (candidates.isEmpty()) onUnavailable("no matching focused or active window")
+        return null
     }
 
     private fun waitForWindow(stage: String, title: String): AppWindow {
@@ -571,7 +584,7 @@ class ArchiveSheetRealDeckDeviceTest {
         val end = SystemClock.uptimeMillis() + timeoutMs
         var rows = emptyList<Pair<Int, AccessibilityNodeInfo>>()
         while (SystemClock.uptimeMillis() < end) {
-            val current = targetWindow(sheetTitle, windowId)
+            val current = targetWindow(windowId = windowId)
             if (current != null) {
                 rows = visibleRows(current.root).sortedBy { bounds(it.second).centerY() }
                 if (rows.firstOrNull()?.first?.let { it > previousFirst } == true) break
