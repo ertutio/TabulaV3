@@ -2,21 +2,34 @@ package com.tabula.v3
 
 import android.content.ContentValues
 import android.content.Intent
+import android.graphics.Bitmap
+import android.os.Build
+import android.os.Bundle
 import android.net.Uri
 import android.provider.MediaStore
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.compose.ui.geometry.Rect
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tabula.v3.data.preferences.AppPreferences
 import com.tabula.v3.data.preferences.RecommendMode
+import com.tabula.v3.data.preferences.ThemeMode
 import com.tabula.v3.data.repository.RecycleBinManager
+import com.tabula.v3.ui.components.liquidglass.BackdropEffectHealth
+import com.tabula.v3.ui.screens.StagedCleanupGlassProbe
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.File
 import java.util.UUID
 
 /**
@@ -63,6 +76,7 @@ class StagedCleanupPageFlowTest {
 
     private fun grantMedia() {
         listOf(
+            "android.permission.READ_EXTERNAL_STORAGE",
             "android.permission.READ_MEDIA_IMAGES",
             "android.permission.READ_MEDIA_VISUAL_USER_SELECTED"
         ).forEach { perm -> runCatching { shell("pm grant ${ctx.packageName} $perm") } }
@@ -72,7 +86,7 @@ class StagedCleanupPageFlowTest {
         java.io.FileInputStream(p.fileDescriptor).use { it.readBytes().toString(Charsets.UTF_8) }
     }
 
-    private fun insertPhoto(path: String = "DCIM/Screenshots"): Uri {
+    private fun insertPhoto(path: String = "DCIM/Screenshots", fixture: String? = null): Uri {
         val name = "sc-" + UUID.randomUUID().toString().take(8) + ".jpg"
         val uri = requireNotNull(
             ctx.contentResolver.insert(
@@ -86,8 +100,23 @@ class StagedCleanupPageFlowTest {
             )
         )
         inserted += uri
-        val bytes = ByteArray(1024) { i -> ((name.hashCode() shr ((i % 4) * 8)) xor i).toByte() }
-        ctx.contentResolver.openOutputStream(uri)!!.use { it.write(bytes) }
+        ctx.contentResolver.openOutputStream(uri)!!.use { output ->
+            if (fixture == null) {
+                val bytes = ByteArray(1024) { i -> ((name.hashCode() shr ((i % 4) * 8)) xor i).toByte() }
+                output.write(bytes)
+            } else {
+                val image = Bitmap.createBitmap(256, 192, Bitmap.Config.ARGB_8888)
+                val colors = if (fixture == "A") intArrayOf(0xFFF53928.toInt(), 0xFFFFA11A.toInt())
+                    else intArrayOf(0xFF0530CF.toInt(), 0xFF02D9C8.toInt())
+                for (y in 0 until image.height) {
+                    for (x in 0 until image.width) {
+                        image.setPixel(x, y, colors[((x + 2 * y) / 38) % 2])
+                    }
+                }
+                check(image.compress(Bitmap.CompressFormat.JPEG, 95, output))
+                image.recycle()
+            }
+        }
         // 暂存清理只收「存放超过 DEFAULT_RETENTION_DAYS(7) 天」的旧图。
         // DATE_ADDED 必须在 IS_PENDING 落定**之后**再改——pending 期间写入会被忽略
         // （run 45172680609 的"本轮 0 个来源"就是这个原因）。
@@ -287,6 +316,232 @@ class StagedCleanupPageFlowTest {
         }
         android.os.SystemClock.sleep(800)
     }
+
+    internal fun glassEdgeEvidence() = runBlocking {
+        val arguments = InstrumentationRegistry.getArguments()
+        val fixture = arguments.getString("stagedFixture") ?: "A"
+        val theme = arguments.getString("stagedTheme") ?: "light"
+        prefs.themeMode = if (theme == "dark") ThemeMode.DARK else ThemeMode.LIGHT
+        prefs.liquidGlassLabEnabled = true
+        StagedCleanupGlassProbe.enabled = true
+        val directory = requireNotNull(ctx.getExternalFilesDir("staged-cleanup-glass"))
+        val report = File(directory, "$theme-$fixture-audit.txt")
+        report.writeText("fixture=$fixture theme=$theme sdk=" + Build.VERSION.SDK_INT + "\n")
+        val photos = (1..21).map { insertPhoto(fixture = fixture) }
+        waitIndexed(photos.first())
+        evidenceStage(report, "fixture indexed")
+        try {
+            startApp()
+            openCandidateForEvidence()
+            evidenceStage(report, "real candidate visible with experiment requested")
+            val supported = Build.VERSION.SDK_INT >= 35
+            val swipes = if (supported) findSampledPosition() else 0
+            awaitEvidence("requested lane") { if (supported) it.hasDrawnSample() else !it.requested }
+            val on = requireNotNull(StagedCleanupGlassProbe.current)
+            val band = requireNotNull(on.band)
+            evidenceStage(report, "on state ready (sampled=$supported)")
+            val onFrame = evidenceScreenshot(directory, "$theme-$fixture-on")
+            evidenceStage(report, "on screenshot captured")
+            report.appendText("on band=$band swipes=$swipes $on\n")
+            if (supported) {
+                shell("input tap " + band.center.x.toInt() + " " + band.center.y.toInt())
+                waitFor("选择要移入回收站的照片")
+            }
+            recordScroll(directory, "$theme-$fixture-on", swipes, report, supported)
+            evidenceStage(report, "on scroll and recovery measured")
+
+            prefs.liquidGlassLabEnabled = false
+            hardRestart()
+            openCandidateForEvidence()
+            repeat(swipes) { gestureForSamplePosition() }
+            awaitEvidence("disabled lane") { !it.requested }
+            val off = requireNotNull(StagedCleanupGlassProbe.current)
+            assertEquals(band, off.band)
+            assertEquals("Same initial visible row in both screenshots", on.firstVisibleItemIndex, off.firstVisibleItemIndex)
+            assertEquals("Same scroll offset in both screenshots",
+                on.firstVisibleItemScrollOffset, off.firstVisibleItemScrollOffset)
+            val offFrame = evidenceScreenshot(directory, "$theme-$fixture-off")
+            evidenceStage(report, "off screenshot captured")
+            compareGlassEvidence(onFrame, offFrame, band, supported, report)
+            onFrame.recycle()
+            offFrame.recycle()
+            recordScroll(directory, "$theme-$fixture-off", swipes, report, false)
+
+            prefs.liquidGlassLabEnabled = true
+            hardRestart()
+            openCandidateForEvidence()
+            val name = requireNotNull(screenTexts().firstOrNull { it.startsWith("sc-") && it.endsWith(".jpg") })
+            check(tapByBounds(name)) { "Could not select $name" }
+            waitFor("移入回收站（1 张）")
+            tap("移入回收站（1 张）")
+            val deadline = now() + 12_000
+            val bin = RecycleBinManager.getInstance(ctx)
+            while (now() < deadline && bin.loadRecycleBin().none { it.uri in photos && it.displayName == name }) {
+                delay(180)
+            }
+            assertTrue("Selected fixture $name did not reach recycle bin",
+                bin.loadRecycleBin().any { it.uri in photos && it.displayName == name })
+            report.appendText("selected_and_submitted=$name\n")
+            evidenceStage(report, "selected URI verified in recycle bin")
+        } finally {
+            StagedCleanupGlassProbe.enabled = false
+        }
+    }
+
+    private fun evidenceStage(report: File, stage: String) {
+        report.appendText("stage=$stage\n")
+        ins.sendStatus(2, Bundle().apply { putString("stream", "staged glass: $stage\n") })
+    }
+
+    private fun openCandidateForEvidence() {
+        openStagedCleanup()
+        val end = now() + 25_000
+        var pickerSubmitted = false
+        while (now() < end) {
+            val texts = screenTexts()
+            if ("选择要移入回收站的照片" in texts) {
+                awaitEvidence("candidate layout") { it.band != null }
+                return
+            }
+            if (!pickerSubmitted) {
+                val confirm = texts.firstOrNull { it.startsWith("查看") && it.endsWith("个来源的旧图") }
+                if (confirm != null) {
+                    tap(confirm)
+                    pickerSubmitted = true
+                }
+            }
+            android.os.SystemClock.sleep(150)
+        }
+        error("Candidate page not available: " + screenTexts())
+    }
+
+    private fun StagedCleanupGlassProbe.Reading.hasDrawnSample(): Boolean =
+        requested && backdrop.lastPlan.useSampledBackdrop &&
+            backdrop.primaryEffectHealth == BackdropEffectHealth.Ok &&
+            backdrop.primaryHasDrawnCurrentPlan &&
+            backdrop.primaryLastLayerDrawRevision == backdrop.revision
+
+    private fun awaitEvidence(name: String, check: (StagedCleanupGlassProbe.Reading) -> Boolean) {
+        val deadline = now() + 10_000
+        while (now() < deadline) {
+            var passed = false
+            ins.runOnMainSync { passed = StagedCleanupGlassProbe.current?.let(check) == true }
+            if (passed) return
+            android.os.SystemClock.sleep(30)
+        }
+        error("Timed out waiting for $name: " + StagedCleanupGlassProbe.current)
+    }
+
+    private fun swipeCandidate(distanceDp: Int, durationMillis: Int) {
+        val band = requireNotNull(StagedCleanupGlassProbe.current?.band)
+        val density = ctx.resources.displayMetrics.density
+        val x = band.center.x.toInt()
+        val bottom = (band.top - 60 * density).toInt()
+        val otherEnd = (bottom - kotlin.math.abs(distanceDp) * density).toInt()
+        val (start, end) = if (distanceDp > 0) bottom to otherEnd else otherEnd to bottom
+        shell("input swipe $x $start $x $end $durationMillis")
+    }
+
+    private fun waitForCandidateToSettle() {
+        awaitEvidence("scroll settled") { !it.scrolling }
+        ins.waitForIdleSync()
+        // Wait for the existing Coil fade and two stable frames.
+        android.os.SystemClock.sleep(350)
+    }
+
+    private fun gestureForSamplePosition() {
+        swipeCandidate(distanceDp = 28, durationMillis = 700)
+        waitForCandidateToSettle()
+    }
+
+    private fun findSampledPosition(): Int {
+        waitForCandidateToSettle()
+        repeat(9) { index ->
+            var ready = false
+            ins.runOnMainSync { ready = StagedCleanupGlassProbe.current?.hasDrawnSample() == true }
+            if (ready) return index
+            if (index < 8) gestureForSamplePosition()
+        }
+        error("No thumbnail interior under the action tray: " + StagedCleanupGlassProbe.current)
+    }
+
+    private fun rewindCandidate() {
+        repeat(6) {
+            val reading = requireNotNull(StagedCleanupGlassProbe.current)
+            if (reading.firstVisibleItemIndex == 0 && reading.firstVisibleItemScrollOffset == 0) return
+            swipeCandidate(distanceDp = -320, durationMillis = 500)
+            waitForCandidateToSettle()
+        }
+        error("Could not return to start of candidate list: " + StagedCleanupGlassProbe.current)
+    }
+
+    private fun evidenceScreenshot(directory: File, name: String): Bitmap {
+        ins.waitForIdleSync()
+        val bitmap = requireNotNull(ins.uiAutomation.takeScreenshot())
+        File(directory, "$name.png").outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        return bitmap
+    }
+
+    private suspend fun recordScroll(directory: File, lane: String, swipes: Int, report: File, mustResume: Boolean) {
+        shell("dumpsys gfxinfo " + ctx.packageName + " reset")
+        val before = requireNotNull(StagedCleanupGlassProbe.current).backdrop.layerDrawCount
+        coroutineScope {
+            val swipe = launch(Dispatchers.IO) { swipeCandidate(distanceDp = 100, durationMillis = 800) }
+            awaitEvidence("scroll fallback $lane") { it.scrolling && !it.requested }
+            swipe.join()
+        }
+        waitForCandidateToSettle()
+        rewindCandidate()
+        repeat(swipes) { gestureForSamplePosition() }
+        awaitEvidence("stable redraw $lane") { if (mustResume) it.hasDrawnSample() else !it.requested }
+        val stats = shell("dumpsys gfxinfo " + ctx.packageName + " framestats")
+        File(directory, "$lane-framestats.txt").writeText(stats)
+        assertTrue("Expected nonempty raw frame stats",
+            Regex("Total frames rendered:\\s*[1-9]\\d*").containsMatchIn(stats))
+        val after = requireNotNull(StagedCleanupGlassProbe.current).backdrop.layerDrawCount
+        if (mustResume) assertTrue("Stable sample must be redrawn after scrolling", after > before)
+        else assertEquals(before, after)
+        report.appendText("$lane draw_count=$before->$after scroll_fallback=true stable_resample=$mustResume\n")
+    }
+
+    private fun compareGlassEvidence(on: Bitmap, off: Bitmap, band: Rect, supported: Boolean, report: File) {
+        assertEquals(off.width, on.width)
+        assertEquals(off.height, on.height)
+        val systemChrome = (ctx.resources.displayMetrics.density * 38).toInt()
+        val onRow = IntArray(on.width)
+        val offRow = IntArray(off.width)
+        var inside = 0
+        var outside = 0
+        var insideCompared = 0
+        var outsideCompared = 0
+        var red = 0L
+        var blue = 0L
+        val left = band.left.toInt()
+        val top = band.top.toInt()
+        val right = band.right.toInt()
+        val bottom = band.bottom.toInt()
+        for (y in systemChrome until on.height - systemChrome) {
+            on.getPixels(onRow, 0, on.width, 0, y, on.width, 1)
+            off.getPixels(offRow, 0, off.width, 0, y, off.width, 1)
+            for (x in 0 until on.width) {
+                if (x in left until right && y in top until bottom) {
+                    insideCompared++
+                    if (onRow[x] != offRow[x]) inside++
+                    red += android.graphics.Color.red(onRow[x])
+                    blue += android.graphics.Color.blue(onRow[x])
+                } else {
+                    outsideCompared++
+                    if (onRow[x] != offRow[x]) outside++
+                }
+            }
+        }
+        report.appendText("bounds=$left,$top,$right,$bottom inside=$inside/$insideCompared outside=$outside/$outsideCompared\n")
+        report.appendText("rgb_mean_red=" + red / insideCompared + " rgb_mean_blue=" + blue / insideCompared + "\n")
+        assertEquals("Page content outside the sampled band changed", 0, outside)
+        if (supported) assertTrue("No thumbnail signal in the sampled band", inside > insideCompared / 4)
+        else assertEquals("Pre-35 fallback changed the action tray", 0, inside)
+    }
+
 
     // ==================== 用例 ====================
 

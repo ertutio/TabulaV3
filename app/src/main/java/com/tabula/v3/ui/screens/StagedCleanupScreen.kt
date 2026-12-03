@@ -66,9 +66,11 @@ import com.tabula.v3.data.cleanup.StagedCleanupSource
 import com.tabula.v3.data.cleanup.cleanupIdentityKey
 import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.di.CoilSetup
+import com.tabula.v3.ui.components.LocalLiquidGlassEnabled
 import com.tabula.v3.ui.components.SubPageHeader
 import com.tabula.v3.ui.screens.StagedCleanupViewportProbe.register
 import com.tabula.v3.ui.theme.LocalIsDarkTheme
+import com.tabula.v3.ui.theme.TabulaColors
 import com.tabula.v3.ui.util.HapticFeedback
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -386,213 +388,233 @@ fun StagedCleanupCandidateContent(
                 }
                 page
             } else null
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .then(if (BuildConfig.DEBUG) {
-                        Modifier.testTag(STAGED_CLEANUP_VIEWPORT_TEST_TAG)
-                            .semantics { testTagsAsResourceId = true }
-                    } else Modifier),
-                contentPadding = PaddingValues(bottom = 12.dp)
-            ) {
-                val input = probe?.let { mutableListOf<StagedCleanupViewportProbe.Slot>() }
-                if (selection.oldGroups.isNotEmpty()) {
-                    input?.register("old_header")
-                    item(key = "old_header") {
-                        StagedCleanupSectionHeader(
-                            title = "超过 ${StagedCleanupRules.DEFAULT_RETENTION_DAYS} 天（建议清理）",
-                            trailing = "${selection.oldImages.size} 张",
-                            textColor = textColor,
-                            secondaryTextColor = secondaryTextColor
-                        )
-                    }
-                    selection.oldGroups.forEach { group ->
-                        val key = "old_day_${group.dayStartMillis}"
-                        input?.register(key, group.images)
-                        item(key = key) {
-                            StagedCleanupDaySection(
-                                group = group,
-                                selectedIdentityKeys = selectedIdentityKeys,
-                                imageLoader = imageLoader,
-                                cardColor = cardColor,
-                                textColor = textColor,
-                                secondaryTextColor = secondaryTextColor,
-                                accentColor = accentColor,
-                                onToggleImage = onToggleImage,
-                                onToggleGroup = onToggleGroup
-                            )
-                        }
-                    }
-                }
-
-                if (selection.recentGroups.isNotEmpty()) {
-                    input?.register("recent_header")
-                    item(key = "recent_header") {
-                        StagedCleanupSectionHeader(
-                            title = "最近 ${StagedCleanupRules.DEFAULT_RETENTION_DAYS} 天",
-                            trailing = "${selection.recentGroups.sumOf { it.images.size }} 张",
-                            textColor = textColor,
-                            secondaryTextColor = secondaryTextColor
-                        )
-                    }
-                    selection.recentGroups.forEach { group ->
-                        val key = "recent_day_${group.dayStartMillis}"
-                        input?.register(key, group.images)
-                        item(key = key) {
-                            StagedCleanupDaySection(
-                                group = group,
-                                selectedIdentityKeys = selectedIdentityKeys,
-                                imageLoader = imageLoader,
-                                cardColor = cardColor,
-                                textColor = textColor,
-                                secondaryTextColor = secondaryTextColor,
-                                accentColor = accentColor,
-                                onToggleImage = onToggleImage,
-                                onToggleGroup = onToggleGroup
-                            )
-                        }
-                    }
-                }
-
-                if (selection.unknownTimeImages.isNotEmpty()) {
-                    input?.register("unknown_header")
-                    item(key = "unknown_header") {
-                        StagedCleanupSectionHeader(
-                            title = "存入时间未知",
-                            trailing = "${selection.unknownTimeImages.size} 张 · 请手动确认",
-                            textColor = textColor,
-                            secondaryTextColor = secondaryTextColor
-                        )
-                    }
-                    input?.register("unknown_row", selection.unknownTimeImages)
-                    item(key = "unknown_row") {
-                        Text(
-                            text = "这些照片相册没有记录存入时间，因此无法判断新旧。" +
-                                "默认不勾选，需要你逐张看一眼再决定。",
-                            color = secondaryTextColor,
-                            fontSize = 12.sp,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-                        )
-                        StagedCleanupDaySection(
-                            group = StagedCleanupDayGroup(0L, selection.unknownTimeImages),
-                            selectedIdentityKeys = selectedIdentityKeys,
-                            imageLoader = imageLoader,
-                            cardColor = cardColor,
-                            textColor = textColor,
-                            secondaryTextColor = secondaryTextColor,
-                            accentColor = accentColor,
-                            onToggleImage = onToggleImage,
-                            onToggleGroup = onToggleGroup,
-                            showDateInHeader = false
-                        )
-                    }
-                }
-                if (input != null) probe.registerInput(input)
-            }
-
-            // ========== 底部操作条 ==========
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(cardColor)
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    TextButton(onClick = {
-                        HapticFeedback.lightTap(context)
-                        if (selectedIdentityKeys.isEmpty()) onSelectAllOld() else onClearSelection()
-                    }) {
-                        Text(
-                            text = if (selectedIdentityKeys.isEmpty()) {
-                                "全选超过 ${StagedCleanupRules.DEFAULT_RETENTION_DAYS} 天的"
-                            } else {
-                                "取消全选"
-                            },
-                            color = accentColor,
-                            fontSize = 13.sp
-                        )
-                    }
-                    TextButton(
-                        onClick = {
-                            HapticFeedback.lightTap(context)
-                            onSkip()
-                        },
-                        enabled = !isSaving
+            val glass = rememberStagedCleanupGlass(LocalLiquidGlassEnabled.current)
+            StagedCleanupGlassListAndTray(
+                glass = glass,
+                listState = listState,
+                contentKey = selection,
+                selectedKeys = selectedIdentityKeys,
+                backgroundColor = backgroundColor,
+                trayColor = cardColor,
+                list = { edgePadding ->
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .background(backgroundColor)
+                            .then(if (BuildConfig.DEBUG) {
+                                Modifier.testTag(STAGED_CLEANUP_VIEWPORT_TEST_TAG)
+                                    .semantics { testTagsAsResourceId = true }
+                            } else Modifier),
+                        contentPadding = PaddingValues(bottom = 12.dp + edgePadding)
                     ) {
-                        Text("这次先不看", color = secondaryTextColor, fontSize = 13.sp)
-                    }
-                }
+                        val input = probe?.let { mutableListOf<StagedCleanupViewportProbe.Slot>() }
+                        if (selection.oldGroups.isNotEmpty()) {
+                            input?.register("old_header")
+                            item(key = "old_header") {
+                                StagedCleanupSectionHeader(
+                                    title = "超过 ${StagedCleanupRules.DEFAULT_RETENTION_DAYS} 天（建议清理）",
+                                    trailing = "${selection.oldImages.size} 张",
+                                    textColor = textColor,
+                                    secondaryTextColor = secondaryTextColor
+                                )
+                            }
+                            selection.oldGroups.forEach { group ->
+                                val key = "old_day_${group.dayStartMillis}"
+                                input?.register(key, group.images)
+                                item(key = key) {
+                                    StagedCleanupDaySection(
+                                        group = group,
+                                        selectedIdentityKeys = selectedIdentityKeys,
+                                        imageLoader = imageLoader,
+                                        cardColor = cardColor,
+                                        textColor = textColor,
+                                        secondaryTextColor = secondaryTextColor,
+                                        accentColor = accentColor,
+                                        onToggleImage = onToggleImage,
+                                        onToggleGroup = onToggleGroup,
+                                        glass = glass
+                                    )
+                                }
+                            }
+                        }
 
-                // 「长期保留」与「这次先不看」是同一条底栏上的两个不同承诺：
-                // 跳过只是这次不显示（重启后照片回来），保留是以后都别再提
-                // （写入偏好，跨重启生效，且只影响暂存清理范围）。
-                if (selectedIdentityKeys.isNotEmpty()) {
-                    TextButton(
-                        onClick = {
-                            HapticFeedback.lightTap(context)
-                            onRetainSelected()
-                        },
-                        enabled = !isSaving,
-                        modifier = Modifier.fillMaxWidth()
+                        if (selection.recentGroups.isNotEmpty()) {
+                            input?.register("recent_header")
+                            item(key = "recent_header") {
+                                StagedCleanupSectionHeader(
+                                    title = "最近 ${StagedCleanupRules.DEFAULT_RETENTION_DAYS} 天",
+                                    trailing = "${selection.recentGroups.sumOf { it.images.size }} 张",
+                                    textColor = textColor,
+                                    secondaryTextColor = secondaryTextColor
+                                )
+                            }
+                            selection.recentGroups.forEach { group ->
+                                val key = "recent_day_${group.dayStartMillis}"
+                                input?.register(key, group.images)
+                                item(key = key) {
+                                    StagedCleanupDaySection(
+                                        group = group,
+                                        selectedIdentityKeys = selectedIdentityKeys,
+                                        imageLoader = imageLoader,
+                                        cardColor = cardColor,
+                                        textColor = textColor,
+                                        secondaryTextColor = secondaryTextColor,
+                                        accentColor = accentColor,
+                                        onToggleImage = onToggleImage,
+                                        onToggleGroup = onToggleGroup,
+                                        glass = glass
+                                    )
+                                }
+                            }
+                        }
+
+                        if (selection.unknownTimeImages.isNotEmpty()) {
+                            input?.register("unknown_header")
+                            item(key = "unknown_header") {
+                                StagedCleanupSectionHeader(
+                                    title = "存入时间未知",
+                                    trailing = "${selection.unknownTimeImages.size} 张 · 请手动确认",
+                                    textColor = textColor,
+                                    secondaryTextColor = secondaryTextColor
+                                )
+                            }
+                            input?.register("unknown_row", selection.unknownTimeImages)
+                            item(key = "unknown_row") {
+                                Text(
+                                    text = "这些照片相册没有记录存入时间，因此无法判断新旧。" +
+                                        "默认不勾选，需要你逐张看一眼再决定。",
+                                    color = secondaryTextColor,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                                )
+                                StagedCleanupDaySection(
+                                    group = StagedCleanupDayGroup(0L, selection.unknownTimeImages),
+                                    selectedIdentityKeys = selectedIdentityKeys,
+                                    imageLoader = imageLoader,
+                                    cardColor = cardColor,
+                                    textColor = textColor,
+                                    secondaryTextColor = secondaryTextColor,
+                                    accentColor = accentColor,
+                                    onToggleImage = onToggleImage,
+                                    onToggleGroup = onToggleGroup,
+                                    showDateInHeader = false,
+                                    glass = glass
+                                )
+                            }
+                        }
+                        if (input != null) probe.registerInput(input)
+                    }
+
+                },
+                tray = { edgePadding, observePosition ->
+                    Column(
+                        modifier = observePosition
+                            .fillMaxWidth()
+                            .background(cardColor)
+                            .navigationBarsPadding()
+                            .padding(start = 16.dp, end = 16.dp, top = 12.dp - edgePadding, bottom = 12.dp)
                     ) {
-                        Text(
-                            text = "长期保留这 ${selectedIdentityKeys.size} 张（以后不再提示）",
-                            color = secondaryTextColor,
-                            fontSize = 12.sp
-                        )
-                    }
-                }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(onClick = {
+                                HapticFeedback.lightTap(context)
+                                if (selectedIdentityKeys.isEmpty()) onSelectAllOld() else onClearSelection()
+                            }) {
+                                Text(
+                                    text = if (selectedIdentityKeys.isEmpty()) {
+                                        "全选超过 ${StagedCleanupRules.DEFAULT_RETENTION_DAYS} 天的"
+                                    } else {
+                                        "取消全选"
+                                    },
+                                    color = accentColor,
+                                    fontSize = 13.sp
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    HapticFeedback.lightTap(context)
+                                    onSkip()
+                                },
+                                enabled = !isSaving
+                            ) {
+                                Text("这次先不看", color = secondaryTextColor, fontSize = 13.sp)
+                            }
+                        }
 
-                Button(
-                    onClick = {
-                        HapticFeedback.mediumTap(context)
-                        onConfirm()
-                    },
-                    enabled = selectedIdentityKeys.isNotEmpty() && !isSaving,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (isDarkTheme) Color(0xFFFFC078) else Color(0xFF99520D),
-                        contentColor = if (isDarkTheme) Color(0xFF271605) else Color.White
-                    ),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 50.dp)
-                ) {
-                    if (isSaving) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(20.dp),
-                            color = LocalContentColor.current,
-                            strokeWidth = 2.dp
-                        )
-                    } else {
-                        Text(
-                            text = if (selectedIdentityKeys.isEmpty()) {
-                                "选择要移入回收站的照片"
-                            } else {
-                                "移入回收站（${selectedIdentityKeys.size} 张）"
+                        // 「长期保留」与「这次先不看」是同一条底栏上的两个不同承诺：
+                        // 跳过只是这次不显示（重启后照片回来），保留是以后都别再提
+                        // （写入偏好，跨重启生效，且只影响暂存清理范围）。
+                        if (selectedIdentityKeys.isNotEmpty()) {
+                            TextButton(
+                                onClick = {
+                                    HapticFeedback.lightTap(context)
+                                    onRetainSelected()
+                                },
+                                enabled = !isSaving,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "长期保留这 ${selectedIdentityKeys.size} 张（以后不再提示）",
+                                    color = secondaryTextColor,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+
+                        // Keep the ordinary tray palette when the app-wide glass theme changes onSurface.
+                        val disabledSubmitColor = if (isDarkTheme) Color.White else TabulaColors.CatBlack
+                        Button(
+                            onClick = {
+                                HapticFeedback.mediumTap(context)
+                                onConfirm()
                             },
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold
+                            enabled = selectedIdentityKeys.isNotEmpty() && !isSaving,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (isDarkTheme) Color(0xFFFFC078) else Color(0xFF99520D),
+                                contentColor = if (isDarkTheme) Color(0xFF271605) else Color.White,
+                                disabledContainerColor = disabledSubmitColor.copy(alpha = 0.12f),
+                                disabledContentColor = disabledSubmitColor.copy(alpha = 0.38f)
+                            ),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 50.dp)
+                        ) {
+                            if (isSaving) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    color = LocalContentColor.current,
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Text(
+                                    text = if (selectedIdentityKeys.isEmpty()) {
+                                        "选择要移入回收站的照片"
+                                    } else {
+                                        "移入回收站（${selectedIdentityKeys.size} 张）"
+                                    },
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = "移入回收站后可在回收站恢复，不会立刻删除文件。",
+                            color = secondaryTextColor,
+                            fontSize = 11.sp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp)
                         )
                     }
                 }
-
-                Text(
-                    text = "移入回收站后可在回收站恢复，不会立刻删除文件。",
-                    color = secondaryTextColor,
-                    fontSize = 11.sp,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 6.dp)
-                )
-            }
+            )
         }
     }
 }
@@ -646,7 +668,8 @@ private fun StagedCleanupDaySection(
     accentColor: Color,
     onToggleImage: (ImageFile) -> Unit,
     onToggleGroup: (List<ImageFile>, Boolean) -> Unit,
-    showDateInHeader: Boolean = true
+    showDateInHeader: Boolean = true,
+    glass: StagedCleanupGlassThumbnails? = null
 ) {
     val context = LocalContext.current
     val allSelected = group.images.isNotEmpty() &&
@@ -691,6 +714,7 @@ private fun StagedCleanupDaySection(
                 rowImages.forEach { image ->
                     val identityKey = cleanupIdentityKey(image)
                     val isSelected = identityKey in selectedIdentityKeys
+                    val glassThumbnail = rememberStagedCleanupGlassThumbnail(glass, identityKey, image.uri)
                     val thumbnailLoaded = if (BuildConfig.DEBUG) {
                         remember(identityKey, image.uri) { mutableStateOf(false) }
                     } else null
@@ -714,26 +738,33 @@ private fun StagedCleanupDaySection(
                         AsyncImage(
                             model = ImageRequest.Builder(context)
                                 .data(image.uri)
-                                .crossfade(100)
+                                .crossfade(STAGED_CLEANUP_THUMBNAIL_CROSSFADE_MS)
                                 .build(),
                             contentDescription = image.displayName,
                             imageLoader = imageLoader,
                             contentScale = ContentScale.Crop,
                             onLoading = {
+                                glassThumbnail?.decodedImage = null
                                 thumbnailLoaded?.value = false
                                 thumbnailDrawn?.value = false
                             },
-                            onSuccess = { thumbnailLoaded?.value = true },
+                            onSuccess = {
+                                glassThumbnail?.setDrawable(it.result.drawable)
+                                thumbnailLoaded?.value = true
+                            },
                             onError = {
+                                glassThumbnail?.decodedImage = null
                                 thumbnailLoaded?.value = false
                                 thumbnailDrawn?.value = false
                             },
-                            modifier = Modifier.fillMaxSize().then(if (BuildConfig.DEBUG) {
-                                Modifier.drawWithContent {
-                                    drawContent()
-                                    if (thumbnailLoaded?.value == true) thumbnailDrawn?.value = true
-                                }
-                            } else Modifier)
+                            modifier = Modifier.fillMaxSize()
+                                .stagedCleanupGlassThumbnailPosition(glassThumbnail)
+                                .then(if (BuildConfig.DEBUG) {
+                                    Modifier.drawWithContent {
+                                        drawContent()
+                                        if (thumbnailLoaded?.value == true) thumbnailDrawn?.value = true
+                                    }
+                                } else Modifier)
                         )
                         if (isSelected) {
                             Box(
