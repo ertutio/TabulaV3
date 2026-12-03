@@ -323,12 +323,10 @@ class ArchiveSheetRealDeckDeviceTest {
                         check(targetWindow(sheetTitle) == null) { "prior archive sheet still visible" }
                         window = openSheet("$label-$round")
                     }
-                    val before = visibleRows(
-                        requireNotNull(targetWindow(sheetTitle, window.window.id)).root
-                    ).sortedBy { bounds(it.second).centerY() }
-                    check(before.size >= 4) { "too few real fixture rows to swipe inside the list" }
+                    val roundWindow = waitForScrollWindow(label, round, window.window.id)
+                    val before = roundWindow.rows
                     val first = before.first()
-                    val list = requireNotNull(scrollableList(window.root)) { "archive list did not expose a scrollable node" }
+                    val list = roundWindow.scrollable
                     val listBounds = bounds(list)
                     val from = bounds(before[before.lastIndex - 1].second).centerY()
                     // Scroll toward the end without pulling the bottom sheet down at list start.
@@ -486,6 +484,33 @@ class ArchiveSheetRealDeckDeviceTest {
         check(visibleRows(sheet.root).size >= 3) { "archive window did not have fixture list rows" }
         record("$stage Deck=${deck.window.id} sheet=${sheet.window.id} owner=${sheet.root.packageName} title=$sheetTitle rows=${visibleRows(sheet.root).map { it.first }}")
         return sheet
+    }
+
+    private data class ScrollWindow(
+        val rows: List<Pair<Int, AccessibilityNodeInfo>>,
+        val scrollable: AccessibilityNodeInfo
+    )
+
+    private fun waitForScrollWindow(label: String, round: Int, windowId: Int): ScrollWindow {
+        val end = SystemClock.uptimeMillis() + 6_000
+        var observation = "no fresh root"
+        do {
+            val current = targetWindow(sheetTitle, windowId)
+            if (current != null) {
+                val rows = visibleRows(current.root).sortedBy { bounds(it.second).centerY() }
+                val list = scrollableList(current.root)
+                if (rows.size >= 4 && list != null) return ScrollWindow(rows, list)
+                observation = "rows=${rows.size} scrollable=${list != null}"
+            }
+            SystemClock.sleep(100)
+        } while (SystemClock.uptimeMillis() < end)
+        val windows = automation.windows.joinToString { window ->
+            "id=${window.id} type=${window.type} active=${window.isActive} focused=${window.isFocused}"
+        }
+        val failure = "$label round=${round + 1} window=$windowId timeout ($observation) windows=[$windows]"
+        record(failure)
+        automation.takeScreenshot()?.let { save(it, "$label-round-${round + 1}-window-timeout") }
+        error(failure)
     }
 
     private fun targetWindow(title: String, windowId: Int? = null): AppWindow? {
