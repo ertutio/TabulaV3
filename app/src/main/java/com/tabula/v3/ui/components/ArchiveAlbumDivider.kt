@@ -38,25 +38,19 @@ import com.tabula.v3.ui.components.liquidglass.liquidGlassBackdropPosition
 import com.tabula.v3.ui.components.liquidglass.rememberLiquidGlassBackdropSampling
 import com.tabula.v3.ui.components.liquidglass.drawPhotoBackdrop
 import com.tabula.v3.ui.components.liquidglass.rememberLiquidGlassBackdropState
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
 @Composable
-internal fun ArchiveAlbumDivider(color: Color, photo: ArchiveDeckPhoto?, isScrolling: () -> Boolean) {
-    if (photo == null || Build.VERSION.SDK_INT < 35) {
+internal fun ArchiveAlbumDivider(
+    color: Color,
+    photo: ArchiveDeckPhoto?,
+    decoded: Bitmap?,
+    isScrolling: () -> Boolean
+) {
+    if (photo == null || decoded == null || Build.VERSION.SDK_INT < 35) {
         HorizontalDivider(color = color, thickness = 0.5.dp, modifier = Modifier.padding(start = 80.dp))
         return
     }
 
-    // Only copy the current, already-decoded 720px Deck bitmap, while the sheet is open.
-    val bitmap by produceState<Pair<Bitmap, Bitmap?>?>(null, photo.bitmap) {
-        value = null
-        value = photo.bitmap to withContext(Dispatchers.Default) {
-            if (photo.bitmap.config == Bitmap.Config.HARDWARE) {
-                runCatching { photo.bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
-            } else photo.bitmap
-        }
-    }
     val state = rememberLiquidGlassBackdropState()
     val view = LocalView.current
     var glassBounds by remember { mutableStateOf<IntRect?>(null) }
@@ -90,9 +84,8 @@ internal fun ArchiveAlbumDivider(color: Color, photo: ArchiveDeckPhoto?, isScrol
             }
         }
     }
-    val decoded = bitmap?.takeIf { it.first === photo.bitmap }?.second
     val draw = remember(decoded, photo.bitmap) {
-        decoded?.takeIf { !it.isRecycled && it.width == photo.bitmap.width && it.height == photo.bitmap.height }?.let { image ->
+        decoded.takeIf { !it.isRecycled && it.width == photo.bitmap.width && it.height == photo.bitmap.height }?.let { image ->
             val background: DrawScope.() -> Unit = {
                 val scale = ContentScale.Crop.computeScaleFactor(
                     androidx.compose.ui.geometry.Size(image.width.toFloat(), image.height.toFloat()), size

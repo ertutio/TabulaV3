@@ -112,7 +112,10 @@ class ArchiveSheetRealDeckDeviceTest {
                     screenshot("dark-on", window)
                     val firstPatch = if (observeNativeList) readPatch("dark-first", reference) else null
                     reference.recycle()
-                    if (firstPatch != null) check(firstPatch.isWarm() == first)
+                    if (firstPatch != null) {
+                        check(firstPatch.isWarm() == first)
+                        verifyBitmapReuse("dark-first")
+                    }
                     else check(readBackdrop()?.sampled != true)
                     shell("input keyevent KEYCODE_BACK")
                     val deck = waitForWindow("switch Deck photo", deckHint)
@@ -131,6 +134,7 @@ class ArchiveSheetRealDeckDeviceTest {
                     if (firstPatch != null) {
                         val secondPatch = readPatch("dark-second", newReference)
                         check(secondPatch.bounds == firstPatch.bounds && secondPatch.isWarm() == second)
+                        verifyBitmapReuse("dark-second")
                     } else check(readBackdrop()?.sampled != true)
                     newReference.recycle()
                     val album = visibleRows(window.root).minBy { it.first }
@@ -214,6 +218,19 @@ class ArchiveSheetRealDeckDeviceTest {
         return reading
     }
 
+    private fun verifyBitmapReuse(label: String) {
+        var preparation: ArchiveSheetListProbe.BitmapPreparation? = null
+        instrumentation.runOnMainSync {
+            preparation = ArchiveSheetListProbe.active?.bitmapPreparation?.invoke()
+        }
+        val state = requireNotNull(preparation) { "$label: no modal bitmap preparation" }
+        record("$label bitmap preparation=$state")
+        val expectedCopies = if (state.config == Bitmap.Config.HARDWARE) 1 else 0
+        check(state.ready && state.attempts == 1 && state.hardwareCopies == expectedCopies) {
+            "$label: expected one preparation ($expectedCopies hardware copies); got $state"
+        }
+    }
+
     private fun readPatch(label: String, deck: Bitmap? = null): Patch {
         val until = SystemClock.uptimeMillis() + 8_000
         var reading = readBackdrop()
@@ -267,7 +284,10 @@ class ArchiveSheetRealDeckDeviceTest {
             var measuredModal: NativeArchiveList? = null
             val pixels = screenshot(label, window)
             val initialPatch = if (enabled && observeNativeList) {
-                readPatch("warm-light").also { check(it.isWarm()) }
+                readPatch("warm-light").also {
+                    check(it.isWarm())
+                    verifyBitmapReuse("warm-light")
+                }
             } else {
                 check(readBackdrop()?.sampled != true)
                 null
@@ -276,13 +296,15 @@ class ArchiveSheetRealDeckDeviceTest {
             shell("dumpsys gfxinfo ${context.packageName} reset")
             try {
                 repeat(rounds) { round ->
-                    if (round != 0) {
+                    if (round != 0 && !observeNativeList) {
                         shell("input keyevent KEYCODE_BACK")
                         waitForWindow("$label-$round Deck", deckHint)
                         check(targetWindow(sheetTitle) == null) { "prior archive sheet still visible" }
                         window = openSheet("$label-$round")
                     }
-                    val before = visibleRows(window.root).sortedBy { bounds(it.second).centerY() }
+                    val before = visibleRows(
+                        requireNotNull(targetWindow(sheetTitle, window.window.id)).root
+                    ).sortedBy { bounds(it.second).centerY() }
                     check(before.size >= 4) { "too few real fixture rows to swipe inside the list" }
                     val first = before.first()
                     val list = requireNotNull(scrollableList(window.root)) { "archive list did not expose a scrollable node" }
@@ -301,7 +323,8 @@ class ArchiveSheetRealDeckDeviceTest {
                         }) { "archive list did not bind to focused modal ${window.window.id}" }
                     } else null
                     if (nativeBefore != null) record("$label round=$round native before=${nativeBefore.describe()}")
-                    touchSwipe(x, from, to) {
+                    val forward = !observeNativeList || round % 2 == 0
+                    touchSwipe(x, if (forward) from else to, if (forward) to else from) {
                         if (initialPatch != null) {
                             check(readBackdrop()?.sampled != true) {
                                 "photo sample remained active during a moving album list"
@@ -322,8 +345,14 @@ class ArchiveSheetRealDeckDeviceTest {
                     }
                     val advancedTo = if (nativeBefore != null) {
                         val moved = awaitNativeList("after physical swipe in window ${window.window.id}") {
-                            it.sameModal(nativeBefore) && it.snapshot.firstIndex > nativeBefore.snapshot.firstIndex &&
-                                (it.firstAlbum() ?: 0) > first.first
+                            val changed = if (forward) {
+                                it.snapshot.firstIndex > nativeBefore.snapshot.firstIndex &&
+                                    (it.firstAlbum() ?: 0) > first.first
+                            } else {
+                                it.snapshot.firstIndex < nativeBefore.snapshot.firstIndex &&
+                                    (it.firstAlbum() ?: 0) < first.first
+                            }
+                            it.sameModal(nativeBefore) && changed
                         }
                         measuredModal = moved
                         record("$label round=$round native after=${moved?.describe()}")
@@ -338,6 +367,10 @@ class ArchiveSheetRealDeckDeviceTest {
                         error("$label round $round no verified album advance after physical scroll from ${first.first}")
                     }
                     File(out, "scrolls.txt").appendText("$label round=$round before=${first.first} after=$advancedTo\n")
+                    if (initialPatch != null) {
+                        check(readPatch("warm-stopped-${round + 1}").isWarm())
+                        verifyBitmapReuse("warm-stopped-${round + 1}")
+                    }
                 }
             } finally {
                 val frames = File(out, "$label-framestats.txt")

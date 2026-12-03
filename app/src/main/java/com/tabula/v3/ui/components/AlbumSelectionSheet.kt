@@ -1,6 +1,7 @@
 package com.tabula.v3.ui.components
 
 import android.graphics.Bitmap
+import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -29,10 +30,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,6 +63,8 @@ import com.tabula.v3.ui.util.gridThumbnailCacheKey
 
 import com.tabula.v3.ui.theme.LocalIsDarkTheme
 import com.tabula.v3.ui.util.HapticFeedback
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * 图集选择弹层
@@ -128,6 +133,26 @@ fun AlbumSelectionSheet(
             )
         }
     ) {
+        // The selected divider changes as lazy rows come and go. Own the copy here so
+        // it follows the current decoded bitmap, independently of those divider rows.
+        val bitmap = deckPhoto?.bitmap?.takeIf { glassEnabled && Build.VERSION.SDK_INT >= 35 }
+        var prepared by remember { mutableStateOf<Pair<Bitmap, Bitmap?>?>(null) }
+        var attempts by remember { mutableStateOf(0) }
+        var hardwareCopies by remember { mutableStateOf(0) }
+        LaunchedEffect(bitmap) {
+            if (bitmap == null || prepared?.first === bitmap) return@LaunchedEffect
+            val needsCopy = bitmap.config == Bitmap.Config.HARDWARE
+            attempts += 1
+            if (needsCopy) hardwareCopies += 1
+            val decoded = if (needsCopy) withContext(Dispatchers.Default) {
+                runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+            } else bitmap
+            prepared = bitmap to decoded
+        }
+        val decoded = prepared?.takeIf { it.first === bitmap }?.second
+        val preparation by rememberUpdatedState(
+            ArchiveSheetListProbe.BitmapPreparation(attempts, hardwareCopies, bitmap?.config, decoded != null)
+        )
         val sheetContent: @Composable () -> Unit = {
             Column(
                 modifier = Modifier
@@ -149,7 +174,7 @@ fun AlbumSelectionSheet(
                 if (BuildConfig.DEBUG && ArchiveSheetListProbe.enabled) {
                     val modalView = LocalView.current
                     DisposableEffect(modalView, listState) {
-                        val sheet = ArchiveSheetListProbe.Sheet(modalView, listState)
+                        val sheet = ArchiveSheetListProbe.Sheet(modalView, listState) { preparation }
                         ArchiveSheetListProbe.active = sheet
                         onDispose {
                             if (ArchiveSheetListProbe.active === sheet) ArchiveSheetListProbe.active = null
@@ -237,7 +262,8 @@ fun AlbumSelectionSheet(
                         if (album != albums.lastOrNull()) {
                             ArchiveAlbumDivider(
                                 color = dividerColor,
-                                photo = deckPhoto.takeIf { glassEnabled && album.id == sampledDivider },
+                                photo = deckPhoto.takeIf { album.id == sampledDivider },
+                                decoded = decoded,
                                 isScrolling = { listState.isScrollInProgress }
                             )
                         }
