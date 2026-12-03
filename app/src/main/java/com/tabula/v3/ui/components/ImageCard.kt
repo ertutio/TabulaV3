@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -20,11 +21,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
@@ -38,6 +41,7 @@ import com.tabula.v3.di.CoilSetup
 import com.tabula.v3.di.cardMemoryCacheKey
 import com.tabula.v3.ui.components.liquidglass.rememberLiquidGlassBackdropState
 import com.tabula.v3.ui.components.liquidglass.toIntRect
+import kotlinx.coroutines.delay
 
 /**
  * 图片卡片组件
@@ -67,10 +71,12 @@ fun ImageCard(
     contentScaleMode: ContentScale = ContentScale.Crop,
     isCurrentDeckCard: Boolean = false,
     isDeckCardSettled: Boolean = false,
-    onPhotoDecoded: ((ImageFile, Bitmap?) -> Unit)? = null
+    onPhotoDecoded: ((ImageFile, Bitmap?) -> Unit)? = null,
+    archivePhotoState: ArchiveDeckPhotoState? = null
 ) {
     val context = LocalContext.current
     val imageLoader = CoilSetup.getImageLoader(context)
+    val view = LocalView.current
     val shape = RoundedCornerShape(cornerRadius)
     
     // 性能优化：使用 720px 尺寸以加快解码速度
@@ -113,7 +119,7 @@ fun ImageCard(
     val currentCacheKey by rememberUpdatedState(cacheKey)
     val currentImageFile by rememberUpdatedState(imageFile)
     val currentPhotoDecoded by rememberUpdatedState(onPhotoDecoded)
-    val observePhotoDecode = isCurrentDeckCard || onPhotoDecoded != null
+    val observePhotoDecode = isCurrentDeckCard || onPhotoDecoded != null || archivePhotoState != null
     var decodedBitmap by remember(cacheKey) { mutableStateOf<Bitmap?>(null) }
     var imageWindow by remember(cacheKey) { mutableStateOf<IntRect?>(null) }
     var badgeWindow by remember(cacheKey) { mutableStateOf<IntRect?>(null) }
@@ -124,8 +130,28 @@ fun ImageCard(
 
     fun recordPhotoDecode(bitmap: Bitmap?) {
         if (cacheKey != currentCacheKey) return
-        if (isCurrentDeckCard) decodedBitmap = bitmap
+        if (isCurrentDeckCard || archivePhotoState != null) decodedBitmap = bitmap
         currentPhotoDecoded?.invoke(currentImageFile, bitmap)
+    }
+
+    var photoBounds by remember(cacheKey) { mutableStateOf<Rect?>(null) }
+    if (archivePhotoState != null) {
+        val photoOwner = remember(cacheKey) { Any() }
+        var displayed by remember(cacheKey) { mutableStateOf<Bitmap?>(null) }
+        DisposableEffect(archivePhotoState, photoOwner) {
+            onDispose { archivePhotoState.clear(photoOwner) }
+        }
+        LaunchedEffect(decodedBitmap) {
+            displayed = null
+            val loaded = decodedBitmap ?: return@LaunchedEffect
+            delay(CARD_IMAGE_CROSSFADE_MS.toLong())
+            displayed = loaded
+        }
+        SideEffect {
+            archivePhotoState.update(
+                photoOwner, cacheKey, displayed.takeIf { it === decodedBitmap }, photoBounds, isDeckCardSettled
+            )
+        }
     }
 
     if (observeBadge) {
@@ -176,8 +202,11 @@ fun ImageCard(
             imageLoader = imageLoader,
             contentScale = contentScaleMode,
             modifier = Modifier.fillMaxSize().then(
-                if (useLiveBadgeBackdrop || observeBadge) {
-                    Modifier.onGloballyPositioned { imageWindow = it.boundsInWindow().toIntRect() }
+                if (useLiveBadgeBackdrop || observeBadge || archivePhotoState != null) {
+                    Modifier.onGloballyPositioned {
+                        if (useLiveBadgeBackdrop || observeBadge) imageWindow = it.boundsInWindow().toIntRect()
+                        if (archivePhotoState != null) photoBounds = fullyVisibleBoundsOnScreen(it, view)
+                    }
                 } else Modifier
             ),
             onLoading = if (observePhotoDecode) ({ recordPhotoDecode(null) }) else null,
