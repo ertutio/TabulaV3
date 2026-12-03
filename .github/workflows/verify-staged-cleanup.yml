@@ -2,7 +2,7 @@ name: Verify staged cleanup on emulator
 
 on:
   push:
-    branches: [feature/staged-cleanup-2026-11-23, perf/staged-cleanup-source-summary]
+    branches: [feature/staged-cleanup-2026-11-23, perf/staged-cleanup-source-summary, feature/staged-cleanup-glass-live]
   workflow_dispatch:
 
 env:
@@ -40,7 +40,7 @@ jobs:
           bash tools/prefetch-robolectric-jar.sh
 
       - name: Unit regressions, app APK and instrumented APK
-        run: bash ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
+        run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Check out timing baseline
         if: github.ref == 'refs/heads/perf/staged-cleanup-source-summary'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -271,4 +271,96 @@ jobs:
         with:
           name: StagedCleanup-device-${{ matrix.profile }}
           path: device-results/
+          if-no-files-found: warn
+
+  glass-edge:
+    if: github.ref == 'refs/heads/feature/staged-cleanup-glass-live'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - api: 35
+            theme: light
+          - api: 35
+            theme: dark
+          - api: 31
+            theme: light
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: StagedCleanup-device-apks
+          path: device-apks/
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Prepare the paired evidence protocol
+        run: |
+          cat > "$RUNNER_TEMP/staged-cleanup-glass-edge.sh" <<'BASH'
+          set -euo pipefail
+          api="$1"
+          theme="$2"
+          app=com.tabula.v3.recyclebin.test
+          test_runner="$app.test/androidx.test.runner.AndroidJUnitRunner"
+          output=device-glass-edge
+          mkdir -p "$output"
+          adb install -r device-apks/app-debug.apk
+          adb install -r device-apks/app-debug-androidTest.apk
+          adb shell getprop ro.build.fingerprint > "$output/build-fingerprint.txt"
+          adb shell wm size > "$output/display.txt"
+          adb shell wm density >> "$output/display.txt"
+          sha256sum device-apks/*.apk > "$output/apk-sha256.txt"
+          printf '%s\n' "$GITHUB_SHA" > "$output/commit.txt"
+          fixtures=(A)
+          if [[ "$api" -ge 35 ]]; then fixtures+=(B); fi
+          for fixture in "${fixtures[@]}"; do
+            adb shell pm clear "$app"
+            result=0
+            timeout 360s adb shell am instrument -w -r \
+              -e class com.tabula.v3.StagedCleanupGlassEdgeDeviceTest \
+              -e stagedTheme "$theme" -e stagedFixture "$fixture" \
+              "$test_runner" > "$output/$fixture-instrumentation.txt" 2>&1 || result=$?
+            adb pull "/sdcard/Android/data/$app/files/staged-cleanup-glass/." "$output/" || true
+            cat "$output/$fixture-instrumentation.txt"
+            test "$result" -eq 0
+            grep -Fx 'OK (1 test)' "$output/$fixture-instrumentation.txt"
+            test -s "$output/$theme-$fixture-on.png"
+            test -s "$output/$theme-$fixture-off.png"
+            test -s "$output/$theme-$fixture-on-framestats.txt"
+            test -s "$output/$theme-$fixture-off-framestats.txt"
+          done
+          if [[ "$api" -ge 35 ]]; then
+            python3 - "$output" "$theme" <<'PY'
+          import pathlib, re, sys
+          root, theme = pathlib.Path(sys.argv[1]), sys.argv[2]
+          for fixture, direction in (("A", 1), ("B", -1)):
+              audit = (root / f"{theme}-{fixture}-audit.txt").read_text()
+              red, blue = map(int, re.search(r"rgb_mean_red=(\d+) rgb_mean_blue=(\d+)", audit).groups())
+              assert (red - blue) * direction >= 30, (fixture, red, blue)
+              print(f"fixture {fixture}: sampled band mean red={red} blue={blue}")
+          PY
+          fi
+          BASH
+      - name: Verify the real staged cleanup entry and collect paired evidence
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 3072M
+          disk-size: 8G
+          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
+          disable-animations: false
+          script: bash "$RUNNER_TEMP/staged-cleanup-glass-edge.sh" "${{ matrix.api }}" "${{ matrix.theme }}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: StagedCleanupGlassEdge-API-${{ matrix.api }}-${{ matrix.theme }}-${{ github.sha }}
+          path: device-glass-edge/
           if-no-files-found: warn
