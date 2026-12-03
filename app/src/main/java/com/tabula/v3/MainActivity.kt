@@ -187,6 +187,7 @@ import com.tabula.v3.data.intent.InvalidatableTextAssist
 import com.tabula.v3.data.intent.OpenCodeGoTextAssist
 import com.tabula.v3.data.intent.IntentBatch
 import com.tabula.v3.data.intent.IntentBatchAnalyzer
+import com.tabula.v3.data.intent.IntentOcrMemory
 import com.tabula.v3.data.intent.IntentBatchBuilder
 import com.tabula.v3.data.intent.IntentBatchProgress
 import com.tabula.v3.data.intent.IntentTesseractFactory
@@ -372,6 +373,7 @@ class MainActivity : ComponentActivity() {
     private var lastAccessLevel: MediaPermissionPolicy.MediaAccessLevel? = null
     private val intentBatchGeneration = java.util.concurrent.atomic.AtomicInteger()
     private val intentAnalysisMutex = Mutex()
+    private val intentOcrMemory = IntentOcrMemory()
     private val intentVerdictCache by lazy {
         val prefs = getSharedPreferences("tabula_intent_verdicts", MODE_PRIVATE)
         val benchmarkCapacity = if (BuildConfig.DEBUG) intentVerdictCapacityForBenchmark else null
@@ -385,6 +387,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         invalidateIntentGeneration()
+        intentOcrMemory.clear()
         super.onDestroy()
     }
     
@@ -475,6 +478,7 @@ class MainActivity : ComponentActivity() {
                         intentAnalysisMutex = intentAnalysisMutex,
                         activityLifecycle = lifecycle,
                         intentVerdictCache = intentVerdictCache,
+                        intentOcrMemory = intentOcrMemory,
                         isMediaSnapshotCurrent = { revision -> hasPermission && revision == mediaAccessRevision },
                         onThemeChange = { theme -> currentTheme = theme },
                         onRequestDeletePermission = { intentSender, callback ->
@@ -563,6 +567,7 @@ class MainActivity : ComponentActivity() {
         if (previous != null && (level != previous || foregroundRefresh)) {
             // Fence the worker before Compose observes the permission/snapshot change.
             invalidateIntentGeneration()
+            intentOcrMemory.clear()
             if (level != MediaPermissionPolicy.MediaAccessLevel.NONE) mediaAccessRevision++
         }
         hasPermission = level != MediaPermissionPolicy.MediaAccessLevel.NONE
@@ -610,6 +615,7 @@ private fun TabulaApp(
     intentAnalysisMutex: Mutex,
     activityLifecycle: Lifecycle,
     intentVerdictCache: IntentVerdictCache,
+    intentOcrMemory: IntentOcrMemory,
     isMediaSnapshotCurrent: (Int) -> Boolean,
     onThemeChange: (ThemeMode) -> Unit,
     onRequestDeletePermission: (android.content.IntentSender, (Boolean) -> Unit) -> Unit,
@@ -1301,7 +1307,7 @@ private fun TabulaApp(
         ) return
         // Capture the checked version before discarding the old batch.
         val selectionsToRecheck = if (recheckSelections) {
-            intentScan?.checked.orEmpty()
+            intentScan?.pendingSelections.orEmpty() + intentScan?.checked.orEmpty()
                 .filter { intentIdentityOf(it) in intentBatchSelectedKeys }
                 .associate { intentIdentityOf(it) to IntentSelectionSnapshot(it.image) }
         } else {
@@ -1423,6 +1429,7 @@ private fun TabulaApp(
                     context = context,
                     recognizer = IntentTesseractFactory.get(context),
                     cache = intentVerdictCache,
+                    ocrMemory = intentOcrMemory,
                     textAssist = assistant,
                     batchGeneration = { intentBatchGeneration.get() },
                     // 服务进缓存键：换服务后「证据不足」的那些图必须重新判，
@@ -1457,13 +1464,17 @@ private fun TabulaApp(
                             previouslyChecked = segmentStart.checked,
                             cacheReader = segmentStart.cacheReader,
                             publishAfterOcrAttempts = INTENT_FIRST_PUBLICATION_OCR_ATTEMPTS.takeIf { earlyPublication },
+                            publishLocalBeforeAssist = INTENT_FIRST_PUBLICATION_OCR_ATTEMPTS.takeIf { allowAssist },
                             onPartialResult = { partial, commit ->
                                 withContext(Dispatchers.Main.immediate) {
                                     commit {
-                                        intentBatchProgress = IntentBatchProgress.Checking(
-                                            partial.checkedCandidates.size, segmentStart.images.size
-                                        )
-                                        publish(partial, segmentStart, ocrBudget - partial.ocrAttemptCount)
+                                        if (!allowAssist) {
+                                            intentBatchProgress = IntentBatchProgress.Checking(
+                                                partial.checkedCandidates.size, segmentStart.images.size
+                                            )
+                                        }
+                                        publish(partial, segmentStart,
+                                            if (allowAssist) null else ocrBudget - partial.ocrAttemptCount)
                                     }
                                 }
                             },
@@ -1530,7 +1541,8 @@ private fun TabulaApp(
      * 与 [rebuildIntentBatch] 的区别是这次调用的全部意义：混用会让「新批次」
      * 悄悄继承上一批的授权，或让「用户刚打开」被系统立刻关掉。
      */
-    fun reanalyzeCurrentBatch() = runIntentBatchAnalysis(revokeAssist = false)
+    fun reanalyzeCurrentBatch() =
+        runIntentBatchAnalysis(revokeAssist = false, recheckSelections = true)
 
     /** 批次内容变了（提交 / 长期保留 / 范围变化 / 手动重来）：吊销授权后重建。 */
     fun rebuildIntentBatch(recheckSelections: Boolean = false, undoReceipt: Long? = null) =
@@ -3314,6 +3326,12 @@ private fun TabulaApp(
             (batch.ordered + batch.uncertain).mapTo(mutableSetOf(), ::intentIdentityOf)
         }.orEmpty()
         val publishedSelectionKeys = intentBatchSelectedKeys
+        val selectionNeedsAssistReview = intentAssistAuth.effective &&
+            intentBatchProgress != null && intentBatchProgress != IntentBatchProgress.Stopped &&
+            intentScan?.checked.orEmpty().any {
+                it.verdict.recommendation == com.tabula.v3.data.intent.IntentRecommendation.UNCERTAIN &&
+                    intentIdentityOf(it) in publishedSelectionKeys
+            }
         IntentBatchContent(
             batchUndo = { modifier ->
                 if (currentScreen == AppScreen.INTENT_BATCH) batchUndoContent(modifier)
@@ -3394,8 +3412,11 @@ private fun TabulaApp(
                     rebuildIntentBatch()
                 }
             },
+            awaitingAssistReview = selectionNeedsAssistReview,
             onConfirm = {
-                if (intentBatchSaving || batchUndoInFlight || !intentMediaReady()) return@IntentBatchContent
+                if (intentBatchSaving || batchUndoInFlight || !intentMediaReady() || selectionNeedsAssistReview) {
+                    return@IntentBatchContent
+                }
                 val selected = intentScan?.checked.orEmpty().filter {
                     val key = intentIdentityOf(it)
                     it.verdict.recommendation.isCleanable &&

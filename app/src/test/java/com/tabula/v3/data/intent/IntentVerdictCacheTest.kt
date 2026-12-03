@@ -414,6 +414,52 @@ class IntentVerdictCacheTest {
         assertEquals(setOf("old"), small.retainedIdentityKeys())
     }
 
+    @Test
+    fun providersReuseLocalOcrAndPublishBeforeRemoteRefinement() = runBlocking {
+        val image = photo(88)
+        val memory = IntentOcrMemory()
+        val recognizer = TestRecognizer {
+            OcrResult.Success(listOf("今天讨论界面布局"), 0.9f)
+        }
+        var localPublished = false
+        var remoteCalls = 0
+        val remote = object : TextAssist {
+            override val isEnabled = true
+            override suspend fun classify(snippet: IntentTextSanitizer.SanitizedSnippet): AssistSuggestion {
+                assertTrue(localPublished)
+                assertTrue(snippet.sendable)
+                remoteCalls++
+                return AssistSuggestion(IntentRecommendation.KEEP, "保护")
+            }
+        }
+        IntentBatchAnalyzer(context, recognizer, cache, ocrMemory = memory)
+            .analyze(listOf(image), 10, now)
+        for (provider in listOf("assist", "assist-opencode-go")) {
+            localPublished = false
+            val result = IntentBatchAnalyzer(
+                context, recognizer, cache, remote, assistCachePrefix = provider, ocrMemory = memory
+            ).analyze(
+                images = listOf(image),
+                batchLimit = 10,
+                nowMillis = now,
+                allowTextAssist = true,
+                publishLocalBeforeAssist = 8,
+                onPartialResult = { partial, commit ->
+                    assertEquals(IntentRecommendation.UNCERTAIN, partial.checkedCandidates.single().verdict.recommendation)
+                    commit { localPublished = true }
+                }
+            )
+            assertEquals(0, result.ocrAttemptCount)
+            assertEquals(IntentRecommendation.KEEP, result.checkedCandidates.single().verdict.recommendation)
+        }
+        assertEquals(1, recognizer.calls)
+        assertEquals(2, remoteCalls)
+
+        val edited = image.copy(dateModified = now + 1000)
+        IntentBatchAnalyzer(context, recognizer, cache, ocrMemory = memory).analyze(listOf(edited), 10, now)
+        assertEquals(2, recognizer.calls)
+    }
+
     private fun photo(id: Long, savedAtMillis: Long = now - 10L * 86_400_000L): ImageFile {
         val file = File(context.cacheDir, "intent-cache-$id.png")
         file.writeBytes(imageBytes)
