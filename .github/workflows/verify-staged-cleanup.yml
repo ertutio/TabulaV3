@@ -308,6 +308,17 @@ jobs:
           test_runner="$app.test/androidx.test.runner.AndroidJUnitRunner"
           output=device-glass-edge
           mkdir -p "$output"
+          runner_state() {
+            {
+              date -u
+              timeout 5s adb devices -l
+              ps -eo pid,stat,rss,comm | awk 'NR == 1 || $4 ~ /adb|qemu|emulator/'
+              cat /sys/fs/cgroup/memory.events
+              cat /proc/pressure/memory
+            } > "$output/runner-$1.txt" 2>&1 || true
+          }
+          runner_state before
+          trap 'runner_state after' EXIT
           adb install -r device-apks/app-debug.apk
           adb install -r device-apks/app-debug-androidTest.apk
           adb shell getprop ro.build.fingerprint > "$output/build-fingerprint.txt"
@@ -349,13 +360,14 @@ jobs:
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: ${{ matrix.api }}
+          emulator-build: ${{ matrix.api == 36 && '16740729' || '' }}
           target: google_apis
           arch: x86_64
           profile: pixel_6
           cores: 2
           ram-size: 3072M
           disk-size: 8G
-          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
+          emulator-options: -no-window -gpu ${{ matrix.api == 36 && 'swiftshader_indirect' || 'swiftshader' }} -no-snapshot -noaudio -no-boot-anim -no-metrics
           disable-animations: false
           script: bash "$RUNNER_TEMP/staged-cleanup-glass-edge.sh" "${{ matrix.api }}" "${{ matrix.theme }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
