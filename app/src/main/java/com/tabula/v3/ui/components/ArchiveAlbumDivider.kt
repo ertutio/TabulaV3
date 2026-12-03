@@ -3,6 +3,7 @@ package com.tabula.v3.ui.components
 import android.graphics.Bitmap
 import android.os.Build
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -40,14 +41,18 @@ import com.tabula.v3.ui.components.liquidglass.drawPhotoBackdrop
 import com.tabula.v3.ui.components.liquidglass.rememberLiquidGlassBackdropState
 
 @Composable
-internal fun ArchiveAlbumDivider(
+internal fun ArchiveAlbumRowWithDivider(
     color: Color,
     photo: ArchiveDeckPhoto?,
     decoded: Bitmap?,
-    isScrolling: () -> Boolean
+    isScrolling: () -> Boolean,
+    row: @Composable () -> Unit
 ) {
     if (photo == null || decoded == null || Build.VERSION.SDK_INT < 35) {
-        HorizontalDivider(color = color, thickness = 0.5.dp, modifier = Modifier.padding(start = 80.dp))
+        Column {
+            row()
+            HorizontalDivider(color = color, thickness = 0.5.dp, modifier = Modifier.padding(start = 80.dp))
+        }
         return
     }
 
@@ -113,10 +118,13 @@ internal fun ArchiveAlbumDivider(
     val shape = remember { RoundedCornerShape(4.dp) }
     val sampling = rememberLiquidGlassBackdropSampling(state, spec)
     val pad = sampling?.paddingPx(density.density) ?: 0
-    // The patch occupies just the existing row padding around this divider. The
-    // child's overscan is entirely clipped by the patch, including rounded corners.
+    // Draw inside the row's existing bottom padding, within the lazy item's bounds.
+    // Clip the overscan to the visible glass patch.
     Layout(content = {
-        HorizontalDivider(color = color, thickness = 0.5.dp, modifier = Modifier.padding(start = 80.dp))
+        Column {
+            row()
+            HorizontalDivider(color = color, thickness = 0.5.dp, modifier = Modifier.padding(start = 80.dp))
+        }
         Layout(
             content = { if (sampling != null) sampling.BackdropLayer(shape, density) else Box(Modifier) },
             modifier = Modifier.width(96.dp).height(8.dp).clip(shape)
@@ -145,7 +153,8 @@ internal fun ArchiveAlbumDivider(
         val glass = children[1].measure(Constraints(maxWidth = divider.width))
         layout(divider.width, divider.height) {
             divider.place(0, 0)
-            glass.place((divider.width - glass.width) / 2, (divider.height - glass.height) / 2, -1f)
+            val line = 0.5.dp.roundToPx().coerceAtLeast(1)
+            glass.place((divider.width - glass.width) / 2, divider.height - line - glass.height)
         }
     }
 }

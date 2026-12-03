@@ -245,26 +245,29 @@ fun AlbumSelectionSheet(
                             resolveCoverRow(album.coverVolumeName, coverId, imageMap[coverId].orEmpty())
                         }
 
-                        AlbumSelectionRow(
-                            album = album,
-                            coverImage = coverImage,
-                            sharedName = nameCounts.getValue(album.name) > 1,
-                            onClick = {
-                                HapticFeedback.lightTap(context)
-                                onAlbumSelected(album)
-                            },
-                            textColor = textColor,
-                            secondaryTextColor = secondaryTextColor,
-                            isDarkTheme = isDarkTheme
-                        )
-
-                        // 分隔线（最后一个不显示）
-                        if (album != albums.lastOrNull()) {
-                            ArchiveAlbumDivider(
+                        val row: @Composable () -> Unit = {
+                            AlbumSelectionRow(
+                                album = album,
+                                coverImage = coverImage,
+                                sharedName = nameCounts.getValue(album.name) > 1,
+                                onClick = {
+                                    HapticFeedback.lightTap(context)
+                                    onAlbumSelected(album)
+                                },
+                                textColor = textColor,
+                                secondaryTextColor = secondaryTextColor,
+                                isDarkTheme = isDarkTheme
+                            )
+                        }
+                        if (album == albums.lastOrNull()) {
+                            row()
+                        } else {
+                            ArchiveAlbumRowWithDivider(
                                 color = dividerColor,
                                 photo = deckPhoto.takeIf { album.id == sampledDivider },
                                 decoded = decoded,
-                                isScrolling = { listState.isScrollInProgress }
+                                isScrolling = { listState.isScrollInProgress },
+                                row = row
                             )
                         }
                     }
