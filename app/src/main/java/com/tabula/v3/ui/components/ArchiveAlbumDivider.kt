@@ -20,8 +20,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
@@ -128,10 +128,8 @@ internal fun ArchiveAlbumRowWithDivider(
         Layout(
             content = { if (sampling != null) sampling.BackdropLayer(shape, density) else Box(Modifier) },
             modifier = Modifier.width(96.dp).height(8.dp).clip(shape)
-                .drawWithContent {
-                    if (draw != null && target == stableTarget && state.content === draw && !isScrolling()) {
-                        drawContent()
-                    }
+                .graphicsLayer {
+                    alpha = if (draw != null && target == stableTarget && state.content === draw && !isScrolling()) 1f else 0f
                 }
                 .liquidGlassBackdropPosition(sampling)
                 .onGloballyPositioned {
