@@ -417,7 +417,7 @@ class IntentVerdictCacheTest {
     @Test
     fun providersReuseLocalOcrAndPublishBeforeRemoteRefinement() = runBlocking {
         val image = photo(88)
-        val memory = IntentOcrMemory()
+        val firstCache = IntentOcrCache(context)
         val recognizer = TestRecognizer {
             OcrResult.Success(listOf("今天讨论界面布局"), 0.9f)
         }
@@ -433,12 +433,15 @@ class IntentVerdictCacheTest {
                 return AssistSuggestion(recommendation, "")
             }
         }
-        IntentBatchAnalyzer(context, recognizer, cache, ocrMemory = memory)
+        IntentBatchAnalyzer(context, recognizer, cache, ocrCache = firstCache)
             .analyze(listOf(image), 10, now)
+        firstCache.close()
+
+        val reopened = IntentOcrCache(context)
         for (provider in listOf("assist", "assist-opencode-go")) {
             localPublished = false
             val result = IntentBatchAnalyzer(
-                context, recognizer, cache, remote, assistCachePrefix = provider, ocrMemory = memory
+                context, recognizer, cache, remote, assistCachePrefix = provider, ocrCache = reopened
             ).analyze(
                 images = listOf(image),
                 batchLimit = 10,
@@ -458,8 +461,34 @@ class IntentVerdictCacheTest {
         assertEquals(2, remoteCalls)
 
         val edited = image.copy(dateModified = now + 1000)
-        IntentBatchAnalyzer(context, recognizer, cache, ocrMemory = memory).analyze(listOf(edited), 10, now)
+        IntentBatchAnalyzer(context, recognizer, cache, ocrCache = reopened).analyze(listOf(edited), 10, now)
         assertEquals(2, recognizer.calls)
+        reopened.close()
+    }
+
+    @Test
+    fun rawOcrCacheIsBoundedAndDiscardsInaccessibleOrSupersededEntries() {
+        val store = IntentOcrCache(context, capacity = 2)
+        val originals = (101L..103L).map { photo(it) }
+        val keys = originals.map { IntentOcrCache.fingerprint(it) }
+        for (key in keys) store.write("engine", key, expiredCoupon) { true }
+        assertNull(store.read("engine", keys[0]))
+        assertEquals(expiredCoupon, store.read("engine", keys[1]))
+        assertNull(store.read("other-engine", keys[1]))
+        store.write("engine", keys[0], OcrResult.Empty) { false }
+        assertNull(store.read("engine", keys[0]))
+        store.write("engine", keys[0], OcrResult.Failed("fixture")) { true }
+        assertNull(store.read("engine", keys[0]))
+
+        store.retainAccessible(listOf(originals[1], originals[2].copy(dateModified = now + 1000)))
+        assertEquals(expiredCoupon, store.read("engine", keys[1]))
+        assertNull(store.read("engine", keys[2]))
+        store.clear()
+        store.close()
+
+        val reopened = IntentOcrCache(context)
+        assertNull(reopened.read("engine", keys[1]))
+        reopened.close()
     }
 
     private fun photo(id: Long, savedAtMillis: Long = now - 10L * 86_400_000L): ImageFile {

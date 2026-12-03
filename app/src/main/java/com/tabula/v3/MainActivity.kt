@@ -146,6 +146,7 @@ import android.net.Uri
 import android.provider.MediaStore
 import android.widget.Toast
 import com.tabula.v3.ui.components.isBackdropLiquidGlassSupported
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -187,7 +188,7 @@ import com.tabula.v3.data.intent.InvalidatableTextAssist
 import com.tabula.v3.data.intent.OpenCodeGoTextAssist
 import com.tabula.v3.data.intent.IntentBatch
 import com.tabula.v3.data.intent.IntentBatchAnalyzer
-import com.tabula.v3.data.intent.IntentOcrMemory
+import com.tabula.v3.data.intent.IntentOcrCache
 import com.tabula.v3.data.intent.IntentBatchBuilder
 import com.tabula.v3.data.intent.IntentBatchProgress
 import com.tabula.v3.data.intent.IntentTesseractFactory
@@ -318,6 +319,7 @@ internal suspend fun loadAndApplyMediaSnapshot(
     load: suspend () -> Pair<LocalImageRepository.LoadResult, List<ImageFile>> = {
         Pair(LocalImageRepository(context).loadAllData(), recycleBinManager.loadRecycleBin())
     },
+    onLibraryLoaded: ((List<ImageFile>) -> Unit)? = null,
     apply: (LocalImageRepository.LoadResult, List<ImageFile>) -> Unit
 ) {
     try {
@@ -337,6 +339,8 @@ internal suspend fun loadAndApplyMediaSnapshot(
             val projected = projectSnapshot(loadResult.first, loadResult.second)
             albumManager.initialize(preloadedBuckets = projected.systemBuckets)
             MediaLoadTestHook.parkBeforeCommit(projected.allImages.size)
+            ensureActive()
+            onLibraryLoaded?.invoke(loadResult.first.allImages)
             Pair(projected, loadResult.second)
         }
         apply(loadedData.first, loadedData.second)
@@ -373,7 +377,7 @@ class MainActivity : ComponentActivity() {
     private var lastAccessLevel: MediaPermissionPolicy.MediaAccessLevel? = null
     private val intentBatchGeneration = java.util.concurrent.atomic.AtomicInteger()
     private val intentAnalysisMutex = Mutex()
-    private val intentOcrMemory = IntentOcrMemory()
+    private val intentOcrCache by lazy { IntentOcrCache.get(this) }
     private val intentVerdictCache by lazy {
         val prefs = getSharedPreferences("tabula_intent_verdicts", MODE_PRIVATE)
         val benchmarkCapacity = if (BuildConfig.DEBUG) intentVerdictCapacityForBenchmark else null
@@ -387,7 +391,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         invalidateIntentGeneration()
-        intentOcrMemory.clear()
         super.onDestroy()
     }
     
@@ -478,7 +481,7 @@ class MainActivity : ComponentActivity() {
                         intentAnalysisMutex = intentAnalysisMutex,
                         activityLifecycle = lifecycle,
                         intentVerdictCache = intentVerdictCache,
-                        intentOcrMemory = intentOcrMemory,
+                        intentOcrCache = intentOcrCache,
                         isMediaSnapshotCurrent = { revision -> hasPermission && revision == mediaAccessRevision },
                         onThemeChange = { theme -> currentTheme = theme },
                         onRequestDeletePermission = { intentSender, callback ->
@@ -495,6 +498,9 @@ class MainActivity : ComponentActivity() {
                         }
                     )
                 } else {
+                    LaunchedEffect(Unit) {
+                        withContext(Dispatchers.IO) { intentOcrCache.clear() }
+                    }
                     PermissionRequestScreen(
                         onRequestPermission = { requestPermission() }
                     )
@@ -567,7 +573,6 @@ class MainActivity : ComponentActivity() {
         if (previous != null && (level != previous || foregroundRefresh)) {
             // Fence the worker before Compose observes the permission/snapshot change.
             invalidateIntentGeneration()
-            intentOcrMemory.clear()
             if (level != MediaPermissionPolicy.MediaAccessLevel.NONE) mediaAccessRevision++
         }
         hasPermission = level != MediaPermissionPolicy.MediaAccessLevel.NONE
@@ -615,7 +620,7 @@ private fun TabulaApp(
     intentAnalysisMutex: Mutex,
     activityLifecycle: Lifecycle,
     intentVerdictCache: IntentVerdictCache,
-    intentOcrMemory: IntentOcrMemory,
+    intentOcrCache: IntentOcrCache,
     isMediaSnapshotCurrent: (Int) -> Boolean,
     onThemeChange: (ThemeMode) -> Unit,
     onRequestDeletePermission: (android.content.IntentSender, (Boolean) -> Unit) -> Unit,
@@ -756,6 +761,7 @@ private fun TabulaApp(
     var intentSelectionNotice by remember { mutableStateOf<String?>(null) }
     var intentMediaRefreshPending by remember { mutableStateOf(false) }
     var intentMediaRevision by remember { mutableIntStateOf(mediaAccessRevision) }
+    var ocrCacheMediaRevision by remember { mutableStateOf<Int?>(null) }
     var intentBatchSelectedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
     var intentBatchProgress by remember { mutableStateOf<IntentBatchProgress?>(null) }
     var intentBatchEngineNote by remember { mutableStateOf<String?>(null) }
@@ -1429,7 +1435,7 @@ private fun TabulaApp(
                     context = context,
                     recognizer = IntentTesseractFactory.get(context),
                     cache = intentVerdictCache,
-                    ocrMemory = intentOcrMemory,
+                    ocrCache = intentOcrCache,
                     textAssist = assistant,
                     batchGeneration = { intentBatchGeneration.get() },
                     // 服务进缓存键：换服务后「证据不足」的那些图必须重新判，
@@ -1701,10 +1707,12 @@ private fun TabulaApp(
                 Toast.makeText(context, "回收站记录未能读取或核对，原记录已保留，请重试", Toast.LENGTH_LONG).show()
             },
             onFinally = { isLoading = false },
+            onLibraryLoaded = (intentOcrCache::retainAccessible).takeIf { ocrCacheMediaRevision != mediaAccessRevision },
             apply = applySnapshot@{ projected, deleted ->
                 if (loadRevision != recycleBinLoadRevision || commitRevision != intentCommitRevision ||
                     !isMediaSnapshotCurrent(mediaAccessRevision)
                 ) return@applySnapshot
+                ocrCacheMediaRevision = mediaAccessRevision
                 allImages = projected.allImages
                 imagesForSorting = projected.imagesExcludingTabula
                 systemBuckets = projected.systemBuckets
