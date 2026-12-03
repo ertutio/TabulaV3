@@ -10,6 +10,7 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
 import android.os.SystemClock
 import android.provider.MediaStore
@@ -81,11 +82,13 @@ class ArchiveSheetRealDeckDeviceTest {
             val permission = if (Build.VERSION.SDK_INT >= 33) "android.permission.READ_MEDIA_IMAGES"
                 else "android.permission.READ_EXTERNAL_STORAGE"
             shell("pm grant ${context.packageName} $permission")
+            phase("media-insert")
             val warmPhoto = insertPhoto().also(media::add)
             runBlocking {
                 manager.initialize()
                 for (index in 1..25) albumIds += manager.createAlbum(albumName(index)).id
             }
+            phase("fixture-ready")
             val off = measure("off", false, if (paired) 3 else 1, prefs)
             if (paired) {
                 val on = measure("on", true, 3, prefs)
@@ -134,6 +137,7 @@ class ArchiveSheetRealDeckDeviceTest {
                     tap(bounds(album.second))
                     waitForWindow("archive selection", "已添加到「${albumName(album.first)}」")
                     check(targetWindow(sheetTitle) == null) { "sheet remained open after archive selection" }
+                    phase("archive-undo")
                     val selected = if (second) warmPhoto else coolPhoto
                     val photoId = ContentUris.parseId(selected)
                     val albumId = albumIds[album.first - 1]
@@ -257,13 +261,18 @@ class ArchiveSheetRealDeckDeviceTest {
         return ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             var deckToken: IBinder? = null
             if (observeNativeList) scenario.onActivity { deckToken = it.window.decorView.windowToken }
+            phase("$label Deck")
             var window = openSheet(label)
+            phase("$label modal visible")
             var measuredModal: NativeArchiveList? = null
             val pixels = screenshot(label, window)
-            if (enabled && observeNativeList) {
-                val patch = readPatch("warm-light")
-                check(patch.red - patch.blue > 30)
-            } else check(readBackdrop()?.sampled != true)
+            val initialPatch = if (enabled && observeNativeList) {
+                readPatch("warm-light").also { check(it.isWarm()) }
+            } else {
+                check(readBackdrop()?.sampled != true)
+                null
+            }
+            phase("$label initial render verified")
             shell("dumpsys gfxinfo ${context.packageName} reset")
             try {
                 repeat(rounds) { round ->
@@ -293,8 +302,22 @@ class ArchiveSheetRealDeckDeviceTest {
                     } else null
                     if (nativeBefore != null) record("$label round=$round native before=${nativeBefore.describe()}")
                     touchSwipe(x, from, to) {
-                        if (enabled && observeNativeList) check(readBackdrop()?.sampled != true) {
-                            "photo sample remained active during a moving album list"
+                        if (initialPatch != null) {
+                            check(readBackdrop()?.sampled != true) {
+                                "photo sample remained active during a moving album list"
+                            }
+                            if (round == rounds - 1) {
+                                val frame = requireNotNull(automation.takeScreenshot())
+                                val rect = initialPatch.bounds
+                                val colors = (rect.left + rect.width / 4 until rect.right - rect.width / 4).map {
+                                    val pixel = frame.getPixel(it, rect.top + 3)
+                                    Color.red(pixel) - Color.blue(pixel)
+                                }
+                                val delta = colors.average()
+                                save(frame, "$label-during-scroll")
+                                record("moving frame sampled area red-blue=$delta")
+                                check(abs(delta) < 30) { "previous warm sample remained visible during scroll ($delta)" }
+                            }
                         }
                     }
                     val advancedTo = if (nativeBefore != null) {
@@ -327,7 +350,7 @@ class ArchiveSheetRealDeckDeviceTest {
                 targetWindow(sheetTitle, window.window.id) != null
             }
             check(sameModal) { "archive modal changed after the measured scroll" }
-            if (enabled && observeNativeList) readPatch("warm-after-scroll")
+            if (initialPatch != null) check(readPatch("warm-after-scroll").isWarm())
             save(requireNotNull(automation.takeScreenshot()), "$label-after-scroll")
             pixels
         }
@@ -480,6 +503,11 @@ class ArchiveSheetRealDeckDeviceTest {
     private fun albumName(index: Int) = "$albumPrefix${index.toString().padStart(2, '0')}"
     private fun bounds(node: AccessibilityNodeInfo): Rect = Rect().also(node::getBoundsInScreen)
     private fun tap(rect: Rect) = shell("input tap ${rect.centerX()} ${rect.centerY()}")
+    private fun phase(label: String) {
+        record("phase=$label")
+        instrumentation.sendStatus(2, Bundle().apply { putString("stream", "\nphase=$label\n") })
+    }
+
     private fun record(line: String) = File(out, "diagnostics.txt").appendText("$line\n")
 
     private fun screenshot(label: String, window: AppWindow): List<Int> {
@@ -501,7 +529,7 @@ class ArchiveSheetRealDeckDeviceTest {
 
     private fun insertPhoto(warm: Boolean = true): Uri {
         val resolver = context.contentResolver
-        val photo = requireNotNull(resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, ContentValues().apply {
+        val photo = requireNotNull(resolver.insert(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, if (warm) "archive-deck-warm.jpg" else "archive-deck-cool.jpg")
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
             put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/ArchiveBench/")
