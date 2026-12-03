@@ -587,7 +587,7 @@ internal class IntentBatchPageBenchmark {
         names: Set<String>,
         classifications: Map<String, String>
     ): CompletedResult {
-        val rankedNames = linkedSetOf<String>()
+        val seenNames = mutableSetOf<String>()
         var tierSummary: String? = null
         var protectedSummary = ""
         val observedRows = mutableListOf<List<String>>()
@@ -607,7 +607,7 @@ internal class IntentBatchPageBenchmark {
                 if (row?.isClickable == true && row.isVisibleToUser) {
                     val rowBounds = Rect().also(row::getBoundsInScreen)
                     val listBounds = row.parent?.let { Rect().also(it::getBoundsInScreen) }
-                    if (listBounds != null && Rect.intersects(rowBounds, listBounds)) {
+                    if (listBounds != null && !rowBounds.isEmpty && Rect.intersects(rowBounds, listBounds)) {
                         viewport = listBounds
                         rowsInViewport += rowBounds.top to checkNotNull(name)
                     }
@@ -617,16 +617,30 @@ internal class IntentBatchPageBenchmark {
             visit(root)
             val frame = rowsInViewport.sortedBy { it.first }.map { it.second }
             if (frame.isNotEmpty() && observedRows.lastOrNull() != frame) observedRows += frame
-            rankedNames += frame
+            seenNames += frame
             val tiers = tierSummary
             if (tiers != null && protectedSummary.isNotEmpty()) {
                 val count = Regex("\\d+").findAll(tiers).sumOf { it.value.toInt() }
                 assertTrue("The fixture must exercise ranked candidates", count > 0)
-                assertEquals("Every ranked candidate must be read from the list: $observedRows", count, rankedNames.size)
-                return CompletedResult(rankedNames.toList(), tiers, protectedSummary, classifications)
+                assertEquals("Every ranked candidate must be read from the list: $observedRows", count, seenNames.size)
+                // 部分可见的行可能稍后才出现在无障碍树中。用同屏上下关系拼出顺序，
+                // 只有每一步都能唯一确定下一行时才接受结果。
+                val predecessors = seenNames.associateWith { mutableSetOf<String>() }.toMutableMap()
+                for (observed in observedRows) {
+                    for ((above, below) in observed.zipWithNext()) predecessors.getValue(below).add(above)
+                }
+                val rankedNames = mutableListOf<String>()
+                while (predecessors.isNotEmpty()) {
+                    val next = predecessors.filterValues { it.isEmpty() }.keys.singleOrNull()
+                        ?: error("Ambiguous or inconsistent on-screen order: $observedRows")
+                    rankedNames += next
+                    predecessors.remove(next)
+                    predecessors.values.forEach { it.remove(next) }
+                }
+                return CompletedResult(rankedNames, tiers, protectedSummary, classifications)
             }
             val list = checkNotNull(viewport?.takeUnless { it.isEmpty }) {
-                "Missing candidate list bounds after reading ${rankedNames.size} rows: $tiers ($protectedSummary)"
+                "Missing candidate list bounds after reading ${seenNames.size} rows: $tiers ($protectedSummary)"
             }
             val from = list.top + list.height() * 2 / 3
             val to = from - list.height() / 4

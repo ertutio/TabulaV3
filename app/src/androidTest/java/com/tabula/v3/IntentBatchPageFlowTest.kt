@@ -481,23 +481,21 @@ class IntentBatchPageFlowTest {
         )
     }
 
-    private fun awaitIntentBatchEntryBounds(): android.graphics.Rect {
+    private fun awaitIntentBatchEntry(): AccessibilityNodeInfo {
         val deadline = now() + 30000
         while (now() < deadline) {
             val target = find("按整理目的凑一批")
-            if (target?.isVisibleToUser == true && target.isEnabled && target.isClickable) {
-                val row = android.graphics.Rect().also(target::getBoundsInScreen)
-                if (!row.isEmpty) return row
-            }
+            if (target?.isVisibleToUser == true && target.isEnabled && target.isClickable &&
+                !android.graphics.Rect().also(target::getBoundsInScreen).isEmpty
+            ) return target
             android.os.SystemClock.sleep(50)
         }
         error("暂存清理的凑一批入口不可用（屏幕：${screenTexts()}）")
     }
 
-    /** Dispatch one tap because the batch can cover the staging row before its heading is visible. */
     private fun openIntentBatch() {
-        val row = awaitIntentBatchEntryBounds()
-        shell("input tap ${row.centerX()} ${row.centerY()}")
+        val entry = awaitIntentBatchEntry()
+        assertTrue("凑一批入口必须接收点击", entry.performAction(AccessibilityNodeInfo.ACTION_CLICK))
         waitForTextContaining("文字辅助 · 实验性")
     }
 
@@ -668,7 +666,7 @@ class IntentBatchPageFlowTest {
         openStagedCleanupCandidates(hasSelectedSource = true)
 
         for (pass in listOf("cold", "warm")) {
-            val bounds = awaitIntentBatchEntryBounds()
+            val bounds = android.graphics.Rect().also(awaitIntentBatchEntry()::getBoundsInScreen)
             val started = now()
             shell("input tap ${bounds.centerX()} ${bounds.centerY()}")
             val deadline = started + 180_000L
