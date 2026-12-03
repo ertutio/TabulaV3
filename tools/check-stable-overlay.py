@@ -51,8 +51,10 @@ def put_media(name, folder):
 
 def put_file(relative, raw, uid):
     target = f'{data}/{relative}'
-    adb('exec-in', f'cat > {target}', input_data=raw.encode())
-    sh(f'chown {uid}:{uid} {target} && chmod 600 {target} && restorecon {target}')
+    seed = Path('/tmp/tabula-overlay-seed.txt')
+    seed.write_text(raw)
+    adb('push', str(seed), '/data/local/tmp/tabula-overlay-seed.txt')
+    sh(f'cp /data/local/tmp/tabula-overlay-seed.txt {target} && chown {uid}:{uid} {target} && chmod 600 {target} && restorecon {target}')
 
 
 def bin_uris():
@@ -83,7 +85,6 @@ def run():
     _, coupon = put_media('release-coupon.png', 'DCIM/Screenshots/')
     _, second_coupon = put_media('release-other.png', 'DCIM/Screenshots/')
     style = os.environ['CARD_STYLE']
-    launch()
     sh(f'am force-stop {pkg}')
     uid = sh(f'stat -c %u {data}')
     sh(f'mkdir -p {data}/files {data}/shared_prefs && chown {uid}:{uid} {data}/files {data}/shared_prefs && restorecon -R {data}/files {data}/shared_prefs')
