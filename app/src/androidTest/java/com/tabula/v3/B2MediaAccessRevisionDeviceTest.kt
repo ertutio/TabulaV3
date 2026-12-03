@@ -530,7 +530,7 @@ class B2MediaAccessRevisionDeviceTest {
             "暂存清理候选页必须能打开凑一批",
             ui.tapAnyScrollableToMarker(
                 candidates = listOf("按整理目的凑一批"),
-                verifyMarker = "只排序，处理由你确认",
+                verifyMarker = "文字辅助 · 实验性",
                 tag = "partial-ocr-open-batch"
             )
         )
@@ -542,7 +542,7 @@ class B2MediaAccessRevisionDeviceTest {
         val root = ui.ins.uiAutomation.rootInActiveWindow
         val unselected = storeRows.keys - B_NAMES.toSet()
         assertTrue("授权外照片不得显示在 OCR 页", unselected.none { ui.find(root, it) != null })
-        assertTrue("两个授权项检查完后不得继续扫描", ui.find(root, "继续扫描") == null)
+        assertTrue("两个授权项检查完后不得继续扫描", ui.find(root, "扫描下一段") == null)
         assertEquals(
             "冷缓存判定必须只写入用户选中的两张照片",
             B_NAMES.map { "external_primary|${storeRows.getValue(it)}" }.toSet(),
@@ -576,7 +576,7 @@ class B2MediaAccessRevisionDeviceTest {
 
         narrowSelectionToB1("partial-ocr-narrow")
         ui.launch()
-        ui.waitFor("只排序，处理由你确认")
+        ui.waitFor("文字辅助 · 实验性")
         assertEquals("收窄授权后必须返回同进程的批次页", pid, appPid())
         ui.waitFor("全部检查完成")
         ui.waitFor("候选 1 张")
@@ -1053,7 +1053,7 @@ class B2MediaAccessRevisionDeviceTest {
             "推荐模式行（滚动定位 + sheet 打开核验）失败",
             ui.tapAnyScrollableToMarker(
                 candidates = listOf("推荐模式"),
-                verifyMarker = "真正随机抽取",
+                verifyMarker = "优先避开最近看过的照片",
                 tag = "b2mr-recommend-row",
                 maxScrolls = 4
             )
@@ -1062,10 +1062,10 @@ class B2MediaAccessRevisionDeviceTest {
         // 经 clickNode 祖先回退点击 OptionItem 行（onClick 无条件回调 → 通道触发）。
         // 动作边界标记紧贴触发动作之前写入（程序顺序+缓冲 append 序 ⇒ 之后出现
         // 的批次行必为本次动作产生的新事件）。
-        val option = ui.waitFor("真正随机抽取")
+        val option = ui.waitFor("优先避开最近看过的照片")
         Log.i(TAG, "$REFETCH_BOUNDARY_MARKER before recommend-mode reselect tap")
         ui.clickNode(option, "b2mr-option-random-walk")
-        FullPartialFullUi.awaitDismissed("真正随机抽取", tag = "b2mr-sheet-dismissed", timeoutMs = 10000)
+        FullPartialFullUi.awaitDismissed("优先避开最近看过的照片", tag = "b2mr-sheet-dismissed", timeoutMs = 10000)
 
         // 池集相等：批次日志行 id 与 47 行 store 全集集合相等（截止轮询 30s）。
         // 判别语义（终局提交面）：最后一次生效的提交池必须为 FULL 全池——若

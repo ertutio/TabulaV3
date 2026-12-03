@@ -245,12 +245,13 @@ internal class IntentBatchPageBenchmark {
             if (label != null) selectablePattern.matchEntire(label)?.let { selectableCount = it.groupValues[1].toInt() }
             if (label == "全部检查完成") complete = true
             if (label == "停止") scanning = true
-            if (label == "继续扫描" || label == "继续扫完") {
+            val nextSegment = label == "扫描下一段" || label == "继续扫描" // 已冻结的基线 APK 使用旧标签
+            if (nextSegment || label == "扫完剩余照片" || label == "继续扫完") {
                 val button = generateSequence(node) { it.parent }.take(5).firstOrNull {
                     it.isVisibleToUser && it.isEnabled && it.isClickable &&
                         it.actionList.any { action -> action.id == AccessibilityNodeInfo.ACTION_CLICK }
                 }
-                if (label == "继续扫描") continueButton = button else scanAllButton = button
+                if (nextSegment) continueButton = button else scanAllButton = button
             }
             // The staged list and Deck may expose the same filenames.
             val actionable = node.isEnabled && node.isCheckable && node.isClickable &&
@@ -586,7 +587,7 @@ internal class IntentBatchPageBenchmark {
         names: Set<String>,
         classifications: Map<String, String>
     ): CompletedResult {
-        val rankedNames = linkedSetOf<String>()
+        val seenNames = mutableSetOf<String>()
         var tierSummary: String? = null
         var protectedSummary = ""
         val observedRows = mutableListOf<List<String>>()
@@ -606,9 +607,14 @@ internal class IntentBatchPageBenchmark {
                 if (row?.isClickable == true && row.isVisibleToUser) {
                     val rowBounds = Rect().also(row::getBoundsInScreen)
                     val listBounds = row.parent?.let { Rect().also(it::getBoundsInScreen) }
-                    if (listBounds != null && Rect.intersects(rowBounds, listBounds)) {
+                    if (listBounds != null && !listBounds.isEmpty) {
                         viewport = listBounds
-                        rowsInViewport += rowBounds.top to checkNotNull(name)
+                        // LazyColumn may expose a clipped or recycled edge node while scrolling.
+                        // Read the name and position only from a fully visible row and its own thumbnail.
+                        val thumbnail = Rect().also(node::getBoundsInScreen)
+                        if (rowBounds.top > listBounds.top && rowBounds.bottom < listBounds.bottom &&
+                            !thumbnail.isEmpty && rowBounds.contains(thumbnail)
+                        ) rowsInViewport += rowBounds.top to checkNotNull(name)
                     }
                 }
                 for (index in 0 until node.childCount) visit(node.getChild(index))
@@ -616,23 +622,41 @@ internal class IntentBatchPageBenchmark {
             visit(root)
             val frame = rowsInViewport.sortedBy { it.first }.map { it.second }
             if (frame.isNotEmpty() && observedRows.lastOrNull() != frame) observedRows += frame
-            rankedNames += frame
+            seenNames += frame
             val tiers = tierSummary
-            if (tiers != null && protectedSummary.isNotEmpty()) {
-                val count = Regex("\\d+").findAll(tiers).sumOf { it.value.toInt() }
-                assertTrue("The fixture must exercise ranked candidates", count > 0)
-                assertEquals("Every ranked candidate must be read from the list: $observedRows", count, rankedNames.size)
-                return CompletedResult(rankedNames.toList(), tiers, protectedSummary, classifications)
+            val expectedCount = tiers?.let { text ->
+                Regex("\\d+").findAll(text).sumOf { it.value.toInt() }
+            }
+            // The footer can be exposed while the last thumbnail is still clipped. Keep
+            // scrolling until every advertised row has been seen fully inside the viewport.
+            if (tiers != null && expectedCount != null && seenNames.size >= expectedCount && protectedSummary.isNotEmpty()) {
+                assertTrue("The fixture must exercise ranked candidates", expectedCount > 0)
+                assertEquals("Every ranked candidate must be read from the list: $observedRows", expectedCount, seenNames.size)
+                // 部分可见的行可能稍后才出现在无障碍树中。用同屏上下关系拼出顺序，
+                // 只有每一步都能唯一确定下一行时才接受结果。
+                val predecessors = seenNames.associateWith { mutableSetOf<String>() }.toMutableMap()
+                for (observed in observedRows) {
+                    for ((above, below) in observed.zipWithNext()) predecessors.getValue(below).add(above)
+                }
+                val rankedNames = mutableListOf<String>()
+                while (predecessors.isNotEmpty()) {
+                    val next = predecessors.filterValues { it.isEmpty() }.keys.singleOrNull()
+                        ?: error("Ambiguous or inconsistent on-screen order: $observedRows")
+                    rankedNames += next
+                    predecessors.remove(next)
+                    predecessors.values.forEach { it.remove(next) }
+                }
+                return CompletedResult(rankedNames, tiers, protectedSummary, classifications)
             }
             val list = checkNotNull(viewport?.takeUnless { it.isEmpty }) {
-                "Missing candidate list bounds after reading ${rankedNames.size} rows: $tiers ($protectedSummary)"
+                "Missing candidate list bounds after reading ${seenNames.size} rows: $tiers ($protectedSummary)"
             }
             val from = list.top + list.height() * 2 / 3
-            val to = from - list.height() / 4
+            val to = from - list.height() / 6
             shell("input swipe ${list.centerX()} $from ${list.centerX()} $to 650")
             SystemClock.sleep(400)
         }
-        error("Did not reach the completed candidate footer after reading ${rankedNames.size} rows")
+        error("Incomplete ranked list after scrolling: ${seenNames.size} rows, $tierSummary, $observedRows")
     }
 
     fun measurePaired(order: String?, candidateCount: Int?, setCapacity: (Int?) -> Unit) {
