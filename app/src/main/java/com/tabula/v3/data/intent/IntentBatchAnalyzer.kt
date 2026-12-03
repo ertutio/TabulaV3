@@ -67,7 +67,7 @@ class IntentBatchAnalyzer(
      * 老用户升级后不丢已有缓存；OpenCode Go 传 "assist-opencode-go"。
      */
     private val assistCachePrefix: String = "assist",
-    private val ocrMemory: IntentOcrMemory? = null
+    private val ocrCache: IntentOcrCache? = null
 ) {
 
     /** 一次分析的结果。 */
@@ -265,17 +265,22 @@ class IntentBatchAnalyzer(
                 continue
             }
             if (maxOcrAttempts != null && ocrCount == maxOcrAttempts) break
-            val remembered = ocrMemory?.read(recognizer.engineId, fingerprint)
+            val remembered = ocrCache?.let {
+                withContext(Dispatchers.IO) { it.read(recognizer.engineId, fingerprint) }
+            }
             val ocr = remembered ?: runCatching { recognizeOne(image, timings) }.getOrElse { error ->
                 if (error is CancellationException) throw error
                 OcrResult.Failed(error.javaClass.simpleName)
             }
             if (remembered == null) {
                 ocrCount++
-                synchronized(cache) {
-                    ensureActive()
-                    if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
-                    ocrMemory?.write(recognizer.engineId, fingerprint, ocr)
+                ensureActive()
+                if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
+                if (ocrCache != null) withContext(Dispatchers.IO) {
+                    ocrCache.write(recognizer.engineId, fingerprint, ocr) {
+                        analysisContext.ensureActive()
+                        batchGeneration() == startedGeneration
+                    }
                 }
             } else {
                 cachedCount++
