@@ -27,13 +27,23 @@ def sh(cmd):
 
 
 def put_media(name, folder):
-    sh(f'content insert --uri {images} --bind _display_name:s:{name} --bind mime_type:s:image/png --bind relative_path:s:{folder} --bind is_pending:i:1')
-    result = sh(f'content query --uri {images} --projection _id --where "_display_name=\'{name}\'"')
-    media_id = int(re.search(r'_id=(\d+)', result).group(1))
+    path = f'/sdcard/{folder}{name}'
+    sh(f'mkdir -p /sdcard/{folder}')
+    adb('push', str(sample), path)
+    sh(f'am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://{path}')
+    deadline = time.monotonic() + 35
+    while True:
+        rows = sh(f'content query --uri {images} --projection _id:_display_name:date_added:_size')
+        match = next((re.search(r'_id=(\d+)', row) for row in rows.splitlines() if f'_display_name={name},' in row), None)
+        if match:
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f'Unindexed {path}: {rows}')
+        time.sleep(.3)
+    media_id = int(match.group(1))
     uri = f'{images}/{media_id}'
-    adb('exec-in', 'content', 'write', '--uri', uri, input_data=sample.read_bytes())
     timestamp = int(sh('date +%s')) - 86400 * 14
-    sh(f'content update --uri {uri} --bind is_pending:i:0 --bind date_added:l:{timestamp} --bind date_modified:l:{timestamp}')
+    print(sh(f'content update --uri {uri} --bind date_added:l:{timestamp} --bind date_modified:l:{timestamp}'))
     print(name, sh(f'content query --uri {uri} --projection _id:date_added:_size'))
     return media_id, uri
 
@@ -88,6 +98,13 @@ def run():
     assert 'Success' in adb('install', '-r', str(new))
     assert sh(f'stat -c %u {data}') == uid
     assert 'versionCode=9 ' in sh(f'dumpsys package {pkg}')
+    age_row = sh(f'content query --uri {coupon} --projection date_added')
+    added = int(re.search(r'date_added=(\d+)', age_row).group(1))
+    if int(sh('date +%s')) - added < 8 * 86400:
+        # MediaProvider can ignore shell DATE_ADDED writes. Age the isolated emulator instead.
+        sh('settings put global auto_time 0')
+        sh(f'date @{added + 14 * 86400}')
+        assert int(sh('date +%s')) - added >= 8 * 86400
     launch()
     time.sleep(3)
     verify_seed(old_uri)
