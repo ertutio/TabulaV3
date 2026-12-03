@@ -42,8 +42,8 @@ android {
         applicationId = "com.tabula.v3"
         minSdk = 31
         targetSdk = 36
-        versionCode = 11
-        versionName = "4.0.4"
+        versionCode = 12
+        versionName = "4.0.5"
         buildConfigField("String", "RELEASE_DATE", "\"2026.12.03\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

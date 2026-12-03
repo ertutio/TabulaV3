@@ -9,6 +9,11 @@ import java.io.File
 import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -489,6 +494,49 @@ class IntentVerdictCacheTest {
         val reopened = IntentOcrCache(context)
         assertNull(reopened.read("engine", keys[1]))
         reopened.close()
+    }
+
+    @Test
+    fun canceledOpenCodeScanResumesPastValidLocalChecks() = runBlocking {
+        val images = (201L..204L).map { photo(it) }
+        val firstTwoDone = CompletableDeferred<Unit>()
+        val local = mutableListOf<IntentCandidate>()
+        val recognizer = TestRecognizer {
+            OcrResult.Success(listOf("今天讨论界面布局"), 0.9f)
+        }
+        val remote = object : TextAssist {
+            override val isEnabled = true
+            override suspend fun classify(snippet: IntentTextSanitizer.SanitizedSnippet): AssistSuggestion =
+                error("Remote refinement should not start before all local OCR has finished")
+        }
+        val scanning = launch {
+            IntentBatchAnalyzer(context, recognizer, cache, remote, assistCachePrefix = "assist-opencode-go")
+                .analyze(
+                    images, 10, now, allowTextAssist = true,
+                    onLocalChecked = {
+                        local += it
+                        if (local.size == 2) {
+                            firstTwoDone.complete(Unit)
+                            awaitCancellation()
+                        }
+                    }
+                )
+        }
+        withTimeout(10_000) { firstTwoDone.await() }
+        scanning.cancelAndJoin()
+
+        // A media refresh edited one of the two already checked photos.
+        val edited = images[1].copy(dateModified = now + 1000)
+        val fresh = listOf(images[0], edited) + images.drop(2)
+        val resumed = resumeLocalIntentChecks(local, fresh, now + 1000)
+        assertEquals(listOf(images[0]), resumed.map { it.image })
+        val next = IntentBatchAnalyzer(context, recognizer, cache)
+            .analyze(fresh, 10, now + 1000, previouslyChecked = resumed)
+        assertEquals(3, next.ocrAttemptCount)
+        assertEquals(fresh, next.checkedCandidates.map { it.image })
+        assertEquals(5, recognizer.calls)
+        assertEquals(0, next.assistRequestCount)
+        assertTrue(resumeLocalIntentChecks(local, emptyList(), now).isEmpty())
     }
 
     private fun photo(id: Long, savedAtMillis: Long = now - 10L * 86_400_000L): ImageFile {
