@@ -607,9 +607,14 @@ internal class IntentBatchPageBenchmark {
                 if (row?.isClickable == true && row.isVisibleToUser) {
                     val rowBounds = Rect().also(row::getBoundsInScreen)
                     val listBounds = row.parent?.let { Rect().also(it::getBoundsInScreen) }
-                    if (listBounds != null && !rowBounds.isEmpty && Rect.intersects(rowBounds, listBounds)) {
+                    if (listBounds != null && !listBounds.isEmpty) {
                         viewport = listBounds
-                        rowsInViewport += rowBounds.top to checkNotNull(name)
+                        // LazyColumn may expose a clipped or recycled edge node while scrolling.
+                        // Read the name and position only from a fully visible row and its own thumbnail.
+                        val thumbnail = Rect().also(node::getBoundsInScreen)
+                        if (rowBounds.top > listBounds.top && rowBounds.bottom < listBounds.bottom &&
+                            !thumbnail.isEmpty && rowBounds.contains(thumbnail)
+                        ) rowsInViewport += rowBounds.top to checkNotNull(name)
                     }
                 }
                 for (index in 0 until node.childCount) visit(node.getChild(index))
@@ -643,7 +648,7 @@ internal class IntentBatchPageBenchmark {
                 "Missing candidate list bounds after reading ${seenNames.size} rows: $tiers ($protectedSummary)"
             }
             val from = list.top + list.height() * 2 / 3
-            val to = from - list.height() / 4
+            val to = from - list.height() / 6
             shell("input swipe ${list.centerX()} $from ${list.centerX()} $to 650")
             SystemClock.sleep(400)
         }
