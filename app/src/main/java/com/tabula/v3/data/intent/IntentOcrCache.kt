@@ -19,7 +19,7 @@ class IntentOcrCache internal constructor(
         context, File(context.cacheDir, "intent-ocr-v1.db").absolutePath, null, 1
     ) {
         override fun onConfigure(db: SQLiteDatabase) {
-            db.execSQL("PRAGMA secure_delete = ON")
+            db.rawQuery("PRAGMA secure_delete = ON", null).use { it.moveToFirst() }
         }
 
         override fun onCreate(db: SQLiteDatabase) {

@@ -264,10 +264,10 @@ class IntentBatchAnalyzer(
                 publishChecked(index + 1)
                 continue
             }
-            if (maxOcrAttempts != null && ocrCount == maxOcrAttempts) break
             val remembered = ocrCache?.let {
                 withContext(Dispatchers.IO) { it.read(recognizer.engineId, fingerprint) }
             }
+            if (remembered == null && maxOcrAttempts != null && ocrCount == maxOcrAttempts) break
             val ocr = remembered ?: runCatching { recognizeOne(image, timings) }.getOrElse { error ->
                 if (error is CancellationException) throw error
                 OcrResult.Failed(error.javaClass.simpleName)
