@@ -47,7 +47,9 @@ class ArchiveSheetRealDeckDeviceTest {
 
     @Test
     fun realDeckArchiveEvidence() {
-        val paired = InstrumentationRegistry.getArguments().getString("archiveMode") == "paired"
+        val mode = InstrumentationRegistry.getArguments().getString("archiveMode")
+        val undoOnly = mode == "undo"
+        val paired = mode == "paired" || undoOnly
         out.mkdirs()
         File(out, "diagnostics.txt").writeText("")
         File(out, "scrolls.txt").writeText("")
@@ -89,13 +91,15 @@ class ArchiveSheetRealDeckDeviceTest {
                 for (index in 1..25) albumIds += manager.createAlbum(albumName(index)).id
             }
             phase("fixture-ready")
-            val off = measure("off", false, if (paired) 3 else 1, prefs)
+            val off = if (undoOnly) emptyList() else measure("off", false, if (paired) 3 else 1, prefs)
             if (paired) {
-                val on = measure("on", true, 3, prefs)
-                val changed = off.zip(on).count { (a, b) -> a != b }
-                record("title rendering changed pixels=$changed out of ${off.size}/${on.size}")
-                check(off.size == on.size && (Build.VERSION.SDK_INT >= 35 || changed == 0)) {
-                    "Unexpected API ${Build.VERSION.SDK_INT} title surface comparison: $changed"
+                if (!undoOnly) {
+                    val on = measure("on", true, 3, prefs)
+                    val changed = off.zip(on).count { (a, b) -> a != b }
+                    record("title rendering changed pixels=$changed out of ${off.size}/${on.size}")
+                    check(off.size == on.size && (Build.VERSION.SDK_INT >= 35 || changed == 0)) {
+                        "Unexpected API ${Build.VERSION.SDK_INT} title surface comparison: $changed"
+                    }
                 }
                 prefs.themeMode = ThemeMode.DARK
                 prefs.liquidGlassLabEnabled = false
@@ -110,13 +114,13 @@ class ArchiveSheetRealDeckDeviceTest {
                     val reference = captureDeck("first-deck")
                     var window = openSheet("dark-on")
                     screenshot("dark-on", window)
-                    val firstPatch = if (observeNativeList) readPatch("dark-first", reference) else null
+                    val firstPatch = if (observeNativeList && !undoOnly) readPatch("dark-first", reference) else null
                     reference.recycle()
                     if (firstPatch != null) {
                         check(firstPatch.isWarm() == first)
                         verifyBitmapReuse("dark-first")
                     }
-                    else check(readBackdrop()?.sampled != true)
+                    else if (!undoOnly) check(readBackdrop()?.sampled != true)
                     shell("input keyevent KEYCODE_BACK")
                     val deck = waitForWindow("switch Deck photo", deckHint)
                     val screen = Rect().also(deck.window::getBoundsInScreen)
@@ -135,7 +139,7 @@ class ArchiveSheetRealDeckDeviceTest {
                         val secondPatch = readPatch("dark-second", newReference)
                         check(secondPatch.bounds == firstPatch.bounds && secondPatch.isWarm() == second)
                         verifyBitmapReuse("dark-second")
-                    } else check(readBackdrop()?.sampled != true)
+                    } else if (!undoOnly) check(readBackdrop()?.sampled != true)
                     newReference.recycle()
                     val album = visibleRows(window.root).minBy { it.first }
                     tap(bounds(album.second))
@@ -244,32 +248,48 @@ class ArchiveSheetRealDeckDeviceTest {
         check(patch.left > source.left && patch.top > source.top &&
             patch.right < source.right && patch.bottom < source.bottom &&
             patch.width > 0 && patch.height > 0) { "$label: sample escaped photo $reading" }
-        val screenshot = requireNotNull(automation.takeScreenshot())
-        val points = buildList {
-            for (y in patch.top + 2 until patch.bottom - 2) {
-                for (x in patch.left + patch.width / 4 until patch.right - patch.width / 4) {
-                    add(screenshot.getPixel(x, y))
+        fun greenDelta(bitmap: Bitmap): Double {
+            fun half(from: Int, to: Int): Double = (from until to).map { x ->
+                Color.green(bitmap.getPixel(x, patch.top + 3))
+            }.average()
+            return half(patch.left + patch.width / 8, patch.left + patch.width / 3) -
+                half(patch.right - patch.width / 3, patch.right - patch.width / 8)
+        }
+        val deckDelta = deck?.let(::greenDelta)
+        check(deckDelta == null || abs(deckDelta) > 18)
+        val visibleBy = SystemClock.uptimeMillis() + 2_000
+        var last: Patch? = null
+        var lastLandmark: Double? = null
+        do {
+            val screenshot = requireNotNull(automation.takeScreenshot())
+            try {
+                val points = buildList {
+                    for (y in patch.top + 2 until patch.bottom - 2) {
+                        for (x in patch.left + patch.width / 4 until patch.right - patch.width / 4) {
+                            add(screenshot.getPixel(x, y))
+                        }
+                    }
                 }
+                check(points.isNotEmpty())
+                val result = Patch(patch, points.map(Color::red).average().toInt(), points.map(Color::blue).average().toInt())
+                val patchDelta = deckDelta?.let { greenDelta(screenshot) }
+                last = result
+                lastLandmark = patchDelta
+                if (readBackdrop() == reading && abs(result.red - result.blue) > 30 &&
+                    (deckDelta == null || (patchDelta != null && abs(patchDelta) > 8 && deckDelta * patchDelta > 0))
+                ) {
+                    if (deckDelta != null) record("$label spatial landmark at $patch: deck=$deckDelta sampled=$patchDelta")
+                    save(screenshot, "sample-$label")
+                    record("$label source=$source patch=$result pixels=" + points.size)
+                    return result
+                }
+                if (SystemClock.uptimeMillis() >= visibleBy) save(screenshot, "sample-$label-failure")
+            } finally {
+                screenshot.recycle()
             }
-        }
-        check(points.isNotEmpty())
-        if (deck != null) {
-            fun greenDelta(bitmap: Bitmap): Double {
-                fun half(from: Int, to: Int): Double = (from until to).map { x ->
-                    Color.green(bitmap.getPixel(x, patch.top + 3))
-                }.average()
-                return half(patch.left + patch.width / 8, patch.left + patch.width / 3) -
-                    half(patch.right - patch.width / 3, patch.right - patch.width / 8)
-            }
-            val deckDelta = greenDelta(deck)
-            val patchDelta = greenDelta(screenshot)
-            record("$label spatial landmark at $patch: deck=$deckDelta sampled=$patchDelta")
-            check(abs(deckDelta) > 18 && abs(patchDelta) > 8 && deckDelta * patchDelta > 0)
-        }
-        save(screenshot, "sample-$label")
-        val result = Patch(patch, points.map(Color::red).average().toInt(), points.map(Color::blue).average().toInt())
-        record("$label source=$source patch=$result pixels=" + points.size)
-        return result
+            SystemClock.sleep(80)
+        } while (SystemClock.uptimeMillis() <= visibleBy + 80)
+        error("$label: sampled pixels did not settle at $patch: $last, deck=$deckDelta sampled=$lastLandmark")
     }
 
     private fun measure(label: String, enabled: Boolean, rounds: Int, prefs: AppPreferences): List<Int> {
