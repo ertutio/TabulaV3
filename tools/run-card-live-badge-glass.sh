@@ -18,8 +18,8 @@ adb shell dumpsys window windows > evidence/windows.txt
 adb logcat -d -v threadtime > evidence/logcat.txt
 adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/card-live-glass evidence/measurements || true
 test "$instrument_status" -eq 0
-grep -Fx 'OK (2 tests)' evidence/instrumentation.txt
-for label in light-off light-on dark-off dark-on; do
+grep -Fx 'OK (3 tests)' evidence/instrumentation.txt
+for label in {shuffle,draw}-{light,dark}-{off,on}; do
   test -s "evidence/measurements/$label-framestats.txt"
   test "$(find evidence/measurements -name "$label-*-badge.png" -type f | wc -l)" -eq 2
   grep -E "^$label sdk=.*monotonicNs=.* rows=[1-9][0-9]* gestures=4$" evidence/measurements/diagnostics.txt

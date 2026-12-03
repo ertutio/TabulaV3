@@ -14,6 +14,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,7 +66,8 @@ fun ImageCard(
     badges: List<String> = emptyList(),
     contentScaleMode: ContentScale = ContentScale.Crop,
     isCurrentDeckCard: Boolean = false,
-    isDeckCardSettled: Boolean = false
+    isDeckCardSettled: Boolean = false,
+    onPhotoDecoded: ((ImageFile, Bitmap?) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val imageLoader = CoilSetup.getImageLoader(context)
@@ -108,6 +110,10 @@ fun ImageCard(
     val useLiveBadgeBackdrop = isCurrentDeckCard && CARD_LIVE_BADGE in badges &&
         LocalLiquidGlassEnabled.current && Build.VERSION.SDK_INT >= 35
     val observeBadge = BuildConfig.DEBUG && isCurrentDeckCard && CardLiveBadgeProbe.enabled
+    val currentCacheKey by rememberUpdatedState(cacheKey)
+    val currentImageFile by rememberUpdatedState(imageFile)
+    val currentPhotoDecoded by rememberUpdatedState(onPhotoDecoded)
+    val observePhotoDecode = isCurrentDeckCard || onPhotoDecoded != null
     var decodedBitmap by remember(cacheKey) { mutableStateOf<Bitmap?>(null) }
     var imageWindow by remember(cacheKey) { mutableStateOf<IntRect?>(null) }
     var badgeWindow by remember(cacheKey) { mutableStateOf<IntRect?>(null) }
@@ -115,6 +121,13 @@ fun ImageCard(
         useLiveBadgeBackdrop, isDeckCardSettled, decodedBitmap, imageWindow, contentScaleMode
     )
     val backdrop = if (isCurrentDeckCard) rememberLiquidGlassBackdropState() else null
+
+    fun recordPhotoDecode(bitmap: Bitmap?) {
+        if (cacheKey != currentCacheKey) return
+        if (isCurrentDeckCard) decodedBitmap = bitmap
+        currentPhotoDecoded?.invoke(currentImageFile, bitmap)
+    }
+
     if (observeBadge) {
         val observer: () -> CardLiveBadgeObservation = {
             CardLiveBadgeObservation(
@@ -167,11 +180,13 @@ fun ImageCard(
                     Modifier.onGloballyPositioned { imageWindow = it.boundsInWindow().toIntRect() }
                 } else Modifier
             ),
-            onLoading = if (isCurrentDeckCard) ({ decodedBitmap = null }) else null,
-            onError = if (isCurrentDeckCard) ({ decodedBitmap = null }) else null,
-            onSuccess = if (isCurrentDeckCard) ({ state ->
-                if (state.result.request.memoryCacheKey?.key == cacheKey) {
-                    decodedBitmap = (state.result.drawable as? BitmapDrawable)?.bitmap
+            onLoading = if (observePhotoDecode) ({ recordPhotoDecode(null) }) else null,
+            onError = if (observePhotoDecode) ({ state ->
+                if (state.result.request.memoryCacheKey?.key == cacheKey) recordPhotoDecode(null)
+            }) else null,
+            onSuccess = if (observePhotoDecode) ({ state ->
+                if (state.result.request.memoryCacheKey?.key == cacheKey && cacheKey == currentCacheKey) {
+                    recordPhotoDecode((state.result.drawable as? BitmapDrawable)?.bitmap)
                 }
             }) else null
         )

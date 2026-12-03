@@ -38,7 +38,12 @@ class CardLiveBadgeRealDeckDeviceTest {
     private val resolver = context.contentResolver
 
     @Test
-    fun measureSameBadgeAndSwipeBetweenPhotos() {
+    fun shuffleBetweenPhotos() = measureSameBadgeAndSwipeBetweenPhotos(SwipeStyle.SHUFFLE)
+
+    @Test
+    fun drawAndRecallPhotos() = measureSameBadgeAndSwipeBetweenPhotos(SwipeStyle.DRAW)
+
+    private fun measureSameBadgeAndSwipeBetweenPhotos(style: SwipeStyle) {
         evidence.mkdirs()
         val prefs = AppPreferences(context)
         val oldSettings = listOf(
@@ -53,7 +58,7 @@ class CardLiveBadgeRealDeckDeviceTest {
             prefs.hasAcknowledgedDisclaimer = true
             prefs.recommendMode = RecommendMode.RANDOM_WALK
             prefs.tagSelectionMode = TagSelectionMode.LIST_POPUP
-            prefs.swipeStyle = SwipeStyle.SHUFFLE
+            prefs.swipeStyle = style
             prefs.cardStyleMode = CardStyleMode.FIXED
             prefs.showMotionBadges = true
             val permission = if (Build.VERSION.SDK_INT >= 33) "android.permission.READ_MEDIA_IMAGES"
@@ -63,8 +68,8 @@ class CardLiveBadgeRealDeckDeviceTest {
             photos += putPhoto(1)
             for (theme in listOf(ThemeMode.LIGHT, ThemeMode.DARK)) {
                 prefs.themeMode = theme
-                val off = measure(theme, false, prefs, photos)
-                val on = measure(theme, true, prefs, photos)
+                val off = measure(style, theme, false, prefs, photos)
+                val on = measure(style, theme, true, prefs, photos)
                 for (photo in photos) {
                     val a = off.getValue(photo.toString())
                     val b = on.getValue(photo.toString())
@@ -102,7 +107,7 @@ class CardLiveBadgeRealDeckDeviceTest {
                 }
             }
         } catch (failure: Throwable) {
-            automation.takeScreenshot()?.let { save(it, "failure") }
+            automation.takeScreenshot()?.let { save(it, "${style.name.lowercase()}-failure") }
             throw failure
         } finally {
             test.runOnMainSync {
@@ -123,13 +128,14 @@ class CardLiveBadgeRealDeckDeviceTest {
     }
 
     private fun measure(
+        style: SwipeStyle,
         theme: ThemeMode,
         enabled: Boolean,
         prefs: AppPreferences,
         photos: List<Uri>
     ): Map<String, Capture> {
         prefs.liquidGlassLabEnabled = enabled
-        val label = "${theme.name.lowercase()}-${if (enabled) "on" else "off"}"
+        val label = "${style.name.lowercase()}-${theme.name.lowercase()}-${if (enabled) "on" else "off"}"
         val expected = enabled && Build.VERSION.SDK_INT >= 35
         return ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             val screenOffset = IntArray(2)
@@ -144,13 +150,13 @@ class CardLiveBadgeRealDeckDeviceTest {
             check(photos.any { it.toString() == current.photoUri })
             val labeledPhotos = photos.map(Uri::toString)
             val captures = linkedMapOf(current.photoUri to capture(label, current, screenOffset, photos))
-            var direction = -1
+            var direction = if (style == SwipeStyle.DRAW) 1 else -1
             val initial = current.photoUri
-            swipe(label, current, screenOffset, direction)
+            swipe(label, current, screenOffset, direction, captureHeld = true)
             current = waitForCard("$label initial swipe release", expected)
-            if (current.photoUri == initial) {
+            if (style == SwipeStyle.SHUFFLE && current.photoUri == initial) {
                 direction = 1
-                swipe(label, current, screenOffset, direction)
+                swipe(label, current, screenOffset, direction, captureHeld = true)
                 current = waitForCard("$label reverse probe release", expected)
             }
             check(current.photoUri != initial && current.photoUri in labeledPhotos) {
@@ -214,7 +220,13 @@ class CardLiveBadgeRealDeckDeviceTest {
         error("$stage: missing expected active card observation")
     }
 
-    private fun swipe(label: String, current: CardLiveBadgeObservation, offset: IntArray, direction: Int) {
+    private fun swipe(
+        label: String,
+        current: CardLiveBadgeObservation,
+        offset: IntArray,
+        direction: Int,
+        captureHeld: Boolean = false
+    ) {
         val image = requireNotNull(current.imageWindow)
         val x = (image.left + image.right) / 2f + offset[0]
         val y = (image.top + image.bottom) / 2f + offset[1]
@@ -229,6 +241,11 @@ class CardLiveBadgeRealDeckDeviceTest {
             val moving = await("$label held swipe", 2_000) { !it.settled }
             check(moving.photoUri == current.photoUri && !moving.eligibleSource && moving.backdrop == null)
             record("$label held direction=$direction photo=${moving.photoUri} settled=false sampled=false")
+            if (captureHeld) {
+                val held = requireNotNull(automation.takeScreenshot()) { "$label held capture unavailable" }
+                val side = if (direction > 0) "right" else "left"
+                save(held, "$label-${moving.photoUri.substringAfterLast('/')}-held-$side")
+            }
         } finally {
             inject(downTime, MotionEvent.ACTION_UP, x + travel, y)
         }
