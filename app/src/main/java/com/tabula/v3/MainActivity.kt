@@ -189,6 +189,7 @@ import com.tabula.v3.data.intent.OpenCodeGoTextAssist
 import com.tabula.v3.data.intent.IntentBatch
 import com.tabula.v3.data.intent.IntentBatchAnalyzer
 import com.tabula.v3.data.intent.IntentOcrCache
+import com.tabula.v3.data.intent.resumeLocalIntentChecks
 import com.tabula.v3.data.intent.IntentBatchBuilder
 import com.tabula.v3.data.intent.IntentBatchProgress
 import com.tabula.v3.data.intent.IntentTesseractFactory
@@ -227,6 +228,12 @@ private data class IntentSelectionSnapshot(
     fun matches(image: ImageFile): Boolean =
         contentDigest == IntentCommitGuard.contentDigest(image) && dateAdded == image.dateAdded
 }
+
+private data class PausedIntentScan(
+    val sourceKeys: Set<String>,
+    val checked: List<IntentCandidate>,
+    val selections: Map<String, IntentSelectionSnapshot>
+)
 
 private data class IntentScan(
     val images: List<ImageFile>,
@@ -758,6 +765,8 @@ private fun TabulaApp(
     // 最后一项默认 false，且只对当前这批生效，离开页面不复用。
     var intentBatch by remember { mutableStateOf<IntentBatch?>(null) }
     var intentScan by remember { mutableStateOf<IntentScan?>(null) }
+    val localIntentChecks = remember { linkedMapOf<String, IntentCandidate>() }
+    var pausedIntentScan by remember { mutableStateOf<PausedIntentScan?>(null) }
     var intentSelectionNotice by remember { mutableStateOf<String?>(null) }
     var intentMediaRefreshPending by remember { mutableStateOf(false) }
     var intentMediaRevision by remember { mutableIntStateOf(mediaAccessRevision) }
@@ -1256,7 +1265,14 @@ private fun TabulaApp(
      * 集中返回处理里也调用它（见渲染容器那一节）。
      */
     fun leaveIntentBatch() {
+        val selections = intentScan?.pendingSelections.orEmpty() + intentScan?.checked.orEmpty()
+            .filter { intentIdentityOf(it) in intentBatchSelectedKeys }
+            .associate { intentIdentityOf(it) to IntentSelectionSnapshot(it.image) }
+        pausedIntentScan = localIntentChecks.values.takeIf { it.isNotEmpty() }?.let {
+            PausedIntentScan(preferences.stagedCleanupSourceKeys, it.toList(), selections)
+        }
         invalidateIntentBatch()
+        localIntentChecks.clear()
         // 离开后不再保留任何一批的界面状态，避免下次进入看到失效的旧列表
         intentBatch = null
         intentBatchSelectedKeys = emptySet()
@@ -1471,6 +1487,13 @@ private fun TabulaApp(
                             cacheReader = segmentStart.cacheReader,
                             publishAfterOcrAttempts = INTENT_FIRST_PUBLICATION_OCR_ATTEMPTS.takeIf { earlyPublication },
                             publishLocalBeforeAssist = INTENT_FIRST_PUBLICATION_OCR_ATTEMPTS.takeIf { allowAssist },
+                            onLocalChecked = { candidate ->
+                                withContext(Dispatchers.Main.immediate) {
+                                    if (intentBatchGeneration.get() == generationAtStart) {
+                                        localIntentChecks[intentIdentityOf(candidate)] = candidate
+                                    }
+                                }
+                            },
                             onPartialResult = { partial, commit ->
                                 withContext(Dispatchers.Main.immediate) {
                                     commit {
@@ -1551,8 +1574,10 @@ private fun TabulaApp(
         runIntentBatchAnalysis(revokeAssist = false, recheckSelections = true)
 
     /** 批次内容变了（提交 / 长期保留 / 范围变化 / 手动重来）：吊销授权后重建。 */
-    fun rebuildIntentBatch(recheckSelections: Boolean = false, undoReceipt: Long? = null) =
+    fun rebuildIntentBatch(recheckSelections: Boolean = false, undoReceipt: Long? = null) {
+        localIntentChecks.clear()
         runIntentBatchAnalysis(revokeAssist = true, recheckSelections = recheckSelections, undoReceipt = undoReceipt)
+    }
 
     /**
      * 用户切换文字辅助的**服务**（DeepSeek ↔ OpenCode Go）。
@@ -1621,8 +1646,43 @@ private fun TabulaApp(
         intentBatchEngineNote = null
         intentBatchStatus = ""
         currentScreen = AppScreen.INTENT_BATCH
-        // 进新批次 = 重建：旧授权作废、按本地模式分析
-        rebuildIntentBatch()
+        val paused = pausedIntentScan
+        pausedIntentScan = null
+        val fresh = stagedCleanupSelection?.allCandidateImages.orEmpty()
+        val now = System.currentTimeMillis()
+        val checked = if (paused != null && paused.sourceKeys == preferences.stagedCleanupSourceKeys) {
+            resumeLocalIntentChecks(paused.checked, fresh, now)
+        } else {
+            emptyList()
+        }
+        if (checked.isEmpty()) {
+            rebuildIntentBatch()
+            return
+        }
+        val checkedKeys = checked.mapTo(mutableSetOf(), ::intentIdentityOf)
+        val selections = paused?.selections.orEmpty()
+        intentBatchSelectedKeys = checked.filter { candidate ->
+            candidate.verdict.recommendation.isCleanable &&
+                selections[intentIdentityOf(candidate)]?.matches(candidate.image) == true
+        }.mapTo(mutableSetOf(), ::intentIdentityOf)
+        val resumedImages = checked.map { it.image } + fresh.filterNot { cleanupIdentityKey(it) in checkedKeys }
+        localIntentChecks.clear()
+        checked.associateByTo(localIntentChecks, ::intentIdentityOf)
+        intentScan = IntentScan(
+            images = resumedImages,
+            nowMillis = now,
+            timeZone = java.util.TimeZone.getDefault(),
+            retainedKeys = stagedCleanupRetainedKeys,
+            usedTextAssist = false,
+            cacheReader = intentVerdictCache.snapshotReader(),
+            checked = checked,
+            pendingSelections = selections.filterKeys { it !in checkedKeys }
+        )
+        intentBatch = IntentBatchBuilder.assembleCandidates(checked, MAX_INTENT_BATCH)
+        intentBatchStatus = "已恢复 ${checked.size} 张检查结果"
+        if (checked.size < resumedImages.size) {
+            runIntentBatchAnalysis(revokeAssist = false, continuing = true, continueToEnd = true)
+        }
     }
 
     fun reconcilePublishedIntentScan() {
@@ -3309,6 +3369,7 @@ private fun TabulaApp(
                 },
                 onNavigateBack = { currentScreen = AppScreen.DECK },
                 onChangeSources = {
+                    pausedIntentScan = null
                     preferences.stagedCleanupSourceKeys = emptySet()
                     preferences.hasStagedCleanupSourceChoice = false
                     stagedCleanupSelectedKeys = emptySet()

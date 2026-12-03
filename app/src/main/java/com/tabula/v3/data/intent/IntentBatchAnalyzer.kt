@@ -109,6 +109,7 @@ class IntentBatchAnalyzer(
         onPartialResult: (suspend (Analysis, commit: (() -> Unit) -> Boolean) -> Boolean)? = null,
         onCompleteResult: (suspend (Analysis, commit: (() -> Unit) -> Boolean) -> Boolean)? = null,
         publishLocalBeforeAssist: Int? = null,
+        onLocalChecked: (suspend (IntentCandidate) -> Unit)? = null,
         onProgress: (suspend (IntentBatchProgress) -> Unit)? = null
     ): Analysis = withContext(Dispatchers.Default) {
         val startedAt = System.currentTimeMillis()
@@ -239,6 +240,13 @@ class IntentBatchAnalyzer(
             }
         }
 
+        suspend fun checkpointLatest() {
+            if (onLocalChecked != null) {
+                val local = classify(inputs.lastIndex).single().toCandidate()
+                if (!local.verdict.assistantUsed) onLocalChecked(local)
+            }
+        }
+
         for (index in previouslyChecked.size until images.size) {
             if (assistEnabled && inputs.size == publishLocalBeforeAssist) {
                 classifiedPrefix = classify(fromIndex = 0)
@@ -261,6 +269,7 @@ class IntentBatchAnalyzer(
                     ocrConfidence = cached.ocrConfidence,
                     precomputedVerdict = cached
                 )
+                checkpointLatest()
                 publishChecked(index + 1)
                 continue
             }
@@ -312,6 +321,7 @@ class IntentBatchAnalyzer(
                 ocrLines = lines,
                 ocrConfidence = confidence
             )
+            if (ocr is OcrResult.Success || ocr == OcrResult.Empty) checkpointLatest()
             publishChecked(index + 1)
             if (remembered == null && ocrCount == publishAfterOcrAttempts && index + 1 < images.size) {
                 ensureActive()
