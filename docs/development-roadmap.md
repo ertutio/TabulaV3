@@ -77,7 +77,7 @@
 
 **历史试点结果（#95 实现分支，2026-11-25，50 张合成样图）**：规则级前 10 张可清 10/10、应留图误入 0（「按存入时间」组 9/10，但最老只到 10 天，看不见更旧的明确过期项）；真实 OCR 端到端应清 29 张里推荐 25 张，应留图误入 0、保护类被推荐 0。**文字辅助没有增加前 10 张的可清数量**，真实图库的收益仍待验证。完整条件与数据见[试点报告](intent-batch-pilot-report-2026-11-25.md)。
 
-**发布体积（Release，同一基底与构建配置）**：通用包 27.28 → 56.63 MiB（+29.35 MiB，其中 Tesseract 原生库 27.48 MiB 占该包 48.5%、语言模型 1.65 MiB）；只打 arm64-v8a 时 27.23 → 36.17 MiB（+8.95 MiB，OCR 合计 8.82 MiB）。该次试点的构建未启用 ABI splits，数据用于评估通用包与按 ABI 分发的成本。真机 arm64 的 OCR 耗时仍未验证（模拟器 432–583 ms、CI 2 核 runner 1062 ms 只是参考）。
+**发布体积（Release，同一基底与构建配置）**：通用包 27.28 → 56.63 MiB（+29.35 MiB，其中 Tesseract 原生库 27.48 MiB 占该包 48.5%、语言模型 1.65 MiB）；只打 arm64-v8a 时 27.23 → 36.17 MiB（+8.95 MiB，OCR 合计 8.82 MiB）。该次试点的构建未启用 ABI splits，数据用于评估通用包与按 ABI 分发的成本。此次体积试产与下文的 ARM 真机页面计时分别记录。
 
 **验收标准**：
 
@@ -91,6 +91,10 @@
 8. Key 管理：App 私有且排除备份与迁移的文件，支持重填、更换、删除，不进日志、崩溃报告或导出。
 9. 可复现证据：50 张样图可确定性重建；规则、请求体、缓存、真实 OCR 与页面流程各有测试；未验证项在 PR 正文如实列出。
 
-**后续验证。** [#109](https://github.com/ertutio/TabulaV3/pull/109) 已交付检查进度与停止，[#110](https://github.com/ertutio/TabulaV3/pull/110) 已交付缓存复用、优惠到期和即时快讯满 7 天后的重判。[#112](https://github.com/ertutio/TabulaV3/pull/112) 正在用云端固定夹具补验大量图片首次扫描。
+**扫描进度与缓存。** 分段扫描、默认 1,200 条缓存、前台继续扫完和首批提前展示均已合入。[#119](https://github.com/ertutio/TabulaV3/pull/119) · [#125](https://github.com/ertutio/TabulaV3/pull/125) · [#130](https://github.com/ertutio/TabulaV3/pull/130) · [#137](https://github.com/ertutio/TabulaV3/pull/137)
+
+一加 PLR110（API 37）在 `025a58d9` 上用 96 张固定截图单轮测量，本地 OCR 路径与当时主线 `612eab56` 一致。点击后 0.294 秒显示准备状态，0.478 秒显示首个数字进度，3.044 秒首张可勾选，51.238 秒全扫完成（含手动继续与页面观测）。同进程重开同来源为 0.276 秒，96 次缓存命中，额外识别 0 次。[一加真机记录与原始数据](https://github.com/ertutio/TabulaV3/blob/82e1a2805313e50b5d2f99b7dc095dc64b476306/benchmark/results/archive-sheet-glass-oneplus-20261203/README.md)
+
+扫描期间至完成时一直显示已选 1 张，最终同一媒体身份未再次回读。真实个人图库的前十张可清数量与应留误入数留待日常试用。分享中转按维护者要求跳过本轮真机测试。
 
 规则参考：[Paperless-ngx 文本匹配](https://github.com/paperless-ngx/paperless-ngx/blob/dev/docs/advanced_usage.md#matching)、[支付凭证字段规则](https://github.com/Magicalife/openclaw-voucher-ocr)；[Microsoft 中文日期正则](https://github.com/microsoft/Recognizers-Text/blob/master/Patterns/Chinese/Chinese-DateTime.yaml)和[时间测试样例](https://github.com/microsoft/Recognizers-Text/tree/master/Specs/DateTime/Chinese)用于提取候选时间，不负责判定过期；[Pickup Code](https://github.com/zixij644-elaborate/pickup-code-app)（GPL-3.0）借鉴截图取件/取餐的识别线索，不直接移植代码；[百度网盘官方说明](https://github.com/baidu-netdisk/bdpan-storage/blob/main/skills/baidu-drive/SKILL.md)帮助区分分享格式与失效状态，不接 CLI、不查询链接。没有通用规则库可以直接判定哪些截图该清。
