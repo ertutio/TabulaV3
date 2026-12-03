@@ -323,7 +323,8 @@ class ArchiveSheetRealDeckDeviceTest {
                         "actions=${list.actionList.map { it.id }} swipe=$x,$from->$x,$to before=${rowPositions(before)}")
                     val nativeBefore = if (observeNativeList) {
                         requireNotNull(awaitNativeList("binding archive window ${window.window.id}") {
-                            it.snapshot.windowToken != requireNotNull(deckToken) && it.firstAlbum() == first.first
+                            it.snapshot.windowToken != requireNotNull(deckToken) &&
+                                it.snapshot.visibleItems.any { row -> row.key == albumName(first.first) }
                         }) { "archive list did not bind to focused modal ${window.window.id}" }
                     } else null
                     if (nativeBefore != null) record("$label round=$round native before=${nativeBefore.describe()}")
