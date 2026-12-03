@@ -1,0 +1,6 @@
+         1796267364.917 11739 28740 I IntentBatchCache: prepare thread=DefaultDispatcher-worker-6 main=false existing=48 incoming=24 evicted=0 elapsedUs=989
+         1796267364.918 11739 11739 I IntentBatchCache: apply thread=main main=true existing=48 incoming=24 evicted=0 elapsedUs=80
+         1796267364.919 11739 11739 I IntentBatchBenchmark: finished=313866447 analyzerMs=14177 attempts=24 hits=0 decoded=24 decodeNanos=1404256042 recognitionNanos=12481662495 checked=72 total=96
+         1796267378.747 11739 28740 I IntentBatchCache: prepare thread=DefaultDispatcher-worker-6 main=false existing=72 incoming=24 evicted=0 elapsedUs=730
+         1796267378.747 11739 11739 I IntentBatchCache: apply thread=main main=true existing=72 incoming=24 evicted=0 elapsedUs=98
+         1796267378.749 11739 11739 I IntentBatchBenchmark: finished=313880276 analyzerMs=13827 attempts=24 hits=0 decoded=24 decodeNanos=1065182809 recognitionNanos=12538021557 checked=96 total=96
