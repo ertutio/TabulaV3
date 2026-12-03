@@ -141,25 +141,6 @@ internal fun RecycleVisualComparison(
                     TextButton(onClick = { showDetails = true }, colors = colors) { Text("详情") }
                 }
             }
-            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                val image = ready
-                val message = when {
-                    unavailableSource || unavailable -> "这张照片已无法比较"
-                    search?.checked == 0 && (search?.unreadable ?: 0) > 0 -> "无法读取待比较的图库照片"
-                    candidates?.isEmpty() == true -> "在已检查的图库照片中未找到可能的版本"
-                    else -> null
-                }
-                when {
-                    image != null -> PhotoComparisonImage(image, comparisonState, Modifier.fillMaxSize())
-                    message != null -> Text(
-                        message,
-                        Modifier.padding(horizontal = 24.dp),
-                        color = Color.White,
-                        textAlign = TextAlign.Center
-                    )
-                    else -> CircularProgressIndicator(color = Color.White)
-                }
-            }
             if (!candidates.isNullOrEmpty()) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = { index-- }, enabled = index > 0, colors = colors) { Text("上一张") }
@@ -182,6 +163,25 @@ internal fun RecycleVisualComparison(
                     TextButton(onClick = { index++ }, enabled = index < candidates.size, colors = colors) {
                         Text("下一张")
                     }
+                }
+            }
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                val image = ready
+                val message = when {
+                    unavailableSource || unavailable -> "这张照片已无法比较"
+                    search?.checked == 0 && (search?.unreadable ?: 0) > 0 -> "无法读取待比较的图库照片"
+                    candidates?.isEmpty() == true -> "在已检查的图库照片中未找到可能的版本"
+                    else -> null
+                }
+                when {
+                    image != null -> PhotoComparisonImage(image, comparisonState, Modifier.fillMaxSize())
+                    message != null -> Text(
+                        message,
+                        Modifier.padding(horizontal = 24.dp),
+                        color = Color.White,
+                        textAlign = TextAlign.Center
+                    )
+                    else -> CircularProgressIndicator(color = Color.White)
                 }
             }
         }
