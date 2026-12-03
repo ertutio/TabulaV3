@@ -4,13 +4,11 @@ import android.content.ContentValues
 import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Build
+import android.os.Bundle
 import android.net.Uri
 import android.provider.MediaStore
 import android.view.accessibility.AccessibilityNodeInfo
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.ui.geometry.Rect
-import androidx.lifecycle.lifecycleScope
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tabula.v3.data.preferences.AppPreferences
@@ -19,6 +17,8 @@ import com.tabula.v3.data.preferences.ThemeMode
 import com.tabula.v3.data.repository.RecycleBinManager
 import com.tabula.v3.ui.components.liquidglass.BackdropEffectHealth
 import com.tabula.v3.ui.screens.StagedCleanupGlassProbe
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -329,22 +329,27 @@ class StagedCleanupPageFlowTest {
         report.writeText("fixture=$fixture theme=$theme sdk=" + Build.VERSION.SDK_INT + "\n")
         val photos = (1..21).map { insertPhoto(fixture = fixture) }
         waitIndexed(photos.first())
+        evidenceStage(report, "fixture indexed")
         try {
             startApp()
             openCandidateForEvidence()
+            evidenceStage(report, "real candidate visible with experiment requested")
             val supported = Build.VERSION.SDK_INT >= 35
             val offset = if (supported) findSampledOffset() else 48
             jumpForEvidence(offset)
             awaitEvidence("requested lane") { if (supported) it.hasDrawnSample() else !it.requested }
             val on = requireNotNull(StagedCleanupGlassProbe.current)
             val band = requireNotNull(on.band)
+            evidenceStage(report, "on state ready (sampled=$supported)")
             val onFrame = evidenceScreenshot(directory, "$theme-$fixture-on")
+            evidenceStage(report, "on screenshot captured")
             report.appendText("on band=$band offset=$offset $on\n")
             if (supported) {
                 shell("input tap " + band.center.x.toInt() + " " + band.center.y.toInt())
                 waitFor("选择要移入回收站的照片")
             }
             recordScroll(directory, "$theme-$fixture-on", offset, report, supported)
+            evidenceStage(report, "on scroll and recovery measured")
             if (supported) {
                 val priorDraws = on.backdrop.layerDrawCount
                 ins.runOnMainSync { on.listState.requestScrollToItem(99) }
@@ -361,6 +366,7 @@ class StagedCleanupPageFlowTest {
             awaitEvidence("disabled lane") { !it.requested }
             assertEquals(band, requireNotNull(StagedCleanupGlassProbe.current).band)
             val offFrame = evidenceScreenshot(directory, "$theme-$fixture-off")
+            evidenceStage(report, "off screenshot captured")
             compareGlassEvidence(onFrame, offFrame, band, supported, report)
             onFrame.recycle()
             offFrame.recycle()
@@ -381,9 +387,15 @@ class StagedCleanupPageFlowTest {
             assertTrue("Selected fixture $name did not reach recycle bin",
                 bin.loadRecycleBin().any { it.uri in photos && it.displayName == name })
             report.appendText("selected_and_submitted=$name\n")
+            evidenceStage(report, "selected URI verified in recycle bin")
         } finally {
             StagedCleanupGlassProbe.enabled = false
         }
+    }
+
+    private fun evidenceStage(report: File, stage: String) {
+        report.appendText("stage=$stage\n")
+        ins.sendStatus(2, Bundle().apply { putString("stream", "staged glass: $stage\n") })
     }
 
     private fun openCandidateForEvidence() {
@@ -451,16 +463,20 @@ class StagedCleanupPageFlowTest {
         return bitmap
     }
 
-    private fun recordScroll(directory: File, lane: String, offset: Int, report: File, mustResume: Boolean) {
-        val viewport = requireNotNull(StagedCleanupGlassProbe.current).listState
+    private suspend fun recordScroll(directory: File, lane: String, offset: Int, report: File, mustResume: Boolean) {
+        val reading = requireNotNull(StagedCleanupGlassProbe.current)
+        val band = requireNotNull(reading.band)
+        val density = ctx.resources.displayMetrics.density
+        val x = band.center.x.toInt()
+        val bottom = (band.top - 60 * density).toInt()
+        val top = (band.top - 160 * density).toInt()
         shell("dumpsys gfxinfo " + ctx.packageName + " reset")
-        val before = requireNotNull(StagedCleanupGlassProbe.current).backdrop.layerDrawCount
-        ins.runOnMainSync {
-            (requireNotNull(activity) as MainActivity).lifecycleScope.launch {
-                viewport.animateScrollBy(100f, tween(durationMillis = 800))
-            }
+        val before = reading.backdrop.layerDrawCount
+        coroutineScope {
+            val swipe = launch(Dispatchers.IO) { shell("input swipe $x $bottom $x $top 800") }
+            awaitEvidence("scroll fallback $lane") { it.scrolling && !it.requested }
+            swipe.join()
         }
-        awaitEvidence("scroll fallback $lane") { it.scrolling && !it.requested }
         awaitEvidence("scroll settled $lane") { !it.scrolling }
         jumpForEvidence(offset)
         awaitEvidence("stable redraw $lane") { if (mustResume) it.hasDrawnSample() else !it.requested }
