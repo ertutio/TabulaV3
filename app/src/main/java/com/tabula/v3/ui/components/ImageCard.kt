@@ -119,7 +119,7 @@ fun ImageCard(
         val observer: () -> CardLiveBadgeObservation = {
             CardLiveBadgeObservation(
                 imageFile.uri.toString(), isDeckCardSettled, imageWindow, badgeWindow,
-                source != null, backdrop.takeIf { source != null }
+                decodedBitmap != null, source != null, backdrop.takeIf { source != null }
             )
         }
         SideEffect { CardLiveBadgeProbe.active = observer }

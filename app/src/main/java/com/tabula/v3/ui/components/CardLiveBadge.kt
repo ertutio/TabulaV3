@@ -150,6 +150,7 @@ internal data class CardLiveBadgeObservation(
     val settled: Boolean,
     val imageWindow: IntRect?,
     val badgeWindow: IntRect?,
+    val photoDecoded: Boolean,
     val eligibleSource: Boolean,
     val backdrop: LiquidGlassBackdropState?
 )

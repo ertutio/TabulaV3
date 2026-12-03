@@ -41,7 +41,7 @@ class CardLiveBadgeMissingPhotoDeviceTest {
             compose.runOnIdle {
                 val observed = requireNotNull(CardLiveBadgeProbe.active?.invoke())
                 check(observed.settled && observed.badgeWindow != null)
-                check(!observed.eligibleSource && observed.backdrop == null)
+                check(!observed.photoDecoded && !observed.eligibleSource && observed.backdrop == null)
             }
         } finally {
             CardLiveBadgeProbe.enabled = false

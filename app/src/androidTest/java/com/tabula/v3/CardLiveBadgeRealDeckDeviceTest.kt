@@ -129,16 +129,37 @@ class CardLiveBadgeRealDeckDeviceTest {
             }
             var current = waitForCard("$label initial", expected)
             check(photos.any { it.toString() == current.photoUri })
-            val captures = linkedMapOf(current.photoUri to capture(label, current, screenOffset))
+            val labeledPhotos = photos.map(Uri::toString)
+            val captures = linkedMapOf(current.photoUri to capture(label, current, screenOffset, photos))
+            var direction = -1
+            val initial = current.photoUri
+            swipe(label, current, screenOffset, direction)
+            current = waitForCard("$label initial swipe release", expected)
+            if (current.photoUri == initial) {
+                direction = 1
+                swipe(label, current, screenOffset, direction)
+                current = waitForCard("$label reverse probe release", expected)
+            }
+            check(current.photoUri != initial && current.photoUri in labeledPhotos) {
+                "$label never switched to the other fixture photo"
+            }
+            captures[current.photoUri] = capture(label, current, screenOffset, photos)
+            direction = -direction
+            if (current.photoUri != labeledPhotos.first()) {
+                swipe(label, current, screenOffset, direction)
+                current = waitForCard("$label reset position", expected)
+                direction = -direction
+            }
+            check(current.photoUri == labeledPhotos.first())
             shell("dumpsys gfxinfo ${context.packageName} reset")
             val start = System.nanoTime()
-            for (direction in listOf(-1, 1, -1, 1)) {
+            for (round in 0 until 4) {
                 val before = current.photoUri
                 swipe(label, current, screenOffset, direction)
-                current = waitForCard("$label recovered", expected)
-                val previous = captures[current.photoUri]
-                if (previous == null) captures[current.photoUri] = capture(label, current, screenOffset)
+                current = waitForCard("$label recovered after switch ${round + 1}", expected)
+                check(current.photoUri == labeledPhotos[(round + 1) % 2])
                 record("$label release current=$before next=${current.photoUri} settled=${current.settled}")
+                direction = -direction
             }
             val end = System.nanoTime()
             val raw = shell("dumpsys gfxinfo ${context.packageName} framestats")
@@ -154,7 +175,8 @@ class CardLiveBadgeRealDeckDeviceTest {
 
     private fun waitForCard(stage: String, sampled: Boolean): CardLiveBadgeObservation =
         await(stage) { observation ->
-            observation.settled && observation.imageWindow != null && observation.badgeWindow != null &&
+            observation.settled && observation.photoDecoded &&
+                observation.imageWindow != null && observation.badgeWindow != null &&
                 if (sampled) observation.backdrop?.let {
                     it.lastPlan.useSampledBackdrop && it.primaryEffectHealth == BackdropEffectHealth.Ok &&
                         it.primaryHasDrawnCurrentPlan
@@ -211,7 +233,12 @@ class CardLiveBadgeRealDeckDeviceTest {
 
     private data class Capture(val bounds: IntRect, val pixels: List<Int>)
 
-    private fun capture(label: String, observation: CardLiveBadgeObservation, offset: IntArray): Capture {
+    private fun capture(
+        label: String,
+        observation: CardLiveBadgeObservation,
+        offset: IntArray,
+        fixtureUris: List<Uri>
+    ): Capture {
         val bounds = requireNotNull(observation.badgeWindow)
         val source = requireNotNull(observation.imageWindow)
         check(source.left < bounds.left && source.top < bounds.top &&
@@ -228,17 +255,38 @@ class CardLiveBadgeRealDeckDeviceTest {
                 record("$label ${observation.photoUri} source=$source glass=$bounds plan=$plan")
             }
         }
-        val bitmap = requireNotNull(automation.takeScreenshot()).copy(Bitmap.Config.ARGB_8888, false)
         val rect = Rect(bounds.left + offset[0], bounds.top + offset[1], bounds.right + offset[0], bounds.bottom + offset[1])
-        val name = "$label-${observation.photoUri.substringAfterLast('/')}"
-        val pixels = IntArray(rect.width() * rect.height())
-        bitmap.getPixels(pixels, 0, rect.width(), rect.left, rect.top, rect.width(), rect.height())
-        check(pixels.any { colorDistance(it, android.graphics.Color.WHITE) < 26 }) { "$name lacks white readable badge text" }
-        val crop = Bitmap.createBitmap(bitmap, rect.left, rect.top, rect.width(), rect.height())
-        save(crop, "$name-badge")
-        save(bitmap, name)
-        record("$name screenshot card=$source badge=$rect")
-        return Capture(bounds, pixels.toList())
+        val photoId = observation.photoUri.substringAfterLast('/')
+        val name = "$label-$photoId"
+        val coolPhoto = photoId == fixtureUris[1].lastPathSegment
+        val limit = SystemClock.uptimeMillis() + 3_000L
+        var previous: IntArray? = null
+        while (true) {
+            val rawScreenshot = requireNotNull(automation.takeScreenshot())
+            val screenshot = if (rawScreenshot.config == Bitmap.Config.HARDWARE) {
+                requireNotNull(rawScreenshot.copy(Bitmap.Config.ARGB_8888, false)).also { rawScreenshot.recycle() }
+            } else rawScreenshot
+            val pixels = IntArray(rect.width() * rect.height())
+            screenshot.getPixels(pixels, 0, rect.width(), rect.left, rect.top, rect.width(), rect.height())
+            val readable = pixels.count { colorDistance(it, android.graphics.Color.WHITE) < 30 } > 8
+            val expectedPhoto = pixels.count { pixel ->
+                val red = (pixel shr 16) and 255
+                val blue = pixel and 255
+                if (coolPhoto) blue > red + 16 else red > blue + 16
+            } > pixels.size / 8
+            val visuallySettled = readable && expectedPhoto && previous?.contentEquals(pixels) == true
+            if (visuallySettled || SystemClock.uptimeMillis() >= limit) {
+                save(Bitmap.createBitmap(screenshot, rect.left, rect.top, rect.width(), rect.height()), "$name-badge")
+                save(screenshot, name)
+                record("$name screenshot card=$source badge=$rect readable=$readable " +
+                    "sameFixture=$expectedPhoto visuallySettled=$visuallySettled")
+                check(visuallySettled) { "$name never displayed two matching badge frames on its fixture photo" }
+                return Capture(bounds, pixels.toList())
+            }
+            previous = pixels
+            screenshot.recycle()
+            SystemClock.sleep(75)
+        }
     }
 
     private fun colorDistance(a: Int, b: Int): Int = maxOf(
