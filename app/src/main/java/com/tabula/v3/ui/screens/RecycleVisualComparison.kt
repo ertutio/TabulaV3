@@ -15,8 +15,11 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -77,6 +80,7 @@ internal fun RecycleVisualComparison(
     }
 
     val target = if (index == 0) source else candidates?.getOrNull(index - 1)
+    var showDetails by remember(target, library, excludedKeys) { mutableStateOf(false) }
     var ready by remember(target, library, excludedKeys) { mutableStateOf<ImageFile?>(null) }
     var unavailable by remember(target, library, excludedKeys) { mutableStateOf(false) }
     LaunchedEffect(target, candidates, library, excludedKeys) {
@@ -122,68 +126,19 @@ internal fun RecycleVisualComparison(
                 .background(Color.Black)
                 .windowInsetsPadding(WindowInsets.safeDrawing)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            val colors = ButtonDefaults.textButtonColors(contentColor = Color.White, disabledContentColor = Color.Gray)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onClose) {
                     Icon(Icons.AutoMirrored.Outlined.ArrowBack, "返回回收站", tint = Color.White)
                 }
                 Text(
                     "可能是其他版本",
+                    modifier = Modifier.weight(1f),
                     color = Color.White,
                     style = MaterialTheme.typography.titleMedium
                 )
-            }
-            search?.let { result ->
-                val skipped = if (result.unreadable > 0) " · ${result.unreadable} 张无法读取" else ""
-                Text(
-                    "已检查 ${result.checked} 张$skipped。按日期接近程度最多查找 48 张，显示最多 3 张。",
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                    color = Color.LightGray,
-                    style = MaterialTheme.typography.bodySmall
-                )
-            }
-            if (!candidates.isNullOrEmpty()) {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                    val image = ready
-                    Text(
-                        if (index == 0) "回收站照片" else "图库照片　$index / ${candidates.orEmpty().size}",
-                        color = Color.White,
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                    if (image != null) {
-                        Text(
-                            image.displayName,
-                            color = Color.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        val album = image.bucketDisplayName?.takeIf { it.isNotBlank() } ?: "未知相册"
-                        Text(album, color = Color.LightGray, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        val dimensions = if (image.hasDimensionInfo) {
-                            "${image.actualWidth} × ${image.actualHeight}"
-                        } else "未知尺寸"
-                        val bytes = if (image.size > 0) {
-                            "${NumberFormat.getIntegerInstance().format(image.size)} 字节"
-                        } else "未知大小"
-                        Text("$dimensions · $bytes", color = Color.LightGray)
-                    }
-                    Text(
-                        "外观相似的照片可能内容不同，删除前请核对。",
-                        color = Color.LightGray,
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    val colors = ButtonDefaults.textButtonColors(
-                        contentColor = Color.White, disabledContentColor = Color.Gray
-                    )
-                    TextButton(onClick = { index-- }, enabled = index > 0, colors = colors) {
-                        Text("上一张")
-                    }
-                    TextButton(
-                        onClick = { index++ },
-                        enabled = index < candidates.orEmpty().size,
-                        colors = colors
-                    ) { Text("下一张") }
+                if (search != null) {
+                    TextButton(onClick = { showDetails = true }, colors = colors) { Text("详情") }
                 }
             }
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -205,6 +160,56 @@ internal fun RecycleVisualComparison(
                     else -> CircularProgressIndicator(color = Color.White)
                 }
             }
+            if (!candidates.isNullOrEmpty()) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { index-- }, enabled = index > 0, colors = colors) { Text("上一张") }
+                    Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            if (index == 0) "回收站照片" else "图库照片　$index / ${candidates.size}",
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        ready?.let { image ->
+                            Text(
+                                image.bucketDisplayName?.takeIf { it.isNotBlank() } ?: "未知相册",
+                                color = Color.LightGray,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    TextButton(onClick = { index++ }, enabled = index < candidates.size, colors = colors) {
+                        Text("下一张")
+                    }
+                }
+            }
         }
+    }
+
+    val result = search
+    if (showDetails && result != null) {
+        AlertDialog(
+            onDismissRequest = { showDetails = false },
+            title = { Text("比较详情") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ready?.let { image ->
+                        Text(image.displayName)
+                        val dimensions = if (image.hasDimensionInfo) {
+                            "${image.actualWidth} × ${image.actualHeight}"
+                        } else "未知尺寸"
+                        val bytes = if (image.size > 0) {
+                            "${NumberFormat.getIntegerInstance().format(image.size)} 字节"
+                        } else "未知大小"
+                        Text("$dimensions · $bytes")
+                    }
+                    val skipped = if (result.unreadable > 0) "，另有 ${result.unreadable} 张无法读取" else ""
+                    Text("已检查 ${result.checked} 张$skipped。按日期接近程度最多查找 48 张，显示最多 3 张。")
+                    Text("外观相似的照片可能内容不同，删除前请核对。")
+                }
+            },
+            confirmButton = { TextButton(onClick = { showDetails = false }) { Text("完成") } }
+        )
     }
 }

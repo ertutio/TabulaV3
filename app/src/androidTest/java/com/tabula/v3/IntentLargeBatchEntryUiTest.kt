@@ -245,12 +245,13 @@ internal class IntentBatchPageBenchmark {
             if (label != null) selectablePattern.matchEntire(label)?.let { selectableCount = it.groupValues[1].toInt() }
             if (label == "全部检查完成") complete = true
             if (label == "停止") scanning = true
-            if (label == "继续扫描" || label == "继续扫完") {
+            val nextSegment = label == "扫描下一段" || label == "继续扫描" // 已冻结的基线 APK 使用旧标签
+            if (nextSegment || label == "扫完剩余照片" || label == "继续扫完") {
                 val button = generateSequence(node) { it.parent }.take(5).firstOrNull {
                     it.isVisibleToUser && it.isEnabled && it.isClickable &&
                         it.actionList.any { action -> action.id == AccessibilityNodeInfo.ACTION_CLICK }
                 }
-                if (label == "继续扫描") continueButton = button else scanAllButton = button
+                if (nextSegment) continueButton = button else scanAllButton = button
             }
             // The staged list and Deck may expose the same filenames.
             val actionable = node.isEnabled && node.isCheckable && node.isClickable &&

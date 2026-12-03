@@ -30,6 +30,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -314,11 +315,6 @@ fun StagedCleanupCandidateContent(
         batchUndo(Modifier.fillMaxWidth())
 
         if (onOpenIntentBatch != null) {
-            // 收短成一个列表项：整行是点击目标，副文案只说「先排序，再由你选择处理」。
-            //
-            // 之前是一行小字 + 右侧独立的「看看」按钮：两个可点目标争同一行空间，
-            // 窄屏/大字体下标题会被挤成两行、按钮还可能被挤到换行。现在整行可点，
-            // 目标更大、文案更短，也不再需要一个单独的按钮占位。
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -326,22 +322,17 @@ fun StagedCleanupCandidateContent(
                         HapticFeedback.lightTap(context)
                         onOpenIntentBatch()
                     }
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    .heightIn(min = 48.dp)
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "按整理目的凑一批",
-                        color = textColor,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Text(
-                        text = "先排序，再由你选择处理",
-                        color = secondaryTextColor,
-                        fontSize = 12.sp
-                    )
-                }
+                Text(
+                    text = "按整理目的凑一批",
+                    modifier = Modifier.weight(1f),
+                    color = textColor,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium
+                )
                 Text(
                     text = "›",
                     color = secondaryTextColor,
@@ -575,18 +566,18 @@ fun StagedCleanupCandidateContent(
                     },
                     enabled = selectedIdentityKeys.isNotEmpty() && !isSaving,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = Color(0xFFFF9500),
-                        disabledContainerColor = Color(0xFFFF9500).copy(alpha = 0.3f)
+                        containerColor = if (isDarkTheme) Color(0xFFFFC078) else Color(0xFF99520D),
+                        contentColor = if (isDarkTheme) Color(0xFF271605) else Color.White
                     ),
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(50.dp)
+                        .heightIn(min = 50.dp)
                 ) {
                     if (isSaving) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(20.dp),
-                            color = Color.White,
+                            color = LocalContentColor.current,
                             strokeWidth = 2.dp
                         )
                     } else {
@@ -596,7 +587,6 @@ fun StagedCleanupCandidateContent(
                             } else {
                                 "移入回收站（${selectedIdentityKeys.size} 张）"
                             },
-                            color = Color.White,
                             fontSize = 16.sp,
                             fontWeight = FontWeight.SemiBold
                         )

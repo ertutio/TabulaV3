@@ -806,15 +806,15 @@ class StaleScanLateReturnDeviceTest {
             "推荐模式行（滚动定位 + sheet 打开核验）失败",
             ui.tapAnyScrollableToMarker(
                 candidates = listOf("推荐模式"),
-                verifyMarker = "真正随机抽取",
+                verifyMarker = "优先避开最近看过的照片",
                 tag = "stale-recommend-row",
                 maxScrolls = 4
             )
         )
-        val option = ui.waitFor("真正随机抽取")
+        val option = ui.waitFor("优先避开最近看过的照片")
         Log.i(TAG, "$STALE_BOUNDARY_MARKER before recommend-mode reselect tap")
         ui.clickNode(option, "stale-option-random-walk")
-        FullPartialFullUi.awaitDismissed("真正随机抽取", tag = "stale-sheet-dismissed", timeoutMs = 10000)
+        FullPartialFullUi.awaitDismissed("优先避开最近看过的照片", tag = "stale-sheet-dismissed", timeoutMs = 10000)
 
         // 池集相等：动作边界后批次日志行 id 与 47 行 store 全集集合相等（截止轮询 30s）。
         val expectedPoolIds = FULL_EXPECTED_NAMES.map { name ->
@@ -938,15 +938,15 @@ class StaleScanLateReturnDeviceTest {
             "推荐模式行（第二次重取批，滚动定位 + sheet 打开核验）失败",
             ui.tapAnyScrollableToMarker(
                 candidates = listOf("推荐模式"),
-                verifyMarker = "真正随机抽取",
+                verifyMarker = "优先避开最近看过的照片",
                 tag = "stale-recommend-row-2",
                 maxScrolls = 4
             )
         )
-        val option2 = ui.waitFor("真正随机抽取")
+        val option2 = ui.waitFor("优先避开最近看过的照片")
         Log.i(TAG, "$POST_RELEASE_REFETCH_MARKER before second reselect tap")
         ui.clickNode(option2, "stale-option-random-walk-2")
-        FullPartialFullUi.awaitDismissed("真正随机抽取", tag = "stale-sheet-dismissed-2", timeoutMs = 10000)
+        FullPartialFullUi.awaitDismissed("优先避开最近看过的照片", tag = "stale-sheet-dismissed-2", timeoutMs = 10000)
 
         val afterRelease = bufferLinesAfterMarker(STALE_RELEASE_MARKER)
             ?: error("释放边界标记未在 logcat 缓冲中找到（被环淘汰或未写入）——fail-closed")

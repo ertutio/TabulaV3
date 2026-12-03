@@ -498,7 +498,7 @@ class IntentBatchPageFlowTest {
     private fun openIntentBatch() {
         val row = awaitIntentBatchEntryBounds()
         shell("input tap ${row.centerX()} ${row.centerY()}")
-        waitForTextContaining("只排序，处理由你确认")
+        waitForTextContaining("文字辅助 · 实验性")
     }
 
     @Test
@@ -756,7 +756,7 @@ class IntentBatchPageFlowTest {
             startApp()
             openStagedCleanupCandidates(hasSelectedSource = true)
             openIntentBatch()
-            waitForTextContaining("继续扫描")
+            waitForTextContaining("扫描下一段")
             waitForTextContaining("已检查 24 / 49 张")
             assertEquals("首段只尝试 24 次 OCR", 24, calls.get())
             assertEquals(24, cache.size())
@@ -765,10 +765,10 @@ class IntentBatchPageFlowTest {
             assertTrue("首段候选应可勾选", tapIntentThumb(firstPick, expectedSelected = 1))
             assertTrue("首段候选应可提交", waitForEnabledSubmit()?.enabled == true)
 
-            tap("继续扫描")
+            tap("扫描下一段")
             assertTrue("第二段正在识别", stopEntered.await(30, TimeUnit.SECONDS))
             waitForTextContaining("停止")
-            assertFalse("扫描中不得再次继续", screenTexts().any { it.contains("继续扫描") })
+            assertFalse("扫描中不得再次继续", screenTexts().any { it.contains("扫描下一段") })
             assertTrue("扫描中首段仍已选", waitForSelectedCount(1))
             assertEquals("整段完成前不得发布新行", listOf(firstPick),
                 images.keys.filter { intentListThumbNodes(it).isNotEmpty() })
@@ -784,16 +784,16 @@ class IntentBatchPageFlowTest {
             assertEquals(listOf(firstPick), images.keys.filter { intentListThumbNodes(it).isNotEmpty() })
             assertTrue("停止后首段仍已选", waitForSelectedCount(1))
 
-            tap("继续扫描")
+            tap("扫描下一段")
             waitForTextContaining("已检查 48 / 49 张")
-            waitForTextContaining("继续扫描")
+            waitForTextContaining("扫描下一段")
             assertEquals("重试应从上个已发布检查点继续", 50, calls.get())
             assertTrue("继续后只保留用户的原勾选", waitForSelectedCount(1))
             val visiblePicks = images.keys.filter { intentListThumbNodes(it).isNotEmpty() }
             assertEquals("第二段的新候选应出现", 2, visiblePicks.size)
             assertTrue(firstPick in visiblePicks)
 
-            tap("继续扫描")
+            tap("扫描下一段")
             assertTrue("提交前最后一段确实在途", commitEntered.await(30, TimeUnit.SECONDS))
             assertTrue("在途扫描期间应能提交已选照片", clickSubmit())
             commitRelease.countDown()
@@ -845,7 +845,7 @@ class IntentBatchPageFlowTest {
             val bin = RecycleBinManager.getInstance(ctx)
             assertTrue(runBlocking { bin.loadRecycleBin() }.isEmpty())
 
-            tap("继续扫描")
+            tap("扫描下一段")
             assertTrue("continued OCR must be in flight", scanEntered.await(30, TimeUnit.SECONDS))
             waitForTextContaining("停止")
             assertTrue("select the already published row during OCR", tapIntentThumb(pick, expectedSelected = 1))
@@ -932,7 +932,7 @@ class IntentBatchPageFlowTest {
             assertTrue(hasActionableIntentPhoto(images.keys))
             captureScanAllEvidence(ins, ctx, "early-capacity")
             release.countDown()
-            waitForTextContaining("继续扫描")
+            waitForTextContaining("扫描下一段")
             waitForTextContaining("已检查 24 / 25 张")
             val retainedAtSegmentEnd = seeded.drop(23) + ordered.take(24).map(::cleanupIdentityKey)
             assertEquals(retainedAtSegmentEnd.toSet(), cache.retainedIdentityKeys())
@@ -1001,7 +1001,7 @@ class IntentBatchPageFlowTest {
             waitForTextContaining("已检查 $checked / 35 张")
             waitForTextContaining("候选 2 张")
             assertTrue(screenTexts().contains("停止"))
-            assertFalse(screenTexts().any { it == "继续扫描" || it == "继续扫完" })
+            assertFalse(screenTexts().any { it == "扫描下一段" || it == "扫完剩余照片" })
             assertEquals(publishedKeys, cache.retainedIdentityKeys())
             val picks = ordered.drop(if (submit) 0 else 1).take(2)
             assertTrue(tapIntentThumb(picks[0].displayName, expectedSelected = 1))
@@ -1040,8 +1040,8 @@ class IntentBatchPageFlowTest {
                 assertEquals(publishedKeys, cache.retainedIdentityKeys())
                 assertTrue(waitForSelectedCount(1))
                 captureScanAllEvidence(ins, ctx, "early-first-segment-stopped")
-                tap("继续扫描")
-                waitForTextContaining("继续扫完")
+                tap("扫描下一段")
+                waitForTextContaining("扫完剩余照片")
                 waitForTextContaining("已检查 25 / 35 张")
                 assertEquals("Resume spends only the 16 tries left in the first segment", 25, calls.get())
                 assertTrue(waitForSelectedCount(1))
@@ -1079,9 +1079,9 @@ class IntentBatchPageFlowTest {
             assertTrue(entered.await(30, TimeUnit.SECONDS))
             waitForTextContaining("停止")
             assertTrue(images.keys.none { intentListThumbNodes(it).isNotEmpty() })
-            assertFalse(screenTexts().any { it == "继续扫描" || it == "继续扫完" })
+            assertFalse(screenTexts().any { it == "扫描下一段" || it == "扫完剩余照片" })
             release.countDown()
-            waitForTextContaining("继续扫完")
+            waitForTextContaining("扫完剩余照片")
             waitForTextContaining("已检查 24 / 30 张")
             assertEquals(24, calls.get())
             assertEquals(1, images.keys.count { intentListThumbNodes(it).isNotEmpty() })
@@ -1118,18 +1118,18 @@ class IntentBatchPageFlowTest {
             openStagedCleanupCandidates(hasSelectedSource = true)
             openIntentBatch()
             waitForTextContaining("已检查 24 / 96 张")
-            waitForTextContaining("继续扫完")
-            waitForTextContaining("继续扫描")
+            waitForTextContaining("扫完剩余照片")
+            waitForTextContaining("扫描下一段")
             assertEquals("Only the regular first segment runs by default", 24, calls.get())
             val pick = images.keys.single { intentListThumbNodes(it).isNotEmpty() }
             if (!submit) captureScanAllEvidence(ins, ctx, "scan-all-first-checkpoint")
 
-            tap("继续扫完")
+            tap("扫完剩余照片")
             assertTrue("The last recognition must actually be running", entered.await(30, TimeUnit.SECONDS))
             waitForTextContaining("停止")
             waitForTextContaining("候选 2 张")
             assertEquals(72, cache.size())
-            assertFalse(screenTexts().any { it == "继续扫完" || it == "继续扫描" })
+            assertFalse(screenTexts().any { it == "扫完剩余照片" || it == "扫描下一段" })
             assertFalse(hasSelectedItems())
             assertTrue("Selection works during the automatic scan", tapIntentThumb(pick, expectedSelected = 1))
             assertTrue("Deselection works during the automatic scan", tapIntentThumb(pick, expectedSelected = 0))
@@ -1168,7 +1168,7 @@ class IntentBatchPageFlowTest {
                 assertTrue("The late recognition must return", returned.await(10, TimeUnit.SECONDS))
                 ins.waitForIdleSync()
                 waitForTextContaining("已停止检查")
-                waitForTextContaining("继续扫完")
+                waitForTextContaining("扫完剩余照片")
                 assertEquals("A stopped segment must not publish its verdicts", 72, cache.size())
                 assertEquals(96, calls.get())
                 assertTrue(waitForSelectedCount(1))
@@ -1182,15 +1182,15 @@ class IntentBatchPageFlowTest {
 
     @Test
     fun scanCanContinueWhenFirstSegmentContainsOnlyProtectedPhotos() =
-        verifyContinueWithoutInitialCandidates("继续扫描")
+        verifyContinueWithoutInitialCandidates("扫描下一段")
 
     @Test
     fun scanAllCanContinueWithoutInitialCandidates() =
-        verifyContinueWithoutInitialCandidates("继续扫完")
+        verifyContinueWithoutInitialCandidates("扫完剩余照片")
 
     private fun verifyContinueWithoutInitialCandidates(action: String) {
         val fixture = UUID.randomUUID().toString().take(8)
-        val count = if (action == "继续扫完") 96 else 25
+        val count = if (action == "扫完剩余照片") 96 else 25
         val images = stageSegmentImages(fixture, count)
         val calls = AtomicInteger()
         IntentTesseractFactory.override(segmentRecognizer(fixture) {
@@ -1202,11 +1202,11 @@ class IntentBatchPageFlowTest {
             openIntentBatch()
             waitForTextContaining("暂无清理候选")
             waitForTextContaining("已检查 24 / $count 张")
-            waitForTextContaining("继续扫描")
+            waitForTextContaining("扫描下一段")
             assertEquals(24, calls.get())
             assertTrue(images.keys.none { intentListThumbNodes(it).isNotEmpty() })
             assertTrue("全是保护项时不可提交", submitButtonState()?.enabled == false)
-            if (action == "继续扫完") {
+            if (action == "扫完剩余照片") {
                 waitForTextContaining(action)
                 captureScanAllEvidence(ins, ctx, "scan-all-zero-candidates")
             }
@@ -1217,7 +1217,7 @@ class IntentBatchPageFlowTest {
             assertEquals(count, calls.get())
             assertEquals(1, images.keys.count { intentListThumbNodes(it).isNotEmpty() })
             assertFalse("新候选不得自动勾选", hasSelectedItems())
-            assertFalse("没有剩余图片时不得继续", screenTexts().any { it.contains("继续扫描") })
+            assertFalse("没有剩余图片时不得继续", screenTexts().any { it.contains("扫描下一段") })
         } finally {
             IntentTesseractFactory.override(null)
         }
@@ -1267,7 +1267,7 @@ class IntentBatchPageFlowTest {
             waitForTextContaining("已检查 24 / $count 张")
             val first = images.keys.single { intentListThumbNodes(it).isNotEmpty() }
             assertTrue("第一段候选可勾选", tapIntentThumb(first, expectedSelected = 1))
-            tap(if (automatic) "继续扫完" else "继续扫描")
+            tap(if (automatic) "扫完剩余照片" else "扫描下一段")
             if (automatic) {
                 assertTrue("自动继续必须进入第三段", entered.await(30, TimeUnit.SECONDS))
                 waitForTextContaining("候选 2 张")
@@ -1280,11 +1280,11 @@ class IntentBatchPageFlowTest {
             val publishedCache = cache.retainedIdentityKeys()
             assertEquals(checked, publishedCache.size)
 
-            if (!automatic) tap("继续扫描")
+            if (!automatic) tap("扫描下一段")
             assertTrue("切到后台时第三段确实在途", entered.await(30, TimeUnit.SECONDS))
             waitForTextContaining("停止")
             backgroundAndResumeApp()
-            waitForTextContaining("继续扫描")
+            waitForTextContaining("扫描下一段")
             waitForTextContaining("已检查 $checked / $count 张")
             assertTrue("回前台必须保留原勾选", waitForSelectedCount(1))
             assertEquals(published, images.keys.filter { intentListThumbNodes(it).isNotEmpty() }.toSet())
@@ -1292,7 +1292,7 @@ class IntentBatchPageFlowTest {
             if (automatic) {
                 assertEquals("Foreground must wait for an explicit restart", checked + 1, calls.get())
                 captureScanAllEvidence(ins, ctx, "scan-all-resumed-manual-checkpoint")
-                tap("继续扫描")
+                tap("扫描下一段")
                 waitForTextContaining("停止")
                 assertFalse("Restart must wait for canceled native work to exit",
                     retryEntered.await(800, TimeUnit.MILLISECONDS))
@@ -1309,9 +1309,9 @@ class IntentBatchPageFlowTest {
                 assertEquals("迟到返回不得写入缓存", publishedCache, cache.retainedIdentityKeys())
                 assertEquals("回前台不得重跑前两段或自动进入下一张", checked + 1, calls.get())
                 waitForTextContaining("已检查 $checked / $count 张")
-                waitForTextContaining("继续扫描")
+                waitForTextContaining("扫描下一段")
                 assertEquals(published, images.keys.filter { intentListThumbNodes(it).isNotEmpty() }.toSet())
-                tap("继续扫描")
+                tap("扫描下一段")
             }
             waitForTextContaining("全部检查完成")
             waitForTextContaining("候选 3 张")
@@ -1385,7 +1385,7 @@ class IntentBatchPageFlowTest {
             PartialSelectionUi.clickNode(back, "intent-recycle-back-to-staged")
             waitForTextContaining("换来源")
             waitForTextContaining("按整理目的凑一批")
-            assertFalse(screenTexts().any { it.contains("只排序，处理由你确认") })
+            assertFalse(screenTexts().any { it.contains("文字辅助 · 实验性") })
         }
         fun assertNoSuccessOrUndo() {
             assertFalse(screenTexts().any { it.contains("已移入回收站") })
@@ -1532,11 +1532,7 @@ class IntentBatchPageFlowTest {
             "分析完成后必须显示状态行（屏幕：$texts）",
             texts.any { it.contains("本地识别") }
         )
-        // 「只排序、不自动删」的承诺必须出现在界面上
-        assertTrue(
-            "界面必须写明不自动删除（屏幕：$texts）",
-            texts.any { it.contains("不会自动删除") || it.contains("只排序") }
-        )
+        assertTrue("未选中照片时不得提交", submitButtonState()?.enabled == false)
     }
 
     @Test
@@ -2005,7 +2001,7 @@ class IntentBatchPageFlowTest {
             waitForTextContaining("已检查 24 / 25 张")
             assertTrue(waitForSelectedCount(1))
             assertTrue(intentListThumbNodes(a).isEmpty())
-            tap("继续扫描")
+            tap("扫描下一段")
             waitForTextContaining("全部检查完成")
             assertEquals(49, ocrCalls.get())
             assertTrue("A 和 B 均须仍可勾选",
@@ -2071,7 +2067,7 @@ class IntentBatchPageFlowTest {
             assertFalse("未经本地复核的原勾选不可提交", hasSelectedItems())
             assertFalse(screenTexts().any { it.contains("低优先级 · 文字辅助") })
             assertEquals(1, calls.get())
-            tap("继续扫描")
+            tap("扫描下一段")
             waitForTextContaining("全部检查完成")
             waitForTextContaining("待定 · 需自行确认")
             assertTrue("照片回到本地待定档", intentListThumbNodes(name).isNotEmpty())
