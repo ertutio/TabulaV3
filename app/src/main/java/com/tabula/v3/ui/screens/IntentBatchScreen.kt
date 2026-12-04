@@ -151,7 +151,8 @@ fun IntentBatchContent(
     swipeStyle: SwipeStyle? = null,
     adaptiveCards: Boolean = false,
     checkedCards: List<IntentCandidate> = emptyList(),
-    onMarkImage: (IntentCandidate) -> Boolean = { false }
+    onMarkImage: (IntentCandidate) -> Boolean = { false },
+    onResumeAnalysis: () -> Unit = onAnalyze
 ) {
     val context = LocalContext.current
     val isDark = LocalIsDarkTheme.current
@@ -375,6 +376,8 @@ fun IntentBatchContent(
                 Column(Modifier.weight(1f)) {
                     Text(
                         when {
+                            analysisProgress == IntentBatchProgress.Stopped && remaining == 0 && assistEnabledForBatch ->
+                                "已停止文字复核"
                             assistEnabledForBatch && analysisProgress is IntentBatchProgress.OrganizingChecked ->
                                 "本地检查完成，正在复核文字"
                             liveChecked == totalCount -> "全部检查完成"
@@ -395,6 +398,8 @@ fun IntentBatchContent(
                 }
                 if (checking) {
                     TextButton(onClick = onStopAnalysis, enabled = !isSaving) { Text("停止") }
+                } else if (analysisProgress == IntentBatchProgress.Stopped && remaining == 0 && assistEnabledForBatch) {
+                    TextButton(onClick = onResumeAnalysis, enabled = !isSaving) { Text("继续复核") }
                 } else if (remaining != null && remaining > 0) {
                     Column(horizontalAlignment = Alignment.End) {
                         if (onContinueAll != null) {
@@ -428,7 +433,7 @@ fun IntentBatchContent(
                 accent = accent,
                 textColor = textColor,
                 secondary = secondary,
-                onAnalyze = onAnalyze,
+                onAnalyze = if (settleState == IntentBatchSettleState.Stopped) onResumeAnalysis else onAnalyze,
                 onStopAnalysis = onStopAnalysis
             )
             batchUndo(Modifier.navigationBarsPadding())
@@ -535,7 +540,7 @@ fun IntentBatchContent(
                         )
                     }
                 }
-                item(key = "footer") {
+                if (!reviewSelected) item(key = "footer") {
                     Column(modifier = Modifier.padding(top = 12.dp, bottom = 8.dp)) {
                         Text(
                             "本轮：推荐 ${visibleBatch.recommended.size} 张 · 低优先级 ${visibleBatch.lowerPriority.size} 张" +
@@ -714,7 +719,9 @@ private fun ColumnScope.IntentBatchSettlePlaceholder(
                 TextButton(onClick = onStopAnalysis) { Text("停止") }
             } else {
                 Spacer(Modifier.height(8.dp))
-                Button(onClick = onAnalyze) { Text("重新分析") }
+                Button(onClick = onAnalyze) {
+                    Text(if (state == IntentBatchSettleState.Stopped) "继续检查" else "重新分析")
+                }
             }
         }
     }
