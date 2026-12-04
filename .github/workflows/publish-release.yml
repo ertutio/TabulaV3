@@ -1,28 +1,38 @@
-name: Attach verified APK to the 4.0.6 draft
-on: workflow_dispatch
+name: Attach verified APK to the 4.0.7 draft
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_run:
+        required: true
+        type: string
+      candidate_sha:
+        required: true
+        type: string
+      release_id:
+        required: true
+        type: string
 permissions:
   contents: write
   actions: read
 jobs:
   attach:
-    if: github.repository == 'ertutio/TabulaV3' && github.ref == 'refs/heads/ci/attach-4.0.6'
+    if: github.repository == 'ertutio/TabulaV3' && github.ref == 'refs/heads/ci/attach-4.0.7'
     runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ github.token }}
-      GH_REPO: ertutio/TabulaV3
+      GH_REPO: ${{ github.repository }}
+      CANDIDATE_RUN: ${{ inputs.candidate_run }}
+      CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+      RELEASE_ID: ${{ inputs.release_id }}
     steps:
-      - name: Verify frozen build, signed bytes and draft identity
+      - name: Verify and attach stable APK
         run: |
           set -euo pipefail
-          for attempt in {1..60}; do
-            state=$(gh run view 47255748586 --json status,conclusion --jq 'if .status == "completed" then .conclusion else .status end')
-            case "$state" in success) break ;; failure|cancelled|timed_out) exit 1 ;; esac
-            sleep 15
-          done
-          gh api repos/ertutio/TabulaV3/actions/runs/47255748586 | jq -e '.head_sha=="10e1c09a3ecc7026faf97c5c57666d59975c7c79" and .head_branch=="master" and .conclusion=="success" and .path==".github/workflows/publish-release.yml"'
-          gh run download 47255748586 -n signed-stable -D candidate
+          [[ "$CANDIDATE_RUN" =~ ^[0-9]+$ && "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ && "$RELEASE_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GH_REPO/actions/runs/$CANDIDATE_RUN" | jq -e --arg sha "$CANDIDATE_SHA" '.head_sha == $sha and .head_branch == "master" and .conclusion == "success" and .path == ".github/workflows/publish-release.yml"'
+          gh run download "$CANDIDATE_RUN" -n signed-stable -D candidate
           cd candidate
-          grep -Fx "Source: 10e1c09a3ecc7026faf97c5c57666d59975c7c79" BUILD.txt
+          grep -Fx "Source: $CANDIDATE_SHA" BUILD.txt
           sha256sum -c SHA256SUMS.txt
-          gh api repos/ertutio/TabulaV3/releases/468630594 | jq -e '.draft and .tag_name=="V4.0.6" and .target_commitish=="10e1c09a3ecc7026faf97c5c57666d59975c7c79"'
-          gh release upload V4.0.6 TabulaV3-4.0.6-code13-signed.apk SHA256SUMS.txt
+          gh api "repos/$GH_REPO/releases/$RELEASE_ID" | jq -e --arg sha "$CANDIDATE_SHA" '.draft and .tag_name == "V4.0.7" and .target_commitish == $sha'
+          gh release upload V4.0.7 TabulaV3-4.0.7-code14-signed.apk SHA256SUMS.txt
