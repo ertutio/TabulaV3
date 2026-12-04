@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        old: [V4.0.4]
+        old: [V4.0.5]
         style: [SHUFFLE]
         theme: [LIGHT, DARK]
     steps:

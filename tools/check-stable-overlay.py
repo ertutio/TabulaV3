@@ -103,7 +103,7 @@ def run():
     new = next(Path('new').glob('*.apk'))
     assert 'Success' in adb('install', '-r', str(new))
     assert sh(f'stat -c %u {data}') == uid
-    assert 'versionCode=12 ' in sh(f'dumpsys package {pkg}')
+    assert 'versionCode=13 ' in sh(f'dumpsys package {pkg}')
     age_row = sh(f'content query --uri {coupon} --projection date_added')
     added = int(re.search(r'date_added=(\d+)', age_row).group(1))
     if int(sh('date +%s')) - added < 8 * 86400:
@@ -148,10 +148,10 @@ def run():
     d.screenshot(str(evidence/'cards-collapsed.png'))
     tap('整理选项')
     tap('文字辅助 · 实验性')
-    assert d(description='本批次文字辅助').exists
+    assert d(description='本批次文字辅助').wait(timeout=8)
     d.screenshot(str(evidence/'assist-expanded.png'))
     tap('文字辅助 · 实验性')
-    assert not d(description='本批次文字辅助').exists
+    assert d(description='本批次文字辅助').wait_gone(timeout=8)
     d.press('back')
     assert card.wait(timeout=8)
     time.sleep(.5)
