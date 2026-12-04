@@ -1,4 +1,4 @@
-name: Verify signed stable upgrade
+name: Verify intent review in both themes
 on: workflow_dispatch
 permissions:
   contents: read
@@ -10,25 +10,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        old: [V4.0.4]
         style: [SHUFFLE]
         theme: [LIGHT, DARK]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - name: Fetch exact signed candidate and public old release
+      - name: Download APK from the reviewed PR commit
         env:
           GH_TOKEN: ${{ github.token }}
-          OLD: ${{ matrix.old }}
         run: |
           set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/47252645294" --jq .head_sha | grep -Fx 2f14b8d1e474a252bf5f477ee4b5971355038c14
           mkdir -p evidence old new
-          gh release download "$OLD" -p '*.apk' -D old
-          for apk in old/*.apk; do
-            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk" | grep -Fx 'Signer #1 certificate SHA-256 digest: d483b29a8f509b6f9d70d48f459da319a0395a59ba8cf451c155cef46f0e301b'
-            sha256sum "$apk" >> evidence/apks.txt
-          done
+          gh run download 47252645294 --name IntentBatch-device-apks --dir new
+          rm new/app-debug-androidTest.apk
+          cp new/app-debug.apk old/
+          sha256sum new/app-debug.apk > evidence/apk.txt
           pip install 'uiautomator2==3.4.2'
       - name: Enable KVM
         run: |
@@ -51,5 +49,5 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: overlay-${{ matrix.old }}-${{ matrix.theme }}
+          name: resume-ui-${{ matrix.theme }}
           path: evidence

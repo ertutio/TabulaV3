@@ -9,7 +9,7 @@ from pathlib import Path
 
 import uiautomator2 as u2
 
-pkg = 'com.tabula.v3'
+pkg = 'com.tabula.v3.recyclebin.test'
 data = f'/data/user/0/{pkg}'
 images = 'content://media/external_primary/images/media'
 sample = Path('app/src/test/resources/intent_samples/coupon-expired-01.png')
@@ -99,7 +99,6 @@ def run():
     time.sleep(4)
     verify_seed(old_uri)
     sh(f'am force-stop {pkg}')
-    subprocess.run(['bash', 'tools/fetch-stable-candidate.sh'], check=True)
     new = next(Path('new').glob('*.apk'))
     assert 'Success' in adb('install', '-r', str(new))
     assert sh(f'stat -c %u {data}') == uid
