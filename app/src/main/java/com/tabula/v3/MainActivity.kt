@@ -372,6 +372,9 @@ class MainActivity : ComponentActivity() {
         internal var intentEarlyPublicationForBenchmark: Boolean? = null
 
         @Volatile
+        internal var manualIntentSegmentsForDebugTest = false
+
+        @Volatile
         internal var intentDecisionTimeForBenchmark: Long? = null
     }
 
@@ -736,6 +739,7 @@ private fun TabulaApp(
     var stagedCleanupSources by remember { mutableStateOf<List<StagedCleanupSource>>(emptyList()) }
     var stagedCleanupSelection by remember { mutableStateOf<StagedCleanupSelection?>(null) }
     var stagedCleanupSelectedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var stagedCleanupSourceDraft by remember { mutableStateOf<Set<String>?>(null) }
     var stagedCleanupLoading by remember { mutableStateOf(false) }
     var stagedCleanupSaving by remember { mutableStateOf(false) }
     // 本次会话内"跳过"与"长期保留"的身份键（保留跨重启，跳过只在内存）
@@ -773,6 +777,8 @@ private fun TabulaApp(
     var ocrCacheMediaRevision by remember { mutableStateOf<Int?>(null) }
     var intentBatchSelectedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
     var intentBatchProgress by remember { mutableStateOf<IntentBatchProgress?>(null) }
+    var intentReviewSummary by remember { mutableStateOf<IntentBatchProgress.ReviewingText?>(null) }
+    var intentReviewSelected by remember { mutableStateOf(false) }
     var intentBatchEngineNote by remember { mutableStateOf<String?>(null) }
     var intentBatchStatus by remember { mutableStateOf("") }
     // 文字辅助的批次授权（纯状态机：区分「用户自己按开关」与「换批重建」）。
@@ -1247,6 +1253,7 @@ private fun TabulaApp(
         intentBatchAssistant?.invalidate()
         intentBatchAssistant = null
         intentBatchProgress = null
+        intentReviewSummary = null
     }
 
     fun invalidateIntentBatch() {
@@ -1265,6 +1272,7 @@ private fun TabulaApp(
      * 集中返回处理里也调用它（见渲染容器那一节）。
      */
     fun leaveIntentBatch() {
+        intentReviewSelected = false
         val selections = intentScan?.pendingSelections.orEmpty() + intentScan?.checked.orEmpty()
             .filter { intentIdentityOf(it) in intentBatchSelectedKeys }
             .associate { intentIdentityOf(it) to IntentSelectionSnapshot(it.image) }
@@ -1290,8 +1298,12 @@ private fun TabulaApp(
      */
     fun handleIntentBatchSystemBack(): Boolean {
         if (currentScreen != AppScreen.INTENT_BATCH) return false
-        leaveIntentBatch()
-        currentScreen = AppScreen.STAGED_CLEANUP
+        if (intentReviewSelected) {
+            intentReviewSelected = false
+        } else {
+            leaveIntentBatch()
+            currentScreen = AppScreen.STAGED_CLEANUP
+        }
         return true
     }
 
@@ -1314,13 +1326,18 @@ private fun TabulaApp(
      */
     fun intentMediaReady() = !intentMediaRefreshPending && isMediaSnapshotCurrent(intentMediaRevision)
 
+    fun manualIntentSegments() =
+        BuildConfig.DEBUG && (MainActivity.manualIntentSegmentsForDebugTest ||
+            MainActivity.intentEarlyPublicationForBenchmark != null)
+
     fun runIntentBatchAnalysis(
         revokeAssist: Boolean,
         continuing: Boolean = false,
         recheckSelections: Boolean = false,
         continueToEnd: Boolean = false,
         undoReceipt: Long? = null,
-        refreshAssist: Boolean = false
+        refreshAssist: Boolean = false,
+        retryInterruptedReview: Boolean = false
     ) {
         if (!intentMediaReady() || currentScreen != AppScreen.INTENT_BATCH) return
         val checkpoint = if (continuing) intentScan ?: return else null
@@ -1400,7 +1417,7 @@ private fun TabulaApp(
             pendingSelections = selectionsToRecheck
         )
         if ((refreshAssist || selectionsToRecheck.isNotEmpty()) && initialScan.images.isNotEmpty()) intentScan = initialScan
-        val scanAll = continueToEnd && checkpoint != null && !allowAssist
+        val scanAll = (continueToEnd || !manualIntentSegments()) && !allowAssist
         val earlyPublication = checkpoint == null && !allowAssist &&
             (!BuildConfig.DEBUG || MainActivity.intentEarlyPublicationForBenchmark != false)
 
@@ -1496,8 +1513,9 @@ private fun TabulaApp(
                             maxOcrAttempts = ocrBudget.takeUnless { allowAssist },
                             previouslyChecked = segmentStart.checked,
                             cacheReader = segmentStart.cacheReader,
-                            publishAfterOcrAttempts = INTENT_FIRST_PUBLICATION_OCR_ATTEMPTS.takeIf { earlyPublication },
+                            publishAfterOcrAttempts = INTENT_FIRST_PUBLICATION_OCR_ATTEMPTS.takeIf { earlyPublication && segmentStart.checked.isEmpty() },
                             publishLocalBeforeAssist = INTENT_FIRST_PUBLICATION_OCR_ATTEMPTS.takeIf { allowAssist },
+                            retryInterruptedReview = retryInterruptedReview,
                             onLocalChecked = { candidate ->
                                 withContext(Dispatchers.Main.immediate) {
                                     if (intentBatchGeneration.get() == generationAtStart) {
@@ -1527,6 +1545,7 @@ private fun TabulaApp(
                             withContext(Dispatchers.Main.immediate) {
                                 if (intentBatchGeneration.get() == generationAtStart) {
                                     intentBatchProgress = progress
+                                    if (progress is IntentBatchProgress.ReviewingText) intentReviewSummary = progress
                                 }
                             }
                         }
@@ -1621,7 +1640,7 @@ private fun TabulaApp(
         return true
     }
 
-    fun reanalyzeCurrentBatch(undoReceipt: Long? = null) {
+    fun reanalyzeCurrentBatch(undoReceipt: Long? = null, retryInterruptedReview: Boolean = false) {
         if (!intentMediaReady() || currentScreen != AppScreen.INTENT_BATCH) return
         val resumed = restoreCurrentLocalChecks()
         runIntentBatchAnalysis(
@@ -1629,6 +1648,7 @@ private fun TabulaApp(
             continuing = resumed,
             recheckSelections = !resumed,
             refreshAssist = resumed,
+            retryInterruptedReview = retryInterruptedReview,
             undoReceipt = undoReceipt
         )
     }
@@ -3287,37 +3307,33 @@ private fun TabulaApp(
             relayRevision++
             currentScreen = AppScreen.RELAY_REVIEW
         }
-        if (selection == null && !preferences.hasStagedCleanupSourceChoice) {
+        val sourceDraft = stagedCleanupSourceDraft
+        if (sourceDraft != null || (selection == null && !preferences.hasStagedCleanupSourceChoice)) {
+            val sourceKeys = sourceDraft ?: stagedCleanupSelectedKeys
             StagedCleanupSourcePickerContent(
                 sources = stagedCleanupSources,
-                selectedSourceKeys = preferences.stagedCleanupSourceKeys.ifEmpty {
-                    stagedCleanupSelectedKeys
-                },
+                selectedSourceKeys = sourceKeys,
                 isLoading = stagedCleanupLoading,
                 relayCount = relayMarks.size,
                 onOpenRelayReview = openRelayReview,
                 onToggleSource = { key ->
-                    val current = preferences.stagedCleanupSourceKeys.ifEmpty {
-                        stagedCleanupSelectedKeys
-                    }
-                    val next = if (key in current) current - key else current + key
-                    preferences.stagedCleanupSourceKeys = next
-                    stagedCleanupSelectedKeys = next
+                    val next = if (key in sourceKeys) sourceKeys - key else sourceKeys + key
+                    if (sourceDraft == null) stagedCleanupSelectedKeys = next else stagedCleanupSourceDraft = next
                 },
                 onConfirm = {
-                    // 审计修复：首次进入时预勾的推荐来源只存在内存
-                    // （openStagedCleanup 写的是 stagedCleanupSelectedKeys），
-                    // 偏好里还是空的。确认时必须把内存里的选择落到偏好，
-                    // 否则 recomputeStagedCleanupSelection 读到空集合，
-                    // 候选页会显示"本轮 0 个来源"（run 45175633833 的真实原因）。
-                    val effective = preferences.stagedCleanupSourceKeys
-                        .ifEmpty { stagedCleanupSelectedKeys }
-                    preferences.stagedCleanupSourceKeys = effective
+                    stagedCleanupSourceDraft = null
+                    if (preferences.hasStagedCleanupSourceChoice &&
+                        sourceKeys == preferences.stagedCleanupSourceKeys
+                    ) return@StagedCleanupSourcePickerContent
+                    pausedIntentScan = null
+                    preferences.stagedCleanupSourceKeys = sourceKeys
                     preferences.hasStagedCleanupSourceChoice = true
-                    stagedCleanupSelectedKeys = effective
+                    stagedCleanupSelectedKeys = emptySet()
                     recomputeStagedCleanupSelection()
                 },
-                onNavigateBack = { currentScreen = AppScreen.DECK }
+                onNavigateBack = {
+                    if (sourceDraft == null) currentScreen = AppScreen.DECK else stagedCleanupSourceDraft = null
+                }
             )
         } else {
             StagedCleanupCandidateContent(
@@ -3414,13 +3430,7 @@ private fun TabulaApp(
                     }
                 },
                 onNavigateBack = { currentScreen = AppScreen.DECK },
-                onChangeSources = {
-                    pausedIntentScan = null
-                    preferences.stagedCleanupSourceKeys = emptySet()
-                    preferences.hasStagedCleanupSourceChoice = false
-                    stagedCleanupSelectedKeys = emptySet()
-                    stagedCleanupSelection = null
-                },
+                onChangeSources = { stagedCleanupSourceDraft = preferences.stagedCleanupSourceKeys },
                 onOpenIntentBatch = { openIntentBatch() },
                 intentBatchOpeningEnabled = !intentBatchSaving && intentMediaReady(),
                 batchUndo = { modifier ->
@@ -3441,12 +3451,16 @@ private fun TabulaApp(
             (batch.ordered + batch.uncertain).mapTo(mutableSetOf(), ::intentIdentityOf)
         }.orEmpty()
         val publishedSelectionKeys = intentBatchSelectedKeys
-        val selectionNeedsAssistReview = intentAssistAuth.effective &&
-            intentBatchProgress != null && intentBatchProgress != IntentBatchProgress.Stopped &&
-            intentScan?.checked.orEmpty().any {
+        val reviewProgress = intentBatchProgress
+        val waitingSelectedCount = when {
+            !intentAssistAuth.effective || reviewProgress == null || reviewProgress == IntentBatchProgress.Stopped -> 0
+            reviewProgress is IntentBatchProgress.ReviewingText ->
+                publishedSelectionKeys.count { it in reviewProgress.waitingIdentities }
+            else -> intentScan?.checked.orEmpty().count {
                 it.verdict.recommendation == com.tabula.v3.data.intent.IntentRecommendation.UNCERTAIN &&
                     intentIdentityOf(it) in publishedSelectionKeys
             }
+        }
         IntentBatchContent(
             batchUndo = { modifier ->
                 if (currentScreen == AppScreen.INTENT_BATCH) batchUndoContent(modifier)
@@ -3474,7 +3488,7 @@ private fun TabulaApp(
                 mediaReady && key in intentBatchSelectedKeys && key !in visibleKeys
             },
             onContinue = { runIntentBatchAnalysis(revokeAssist = false, continuing = true) },
-            onContinueAll = if (intentScan?.usedTextAssist == false) {
+            onContinueAll = if (manualIntentSegments() && intentScan?.usedTextAssist == false) {
                 { runIntentBatchAnalysis(revokeAssist = false, continuing = true, continueToEnd = true) }
             } else {
                 null
@@ -3541,9 +3555,15 @@ private fun TabulaApp(
                     }
                 }
             },
-            awaitingAssistReview = selectionNeedsAssistReview,
+            awaitingAssistReview = waitingSelectedCount > 0,
+            waitingSelectedCount = waitingSelectedCount,
+            reviewSelected = intentReviewSelected,
+            onReviewSelected = { intentReviewSelected = it },
+            autoContinueLocal = !manualIntentSegments(),
+            textReviewSummary = intentReviewSummary,
+            submitUnavailable = !mediaReady || batchUndoInFlight,
             onConfirm = {
-                if (intentBatchSaving || batchUndoInFlight || !intentMediaReady() || selectionNeedsAssistReview) {
+                if (intentBatchSaving || batchUndoInFlight || !intentMediaReady() || waitingSelectedCount > 0) {
                     return@IntentBatchContent
                 }
                 val selected = intentScan?.checked.orEmpty().filter {
@@ -3704,17 +3724,18 @@ private fun TabulaApp(
             },
             onAnalyze = { if (!intentBatchSaving) rebuildIntentBatch() },
             onResumeAnalysis = { if (!intentBatchSaving) reanalyzeCurrentBatch() },
+            onRetryTextReview = {
+                if (!intentBatchSaving) reanalyzeCurrentBatch(retryInterruptedReview = true)
+            },
             onStopAnalysis = {
                 if (!intentMediaReady() || intentBatchSaving) return@IntentBatchContent
+                val stoppedReview = intentReviewSummary
                 cancelIntentAnalysis()
                 restoreCurrentLocalChecks()
+                intentReviewSummary = stoppedReview
                 intentBatchProgress = IntentBatchProgress.Stopped
             },
-            onNavigateBack = {
-                // 与系统返回手势走**同一个**流程
-                leaveIntentBatch()
-                currentScreen = AppScreen.STAGED_CLEANUP
-            }
+            onNavigateBack = { handleIntentBatchSystemBack() }
         )
         if (showIntentAssistKeyDialog) {
             IntentAssistKeyDialog(
@@ -4076,6 +4097,10 @@ private fun TabulaApp(
                 // 系统返回 / 返回手势：离开凑一批时先撤销授权并作废在途结果，
                 // 与页面返回按钮同一条路径（否则手势返回会留下仍在跑的请求）。
                 if (handleIntentBatchSystemBack()) return@PredictiveBackContainer
+                if (currentScreen == AppScreen.STAGED_CLEANUP && stagedCleanupSourceDraft != null) {
+                    stagedCleanupSourceDraft = null
+                    return@PredictiveBackContainer
+                }
                 currentScreen = when (currentScreen) {
                     AppScreen.DISCLAIMER -> AppScreen.DISCLAIMER  // 须知页不支持返回
                     AppScreen.ONBOARDING -> AppScreen.ONBOARDING  // 引导页不支持返回

@@ -455,7 +455,9 @@ class IntentVerdictCacheTest {
                 allowTextAssist = true,
                 publishLocalBeforeAssist = 8,
                 onPartialResult = { partial, commit ->
-                    assertEquals(IntentRecommendation.UNCERTAIN, partial.checkedCandidates.single().verdict.recommendation)
+                    if (!localPublished) {
+                        assertEquals(IntentRecommendation.UNCERTAIN, partial.checkedCandidates.single().verdict.recommendation)
+                    }
                     commit { localPublished = true }
                 }
             )
@@ -591,6 +593,84 @@ class IntentVerdictCacheTest {
             assertEquals(3, recognizer.calls)
         } finally {
             store.close()
+        }
+    }
+
+    @Test
+    fun upgradeAndReopenResumeOnlyUnfinishedServiceWork() = runBlocking {
+        val images = (411L..413L).map { photo(it) }
+        val engine = TestRecognizer { error("The installed OCR cache should cover every photo") }
+        val existingRaw = OcrResult.Success(listOf("今天讨论界面布局"), 0.9f)
+        val servicePrefix = "assist-opencode-go"
+        val firstKey = images.first().let(IntentBatchBuilder::cleanupIdentity)
+        val savedVerdict = verdict.copy(
+            category = IntentCategory.PROTECTED,
+            recommendation = IntentRecommendation.KEEP,
+            expiry = ExpiryState.UNKNOWN,
+            assistantUsed = true
+        )
+        cache.write(firstKey, savedVerdict, IntentOcrCache.fingerprint(images.first()), engine.engineId, "$servicePrefix-on")
+        // 4.0.6 stored local and assisted verdicts in the same SharedPreferences slot.
+        val newKey = "intent_assisted_$servicePrefix-on:$firstKey"
+        prefs.edit().putString("intent_verdict_$firstKey", prefs.getString(newKey, null))
+            .remove(newKey).commit()
+        IntentOcrCache(context).use { store ->
+            images.forEach { store.write(engine.engineId, IntentOcrCache.fingerprint(it), existingRaw) { true } }
+        }
+        IntentOcrCache(context).use { store ->
+            val local = IntentBatchAnalyzer(context, engine, IntentVerdictCache(prefs), ocrCache = store)
+                .analyze(images, 10, now)
+            assertTrue(local.checkedCandidates.none { it.verdict.assistantUsed })
+            assertEquals(0, local.ocrAttemptCount)
+        }
+
+        val waiting = CompletableDeferred<Unit>()
+        val counts = mutableListOf<Pair<Int, Int>>()
+        var calls = 0
+        val interruptedService = object : TextAssist {
+            override val isEnabled = true
+            override suspend fun classify(snippet: IntentTextSanitizer.SanitizedSnippet): AssistSuggestion {
+                if (++calls == 1) return AssistSuggestion(IntentRecommendation.UNCERTAIN, "")
+                waiting.complete(Unit)
+                awaitCancellation()
+            }
+        }
+        IntentOcrCache(context).use { store ->
+            val analyzer = IntentBatchAnalyzer(
+                context, engine, IntentVerdictCache(prefs), interruptedService,
+                assistCachePrefix = servicePrefix, ocrCache = store
+            )
+            val job = launch {
+                analyzer.analyze(images, 10, now, allowTextAssist = true, onProgress = { progress ->
+                    if (progress is IntentBatchProgress.ReviewingText) counts += progress.completed to progress.total
+                })
+            }
+            withTimeout(10_000) { waiting.await() }
+            job.cancelAndJoin()
+        }
+        assertEquals(listOf(1 to 3, 2 to 3), counts)
+        assertEquals(2, calls)
+
+        IntentOcrCache(context).use { reopened ->
+            val service = object : TextAssist {
+                override val isEnabled = true
+                override suspend fun classify(snippet: IntentTextSanitizer.SanitizedSnippet): AssistSuggestion =
+                    AssistSuggestion(IntentRecommendation.LOWER_PRIORITY, "低优先级")
+            }
+            val analyzer = IntentBatchAnalyzer(
+                context, engine, IntentVerdictCache(prefs), service,
+                assistCachePrefix = servicePrefix, ocrCache = reopened
+            )
+            val restored = analyzer.analyze(images, 10, now, allowTextAssist = true)
+            assertEquals(0, restored.ocrAttemptCount)
+            assertEquals(0, restored.assistRequestCount)
+            val resumed = analyzer.analyze(images, 10, now, allowTextAssist = true, retryInterruptedReview = true)
+            assertEquals(0, resumed.ocrAttemptCount)
+            assertEquals(1, resumed.assistRequestCount)
+            assertEquals(
+                listOf(IntentRecommendation.KEEP, IntentRecommendation.UNCERTAIN, IntentRecommendation.LOWER_PRIORITY),
+                resumed.checkedCandidates.map { it.verdict.recommendation }
+            )
         }
     }
 

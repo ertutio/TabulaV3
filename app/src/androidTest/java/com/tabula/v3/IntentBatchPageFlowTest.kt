@@ -72,6 +72,7 @@ class IntentBatchPageFlowTest {
 
     @Before
     fun setUp() {
+        MainActivity.manualIntentSegmentsForDebugTest = true
         prefs = AppPreferences(ctx)
         prefs.hasCompletedOnboarding = true
         prefs.hasAcknowledgedDisclaimer = true
@@ -95,6 +96,7 @@ class IntentBatchPageFlowTest {
 
     @After
     fun cleanUp(): Unit = runBlocking {
+        MainActivity.manualIntentSegmentsForDebugTest = false
         inserted.forEach { runCatching { ctx.contentResolver.delete(it, null, null) } }
         runCatching { RecycleBinManager.getInstance(ctx).clearRecycleBin() }
         IntentAssistKeyStore(ctx).delete()
@@ -1836,7 +1838,7 @@ class IntentBatchPageFlowTest {
         fun walk(n: AccessibilityNodeInfo?, depth: Int) {
             if (n == null || depth > 24) return
             val text = n.text?.toString().orEmpty()
-            if (text == "移入回收站") {
+            if (text == "移入回收站" || text.startsWith("移入回收站（")) {
                 matches += n
             }
             for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
@@ -2011,6 +2013,67 @@ class IntentBatchPageFlowTest {
             IntentTesseractFactory.override(null)
         }
     }
+    @Test
+    fun reviewedSelectionCanSubmitWhileUnselectedTextIsStillWaiting() {
+        MainActivity.manualIntentSegmentsForDebugTest = false
+        val fixture = UUID.randomUUID().toString().take(8)
+        val images = stageSegmentImages(fixture, count = 3)
+        val recognitions = AtomicInteger()
+        val requests = AtomicInteger()
+        val waiting = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        IntentTesseractFactory.override(segmentRecognizer(fixture) {
+            if (recognitions.incrementAndGet() == 1) expiredCoupon
+            else OcrResult.Success(listOf("某视频平台", "复制链接", "扫码观看"), 0.95f)
+        })
+        val transport = object : com.tabula.v3.data.intent.AssistTransport {
+            override fun post(url: String, body: String, authHeader: String, timeoutMillis: Int, headers: Map<String, String>): String {
+                if (requests.incrementAndGet() > 1) {
+                    waiting.countDown()
+                    check(release.await(60, TimeUnit.SECONDS))
+                }
+                return """{"choices":[{"message":{"content":"NONE"}}]}"""
+            }
+        }
+        com.tabula.v3.data.intent.DeepSeekTextAssist.overrideTransportForDebugTest(transport)
+        try {
+            assertTrue(IntentAssistKeyStore(ctx).write("sk-synthetic-pageflow-0001"))
+            startApp()
+            openStagedCleanupCandidates(hasSelectedSource = true)
+            openIntentBatch()
+            waitForTextContaining("全部检查完成")
+            val firstVisible = images.keys.mapNotNull { name ->
+                intentListThumbNodes(name).firstOrNull()?.let { (thumb, _) ->
+                    val rect = android.graphics.Rect().also(thumb::getBoundsInScreen)
+                    name to rect.top
+                }
+            }.minBy { it.second }.first
+            assertTrue(tapIntentThumb(firstVisible, expectedSelected = 1))
+            tap("整理选项")
+            tap("卡片")
+            tap("待清单 · 1 张")
+            waitForTextContaining("移入回收站（1 张）")
+            assertTrue(tapAssistSwitch())
+            assertTrue(tapByBounds("明白，本批次开启", timeout = 10000))
+            assertTrue("第二项远端请求必须在途", waiting.await(25, TimeUnit.SECONDS))
+            waitForTextContaining("文字复核 1 / 2 张")
+            assertTrue("未选照片继续复核时，已选待清单必须可提交", clickSubmit())
+            val bin = RecycleBinManager.getInstance(ctx)
+            val expectedId = android.content.ContentUris.parseId(images.getValue(firstVisible))
+            assertEquals(listOf(expectedId), runBlocking { bin.loadRecycleBin() }.map { it.id })
+            tap("撤销")
+            val deadline = now() + 10000
+            while (now() < deadline && runBlocking { bin.loadRecycleBin() }.isNotEmpty()) {
+                android.os.SystemClock.sleep(50)
+            }
+            assertTrue(runBlocking { bin.loadRecycleBin() }.isEmpty())
+        } finally {
+            release.countDown()
+            com.tabula.v3.data.intent.DeepSeekTextAssist.overrideTransportForDebugTest(null)
+            IntentTesseractFactory.override(null)
+        }
+    }
+
     @Test
     fun assistResultReturnsToLocalTierAfterBackgroundResume() {
         val fixture = UUID.randomUUID().toString().take(8)
@@ -2310,7 +2373,7 @@ class IntentBatchPageFlowTest {
         var target: AccessibilityNodeInfo? = null
         fun find(n: AccessibilityNodeInfo?, depth: Int) {
             if (n == null || target != null || depth > 24) return
-            if (n.text?.toString() == "移入回收站") { target = n; return }
+            if (n.text?.toString()?.matches(Regex("移入回收站(?:（.*）)?")) == true) { target = n; return }
             for (i in 0 until n.childCount) find(n.getChild(i), depth + 1)
         }
         find(root, 0)

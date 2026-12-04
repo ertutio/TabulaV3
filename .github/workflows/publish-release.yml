@@ -71,14 +71,14 @@ jobs:
           tools="$ANDROID_HOME/build-tools/35.0.0"
           apk=unsigned/app-release-unsigned.apk
           "$tools/aapt" dump badging "$apk" > badging.txt
-          grep -F "package: name='com.tabula.v3' versionCode='13' versionName='4.0.6'" badging.txt
+          grep -F "package: name='com.tabula.v3' versionCode='14' versionName='4.0.7'" badging.txt
           if grep -q '^application-debuggable' badging.txt; then exit 1; fi
           keystore=$(mktemp "$RUNNER_TEMP/tabula.XXXXXX")
           trap 'rm -f "$keystore"' EXIT
           printf '%s' "$TABULA_KEYSTORE_BASE64" | base64 --decode > "$keystore"
           unset TABULA_KEYSTORE_BASE64
           mkdir signed
-          output=TabulaV3-4.0.6-code13-signed.apk
+          output=TabulaV3-4.0.7-code14-signed.apk
           "$tools/apksigner" sign --ks "$keystore" --ks-key-alias "$TABULA_KEY_ALIAS" --ks-pass env:TABULA_STORE_PASSWORD --key-pass env:TABULA_KEY_PASSWORD --out "signed/$output" "$apk"
           cd signed
           "$tools/apksigner" verify --verbose --print-certs "$output" > signature.txt

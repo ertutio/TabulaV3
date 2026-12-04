@@ -152,7 +152,14 @@ fun IntentBatchContent(
     adaptiveCards: Boolean = false,
     checkedCards: List<IntentCandidate> = emptyList(),
     onMarkImage: (IntentCandidate) -> Boolean = { false },
-    onResumeAnalysis: () -> Unit = onAnalyze
+    onResumeAnalysis: () -> Unit = onAnalyze,
+    waitingSelectedCount: Int = 0,
+    reviewSelected: Boolean? = null,
+    onReviewSelected: (Boolean) -> Unit = {},
+    autoContinueLocal: Boolean = false,
+    textReviewSummary: IntentBatchProgress.ReviewingText? = null,
+    submitUnavailable: Boolean = false,
+    onRetryTextReview: () -> Unit = onResumeAnalysis
 ) {
     val context = LocalContext.current
     val isDark = LocalIsDarkTheme.current
@@ -167,7 +174,15 @@ fun IntentBatchContent(
     // 「开启前确认」对话框：每次进页面回到 false，不跨批次记住。
     val listState = rememberLazyListState()
     var showList by remember { mutableStateOf(swipeStyle == null) }
-    var reviewSelected by remember { mutableStateOf(false) }
+    var localReviewSelected by remember { mutableStateOf(false) }
+    val reviewingSelection = reviewSelected ?: localReviewSelected
+    fun setReviewSelected(value: Boolean) {
+        localReviewSelected = value
+        onReviewSelected(value)
+    }
+    LaunchedEffect(reviewingSelection, selectedIdentityKeys.isEmpty(), isSaving) {
+        if (reviewingSelection && selectedIdentityKeys.isEmpty() && !isSaving) setReviewSelected(false)
+    }
     var cardOrder by remember { mutableStateOf(IntentCardOrder()) }
     val published = remember(batch) { batch?.let { it.ordered + it.uncertain }.orEmpty() }
     val cardCandidates = remember(checkedCards, published) {
@@ -234,7 +249,7 @@ fun IntentBatchContent(
                                 text = { Text(if (showList) "卡片" else "列表", color = textColor) },
                                 onClick = {
                                     showList = !showList
-                                    reviewSelected = false
+                                    setReviewSelected(false)
                                     dismissOptions()
                                 }
                             )
@@ -376,10 +391,11 @@ fun IntentBatchContent(
                 Column(Modifier.weight(1f)) {
                     Text(
                         when {
-                            analysisProgress == IntentBatchProgress.Stopped && remaining == 0 && assistEnabledForBatch ->
-                                "已停止文字复核"
+                            analysisProgress is IntentBatchProgress.ReviewingText -> analysisProgress.label()
+                            analysisProgress == IntentBatchProgress.Stopped && textReviewSummary != null ->
+                                "已暂停 · ${textReviewSummary.label()}"
                             assistEnabledForBatch && analysisProgress is IntentBatchProgress.OrganizingChecked ->
-                                "本地检查完成，正在复核文字"
+                                "正在准备文字复核"
                             liveChecked == totalCount -> "全部检查完成"
                             else -> "已检查 $liveChecked / $totalCount 张"
                         },
@@ -394,13 +410,18 @@ fun IntentBatchContent(
                         }
                         if (scanNote != null) Text(scanNote, color = secondary, fontSize = 12.sp)
                     }
+                    if (analysisProgress == null && textReviewSummary != null && textReviewSummary.failed > 0) {
+                        Text("${textReviewSummary.failed} 张沿用本地结果", color = secondary, fontSize = 12.sp)
+                    }
                     if (engineNote != null) Text(engineNote, color = secondary, fontSize = 12.sp)
                 }
                 if (checking) {
                     TextButton(onClick = onStopAnalysis, enabled = !isSaving) { Text("停止") }
                 } else if (analysisProgress == IntentBatchProgress.Stopped && remaining == 0 && assistEnabledForBatch) {
                     TextButton(onClick = onResumeAnalysis, enabled = !isSaving) { Text("继续复核") }
-                } else if (remaining != null && remaining > 0) {
+                } else if (analysisProgress == null && assistEnabledForBatch && (textReviewSummary?.failed ?: 0) > 0) {
+                    TextButton(onClick = onRetryTextReview, enabled = !isSaving) { Text("重试未完成项") }
+                } else if (remaining != null && remaining > 0 && (analysisProgress == IntentBatchProgress.Stopped || !autoContinueLocal)) {
                     Column(horizontalAlignment = Alignment.End) {
                         if (onContinueAll != null && !assistEnabledForBatch) {
                             TextButton(onClick = onContinueAll, enabled = !isSaving) { Text("扫完剩余照片") }
@@ -443,7 +464,7 @@ fun IntentBatchContent(
         } else {
             // Published results may have no cleanup candidates.
             val visibleBatch = requireNotNull(batch) { "settleState == null 时 batch 必须非空" }
-            if (!showList && swipeStyle != null && currentOrder.keys.isNotEmpty()) {
+            if (!reviewingSelection && !showList && swipeStyle != null && currentOrder.keys.isNotEmpty()) {
                 IntentBatchCardReview(
                     order = currentOrder,
                     candidates = cardCandidates,
@@ -469,12 +490,13 @@ fun IntentBatchContent(
                 item(key = "status") {
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            "候选 ${visibleBatch.ordered.size + visibleBatch.uncertain.size} 张",
+                            if (reviewingSelection) "待清单 · ${selectedIdentityKeys.size} 张"
+                            else "候选 ${visibleBatch.ordered.size + visibleBatch.uncertain.size} 张",
                             color = textColor,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold
                         )
-                        if (statusLine.isNotBlank()) {
+                        if (!reviewingSelection && statusLine.isNotBlank()) {
                             Text(statusLine.substringBefore("，用时"), color = secondary, fontSize = 12.sp)
                         }
                     }
@@ -497,7 +519,7 @@ fun IntentBatchContent(
                         )
                     }
                 }
-                if (reviewSelected && selectedIdentityKeys.isEmpty()) {
+                if (reviewingSelection && selectedIdentityKeys.isEmpty()) {
                     item(key = "empty_selection") {
                         Text("待清单为空", color = textColor, fontSize = 14.sp)
                     }
@@ -506,7 +528,7 @@ fun IntentBatchContent(
                         Text("已检查的照片里暂无清理候选", color = textColor, fontSize = 14.sp)
                     }
                 }
-                items(visibleBatch.ordered.filter { !reviewSelected || intentIdentity(it) in selectedIdentityKeys }, key = { intentIdentity(it) }) { candidate ->
+                items(visibleBatch.ordered.filter { !reviewingSelection || intentIdentity(it) in selectedIdentityKeys }, key = { intentIdentity(it) }) { candidate ->
                     IntentCandidateRow(
                         candidate = candidate,
                         checked = intentIdentity(candidate) in selectedIdentityKeys,
@@ -519,7 +541,7 @@ fun IntentBatchContent(
                         onToggle = { onToggleImage(candidate) }
                     )
                 }
-                val uncertain = visibleBatch.uncertain.filter { !reviewSelected || intentIdentity(it) in selectedIdentityKeys }
+                val uncertain = visibleBatch.uncertain.filter { !reviewingSelection || intentIdentity(it) in selectedIdentityKeys }
                 if (uncertain.isNotEmpty()) {
                     item(key = "uncertain_header") {
                         Text(
@@ -543,7 +565,7 @@ fun IntentBatchContent(
                         )
                     }
                 }
-                if (!reviewSelected) item(key = "footer") {
+                if (!reviewingSelection) item(key = "footer") {
                     Column(modifier = Modifier.padding(top = 12.dp, bottom = 8.dp)) {
                         Text(
                             "本轮：推荐 ${visibleBatch.recommended.size} 张 · 低优先级 ${visibleBatch.lowerPriority.size} 张" +
@@ -582,16 +604,15 @@ fun IntentBatchContent(
                     .padding(horizontal = 16.dp)
             ) {
                 val selectedCount = selectedIdentityKeys.size
-                if (!showList && swipeStyle != null && currentOrder.keys.isNotEmpty()) {
+                if (!reviewingSelection && !showList && swipeStyle != null && currentOrder.keys.isNotEmpty()) {
                     TextButton(
                         onClick = {
-                            showList = true
-                            reviewSelected = true
+                            setReviewSelected(true)
                         },
                         enabled = selectedCount > 0 && !isSaving,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(if (selectedCount > 0) "复核已选 $selectedCount 张" else "待清 0 张")
+                        Text("待清单 · $selectedCount 张")
                     }
                 } else {
                     val canAct = selectedCount > 0 && !isSaving
@@ -621,7 +642,7 @@ fun IntentBatchContent(
                         }
                         Button(
                             onClick = { HapticFeedback.mediumTap(context); onConfirm() },
-                            enabled = canAct && !awaitingAssistReview,
+                            enabled = canAct && !awaitingAssistReview && !submitUnavailable,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = recycleColor,
                                 contentColor = recycleContent
@@ -630,11 +651,22 @@ fun IntentBatchContent(
                             modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
                         ) {
-                            Text("移入回收站", fontSize = 14.sp)
+                            Text(
+                                if (reviewingSelection && selectedCount > 0) "移入回收站（$selectedCount 张）"
+                                else "移入回收站",
+                                fontSize = 14.sp
+                            )
                         }
                     }
                     if (awaitingAssistReview) {
-                        Text("已选照片正在复核", color = secondary, fontSize = 12.sp)
+                        Text(
+                            if (waitingSelectedCount > 0) "还有 $waitingSelectedCount 张已选照片等待文字结果"
+                            else "已选照片正在复核",
+                            color = secondary,
+                            fontSize = 12.sp
+                        )
+                    } else if (submitUnavailable && selectedCount > 0) {
+                        Text("正在同步图库或回收站，请稍候", color = secondary, fontSize = 12.sp)
                     }
                 }
             }
@@ -684,6 +716,7 @@ private fun ColumnScope.IntentBatchSettlePlaceholder(
                 IntentBatchProgress.Preparing -> "正在准备"
                 is IntentBatchProgress.Checking -> "已检查 ${progress.checked} / ${progress.total} 张"
                 IntentBatchProgress.Organizing, is IntentBatchProgress.OrganizingChecked -> "正在整理结果"
+                is IntentBatchProgress.ReviewingText -> progress.label()
                 IntentBatchProgress.Stopped -> error("停止状态不能渲染为加载中")
             }
             detail = "只在本机识别，不上传照片"
@@ -1100,6 +1133,9 @@ fun IntentAssistKeyDialog(
         }
     }
 }
+
+private fun IntentBatchProgress.ReviewingText.label(): String =
+    if (total == 0) "无需文字复核" else "文字复核 $completed / $total 张"
 
 /** 小号提示条：用于「OCR 不可用」这类**必须让用户知道**的降级说明。 */
 @Composable

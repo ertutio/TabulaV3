@@ -14,7 +14,7 @@ import org.json.JSONException
 class IntentOcrCache internal constructor(
     context: Context,
     private val capacity: Int = 1200
-) {
+) : AutoCloseable {
     private val database = object : SQLiteOpenHelper(
         context, File(context.cacheDir, "intent-ocr-v1.db").absolutePath, null, 1
     ) {
@@ -107,7 +107,7 @@ class IntentOcrCache internal constructor(
     }
 
     @Synchronized
-    internal fun close() = database.close()
+    override fun close() = database.close()
 
     companion object {
         @Volatile private var instance: IntentOcrCache? = null

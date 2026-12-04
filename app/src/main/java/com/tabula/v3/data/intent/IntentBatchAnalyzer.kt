@@ -16,6 +16,12 @@ sealed interface IntentBatchProgress {
     data class Checking(val checked: Int, val total: Int) : IntentBatchProgress
     data object Organizing : IntentBatchProgress
     data class OrganizingChecked(val checked: Int) : IntentBatchProgress
+    data class ReviewingText(
+        val completed: Int,
+        val total: Int,
+        val waitingIdentities: Set<String>,
+        val failed: Int
+    ) : IntentBatchProgress
     data object Stopped : IntentBatchProgress
 }
 
@@ -110,11 +116,14 @@ class IntentBatchAnalyzer(
         onCompleteResult: (suspend (Analysis, commit: (() -> Unit) -> Boolean) -> Boolean)? = null,
         publishLocalBeforeAssist: Int? = null,
         onLocalChecked: (suspend (IntentCandidate) -> Unit)? = null,
+        retryInterruptedReview: Boolean = false,
         onProgress: (suspend (IntentBatchProgress) -> Unit)? = null
     ): Analysis = withContext(Dispatchers.Default) {
         val startedAt = System.currentTimeMillis()
         val assistEnabled = allowTextAssist && textAssist?.isEnabled == true
-        val assistTag = if (assistEnabled) "$assistCachePrefix-on" else "$assistCachePrefix-off"
+        val localTag = "$assistCachePrefix-off"
+        val assistedTag = "$assistCachePrefix-on"
+        val pendingTag = "$assistCachePrefix-pending"
 
         require(maxOcrAttempts == null || (maxOcrAttempts > 0 && !assistEnabled))
         require(publishAfterOcrAttempts == null ||
@@ -157,11 +166,10 @@ class IntentBatchAnalyzer(
         suspend fun publishResult(
             analysis: Analysis,
             refined: List<IntentBatchBuilder.Classified>,
-            publish: (suspend (Analysis, commit: (() -> Unit) -> Boolean) -> Boolean)?,
-            prefixWrites: List<IntentVerdictCache.Write> = emptyList()
+            publish: (suspend (Analysis, commit: (() -> Unit) -> Boolean) -> Boolean)?
         ) {
             // Refinement preserves input order. Assembly truncates some rows for display.
-            val writes = prefixWrites + refined.mapIndexedNotNull { index, item ->
+            val writes = refined.mapIndexedNotNull { index, item ->
                 cacheableFingerprints[index]?.let { fingerprint ->
                     IntentVerdictCache.Write(IntentBatchBuilder.cleanupIdentity(item.input.image), item.verdict, fingerprint)
                 }
@@ -170,7 +178,7 @@ class IntentBatchAnalyzer(
                 analysisContext.ensureActive()
                 val prepareStart = System.nanoTime()
                 val prepared = writes.takeIf { it.isNotEmpty() }?.let {
-                    cache.prepareWriteBatch(it, recognizer.engineId, assistTag)
+                    cache.prepareWriteBatch(it, recognizer.engineId, localTag)
                 }
                 if (prepared != null) timings?.let { it.cacheWriteNanos += System.nanoTime() - prepareStart }
                 // MainActivity advances the generation under this same lock. Only apply and
@@ -263,7 +271,7 @@ class IntentBatchAnalyzer(
             val fingerprint = IntentVerdictCache.mediaFingerprint(
                 image.volumeName, image.id, image.size, image.dateModified
             )
-            val cached = readCache(identity, fingerprint, recognizer.engineId, assistTag, nowMillis)
+            val cached = readCache(identity, fingerprint, recognizer.engineId, localTag, nowMillis)
             if (cached != null) {
                 cachedCount++
                 inputs += IntentCandidateInput(
@@ -345,44 +353,95 @@ class IntentBatchAnalyzer(
             else IntentBatchProgress.OrganizingChecked(previouslyChecked.size + inputs.size)
         )
         val classified = classifiedPrefix + classify(fromIndex = classifiedPrefix.size)
-        val countingAssist = if (assistEnabled) {
-            CountingAssist(textAssist!!) { assistCount++ }
-        } else {
-            null
-        }
-        if (assistEnabled && publishLocalBeforeAssist != null) publishLocal(classified)
-        val prefixWrites = mutableListOf<IntentVerdictCache.Write>()
-        val refinedPrefix = if (countingAssist == null) previouslyChecked else previouslyChecked.map { candidate ->
-            ensureActive()
-            if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
-            if (candidate.verdict.recommendation != IntentRecommendation.UNCERTAIN) return@map candidate
-
-            val image = candidate.image
-            val identity = IntentBatchBuilder.cleanupIdentity(image)
-            if (identity in retainedIdentityKeys) return@map candidate
-            val fingerprint = IntentOcrCache.fingerprint(image)
-            val cached = readCache(identity, fingerprint, recognizer.engineId, assistTag, nowMillis)
-            if (cached?.assistantUsed == true) return@map candidate.copy(verdict = cached)
-
-            // A completed local check must never be decoded again just to enable assistance.
-            val ocr = withContext(Dispatchers.IO) {
-                ocrCache?.read(recognizer.engineId, fingerprint)
-            } as? OcrResult.Success ?: return@map candidate
-            val input = IntentCandidateInput(
-                image = image,
-                savedAtMillis = candidate.savedAtMillis,
-                ocrLines = ocr.lines,
-                ocrConfidence = ocr.meanConfidence
-            )
-            val previous = IntentBatchBuilder.Classified(input, candidate.verdict)
-            val verdict = IntentBatchBuilder.refineWithAssist(listOf(previous), countingAssist).single().verdict
-            if (verdict.assistantUsed) {
-                prefixWrites += IntentVerdictCache.Write(identity, verdict, fingerprint)
+        var analysis = result(classified)
+        if (assistEnabled) {
+            publishResult(analysis, classified, onPartialResult)
+            val reviewed = analysis.checkedCandidates.toMutableList()
+            val pending = linkedMapOf<String, Pair<Int, IntentTextSanitizer.SanitizedSnippet>>()
+            var completed = 0
+            var failed = 0
+            reviewed.forEachIndexed { index, candidate ->
+                ensureActive()
+                if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
+                val identity = IntentBatchBuilder.cleanupIdentity(candidate.image)
+                if (candidate.verdict.recommendation != IntentRecommendation.UNCERTAIN ||
+                    identity in retainedIdentityKeys
+                ) return@forEachIndexed
+                val fingerprint = IntentOcrCache.fingerprint(candidate.image)
+                val cached = cache.read(identity, fingerprint, recognizer.engineId, assistedTag, nowMillis)
+                if (cached?.assistantUsed == true) {
+                    reviewed[index] = candidate.copy(verdict = cached)
+                    completed++
+                    return@forEachIndexed
+                }
+                val fromInput = classified.getOrNull(index - previouslyChecked.size)?.input?.ocrLines.orEmpty()
+                val lines = fromInput.ifEmpty {
+                    val remembered = withContext(Dispatchers.IO) {
+                        ocrCache?.read(recognizer.engineId, fingerprint)
+                    }
+                    (remembered as? OcrResult.Success)?.lines.orEmpty()
+                }
+                val snippet = IntentTextSanitizer.sanitizeForAssistant(lines)
+                if (snippet.sendable) {
+                    if (!retryInterruptedReview &&
+                        cache.read(identity, fingerprint, recognizer.engineId, pendingTag, nowMillis) != null
+                    ) {
+                        // The provider might already have accepted the interrupted request.
+                        completed++
+                        failed++
+                    } else {
+                        pending[identity] = index to snippet
+                    }
+                }
             }
-            candidate.copy(verdict = verdict)
+            val total = completed + pending.size
+
+            suspend fun publishReview() {
+                if (batchGeneration() != startedGeneration) return
+                val snapshot = result(emptyList(), reviewed.toList())
+                publishResult(snapshot, emptyList(), onPartialResult)
+                onProgress?.invoke(IntentBatchProgress.ReviewingText(completed, total, pending.keys.toSet(), failed))
+            }
+
+            fun storeReviewState(candidate: IntentCandidate, verdict: IntentVerdict, tag: String): Boolean {
+                val identity = IntentBatchBuilder.cleanupIdentity(candidate.image)
+                val fingerprint = IntentOcrCache.fingerprint(candidate.image)
+                val prepared = cache.prepareWriteBatch(
+                    listOf(IntentVerdictCache.Write(identity, verdict, fingerprint)), recognizer.engineId, tag
+                )
+                return synchronized(cache) {
+                    analysisContext.ensureActive()
+                    if (batchGeneration() != startedGeneration) return@synchronized false
+                    if (!cache.applyPreparedWrite(prepared)) {
+                        cache.write(identity, verdict, fingerprint, recognizer.engineId, tag)
+                    }
+                    true
+                }
+            }
+
+            publishReview()
+            while (pending.isNotEmpty()) {
+                val (identity, work) = pending.entries.first()
+                val (index, snippet) = work
+                val candidate = reviewed[index]
+                if (!storeReviewState(candidate, candidate.verdict, pendingTag)) return@withContext staleAnalysis()
+                assistCount++
+                val suggestion = checkNotNull(textAssist).classify(snippet)
+                ensureActive()
+                if (batchGeneration() != startedGeneration || suggestion.stale) return@withContext staleAnalysis()
+                if (suggestion.completed) {
+                    val verdict = IntentBatchBuilder.applyAssist(candidate.verdict, suggestion)
+                    if (!storeReviewState(candidate, verdict, assistedTag)) return@withContext staleAnalysis()
+                    reviewed[index] = candidate.copy(verdict = verdict)
+                } else {
+                    failed++
+                }
+                pending.remove(identity)
+                completed++
+                publishReview()
+            }
+            analysis = result(emptyList(), reviewed)
         }
-        val refined = IntentBatchBuilder.refineWithAssist(classified, countingAssist)
-        val analysis = result(refined, refinedPrefix)
 
         // 代际已变（用户换批/关开关/离开页面）：本次结果整体作废，
         // 既不写缓存也不交给界面。
@@ -390,7 +449,7 @@ class IntentBatchAnalyzer(
         if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
 
         // Write the whole uninterrupted segment in scan order, including any early prefix.
-        publishResult(analysis, refined, onCompleteResult, prefixWrites)
+        publishResult(analysis, if (assistEnabled) emptyList() else classified, onCompleteResult)
         if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
 
         if (timings != null) onTimings?.invoke(timings.finish())
@@ -434,20 +493,6 @@ class IntentBatchAnalyzer(
         fun finish() = IntentBatchTimings(
             initializationNanos, decodeNanos, nativeRecognitionNanos, cacheWriteNanos, decodedSizes.toList()
         )
-    }
-
-    /** 记录文字辅助的实际调用次数（「到底发了几次请求」）。 */
-    private class CountingAssist(
-        private val delegate: TextAssist,
-        private val onCall: () -> Unit
-    ) : TextAssist {
-        override val isEnabled: Boolean get() = delegate.isEnabled
-        override suspend fun classify(
-            snippet: IntentTextSanitizer.SanitizedSnippet
-        ): AssistSuggestion {
-            onCall()
-            return delegate.classify(snippet)
-        }
     }
 }
 
