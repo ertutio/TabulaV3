@@ -71,7 +71,7 @@ def verify_seed(bin_uri):
 
 
 def launch():
-    out = sh(f'am start -W -n {pkg}/.MainActivity')
+    out = sh(f'am start -W -n {pkg}/com.tabula.v3.MainActivity')
     assert 'Status: ok' in out, out
 
 
