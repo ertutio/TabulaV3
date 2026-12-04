@@ -312,10 +312,10 @@ class IntentBatchPageFlowTest {
         fun walk(n: AccessibilityNodeInfo?, depth: Int) {
             if (n == null || depth > 40) return
             if (n.contentDescription?.toString() == fileName) {
-                var cur = n.parent
+                var cur = n
                 var hops = 0
                 while (cur != null && hops < 6) {
-                    if (cur.isClickable) {
+                    if (cur.isCheckable && cur.isClickable) {
                         val r = android.graphics.Rect(); cur.getBoundsInScreen(r)
                         if (r.height() in 1..(screenHeightPx() / 2)) out += n to cur
                         break
@@ -538,13 +538,13 @@ class IntentBatchPageFlowTest {
             assertTrue("第二张识别必须已开始", calls.get() >= 2)
             tap("停止")
             waitForTextContaining("已停止检查")
-            waitForTextContaining("重新分析")
+            waitForTextContaining("继续检查")
             gates[1].countDown()
             android.os.SystemClock.sleep(1500)
             assertTrue("旧识别返回后仍应保持停止状态：${screenTexts()}", screenTexts().any { it.contains("已停止检查") })
             assertEquals("停止后不得启动第三张识别", 2, calls.get())
             assertEquals("已取消的批次不得写入判定缓存", 0, IntentVerdictCache(ctx.getSharedPreferences("tabula_intent_verdicts", android.content.Context.MODE_PRIVATE)).size())
-            tap("重新分析")
+            tap("继续检查")
             waitForAnalysisSettled()
         } finally {
             gates.forEach { it.countDown() }
@@ -1707,7 +1707,7 @@ class IntentBatchPageFlowTest {
             assertEquals("撤销只应撤回本次新增的回收站记录",
                 binUris - coupon, bin.loadRecycleBin().map { it.uri }.toSet())
 
-            waitForTextContaining("复用缓存 2 张", timeout = 8000)
+            waitForTextContaining("全部检查完成", timeout = 8000)
             val lastCandidate = "intent-keep-$fixtureId.png"
             fun candidateVisible() = intentListThumbNodes(lastCandidate).any { (thumbnail, row) ->
                 val thumbBounds = android.graphics.Rect().also(thumbnail::getBoundsInScreen)
@@ -1952,8 +1952,8 @@ class IntentBatchPageFlowTest {
         }
         IntentTesseractFactory.override(segmentRecognizer(fixture) {
             when (ocrCalls.incrementAndGet()) {
-                24, 48 -> expiredCoupon
-                49 -> OcrResult.Success(listOf("某视频平台", "复制链接", "扫码观看"), 0.95f)
+                24 -> expiredCoupon
+                25, 26 -> OcrResult.Success(listOf("某视频平台", "复制链接", "扫码观看"), 0.95f)
                 else -> protectedOrder
             }
         })
@@ -1988,22 +1988,13 @@ class IntentBatchPageFlowTest {
             assertEquals("改写须保留原分段顺序", originalA.dateAdded, rewrittenA.dateAdded)
             assertTrue("改写必须改变产品使用的内容版本",
                 IntentCommitGuard.contentDigest(originalA) != IntentCommitGuard.contentDigest(rewrittenA))
-            // Match the assisted pass offsets so both local segments return the same tiers.
-            ocrCalls.set(24)
             resumeApp()
-            waitForTextContaining("已检查 24 / 25 张")
-            assertTrue("首段只恢复 B", waitForSelectedCount(1))
-            assertTrue(intentListThumbNodes(b).isNotEmpty())
-            assertTrue("A 必须留到第二段", intentListThumbNodes(a).isEmpty())
-            assertEquals(48, ocrCalls.get())
-            // Interrupt while A's saved selection is still awaiting its second segment.
-            backgroundAndResumeApp()
-            waitForTextContaining("已检查 24 / 25 张")
-            assertTrue(waitForSelectedCount(1))
-            assertTrue(intentListThumbNodes(a).isEmpty())
-            tap("扫描下一段")
             waitForTextContaining("全部检查完成")
-            assertEquals(49, ocrCalls.get())
+            assertEquals("只复核发生变化的 A", 26, ocrCalls.get())
+            assertTrue("恢复时只保留 B 的原勾选", waitForSelectedCount(1))
+            backgroundAndResumeApp()
+            waitForTextContaining("全部检查完成")
+            assertEquals("第二次回前台不应再识别 A 或 B", 26, ocrCalls.get())
             assertTrue("A 和 B 均须仍可勾选",
                 intentListThumbNodes(a).isNotEmpty() && intentListThumbNodes(b).isNotEmpty())
             assertTrue("改写的 A 不得恢复勾选", waitForSelectedCount(1))
@@ -2037,8 +2028,8 @@ class IntentBatchPageFlowTest {
         }
         IntentTesseractFactory.override(segmentRecognizer(fixture) {
             when (ocrCalls.incrementAndGet()) {
-                // First local scan stops at 24. The assisted scan and cold local rebuild each see all 25.
-                49, 74 -> OcrResult.Success(listOf("某视频平台", "复制链接", "扫码观看"), 0.95f)
+                // Only photo 25 is unresolved after the initial local segment.
+                25 -> OcrResult.Success(listOf("某视频平台", "复制链接", "扫码观看"), 0.95f)
                 else -> protectedOrder
             }
         })
@@ -2054,28 +2045,30 @@ class IntentBatchPageFlowTest {
             if (screenTexts().any { it.contains("开启前请确认") }) {
                 assertTrue(tapByBounds("明白，本批次开启", timeout = 10000))
             }
-            waitForTextContaining("本批次已启用", timeout = 60000)
             waitForTextContaining("低优先级 · 文字辅助", timeout = 60000)
+            assertEquals("开启辅助只识别未检查的第 25 张", 25, ocrCalls.get())
             assertEquals("辅助结果须由一次请求产生", 1, calls.get())
             val name = images.keys.single { intentListThumbNodes(it).isNotEmpty() }
             assertTrue("辅助结果照片可勾选", tapIntentThumb(name, expectedSelected = 1))
-            // Force the original pick to wait for a later local segment.
+            // Clear verdicts so reauthorization must use raw OCR rather than a cached remote verdict.
             cache.clear()
             backgroundAndResumeApp()
-            waitForTextContaining("已检查 24 / 25 张")
-            assertEquals(73, ocrCalls.get())
-            assertFalse("未经本地复核的原勾选不可提交", hasSelectedItems())
-            assertFalse(screenTexts().any { it.contains("低优先级 · 文字辅助") })
-            assertEquals(1, calls.get())
-            tap("扫描下一段")
             waitForTextContaining("全部检查完成")
             waitForTextContaining("待定 · 需自行确认")
-            assertTrue("照片回到本地待定档", intentListThumbNodes(name).isNotEmpty())
-            assertTrue("按本地结果复核后仍可保留原勾选", waitForSelectedCount(1))
-            assertTrue("恢复后辅助关闭", screenTexts().any { it.contains("默认关闭") })
-            assertFalse(screenTexts().any { it.contains("本批次已启用") })
-            assertEquals("恢复不得发出额外请求", 1, calls.get())
-            println("[intent-assist-resume] local=uncertain deferredSelection=1 transportBefore=1 transportAfter=1")
+            assertEquals("回前台不能重扫本地 OCR", 25, ocrCalls.get())
+            assertFalse(screenTexts().any { it.contains("低优先级 · 文字辅助") })
+            assertTrue("本地判定仍允许选中同一张照片", waitForSelectedCount(1))
+            assertEquals("刷新不会自行重新授权", 1, calls.get())
+
+            openAssistOptions()
+            assertTrue(screenTexts().any { it.contains("默认关闭") })
+            assertTrue(tapAssistSwitch())
+            assertTrue(tapByBounds("明白，本批次开启", timeout = 10000))
+            waitForTextContaining("低优先级 · 文字辅助", timeout = 60000)
+            assertTrue("复核期间及结束后仍保留原勾选", waitForSelectedCount(1))
+            assertEquals("重新授权只新增一次文字请求", 2, calls.get())
+            assertEquals("重新授权不重做任何本地 OCR", 25, ocrCalls.get())
+            println("[intent-assist-resume] checked=25 ocrAfterReauthorize=0 transportBefore=1 transportAfter=2")
         } finally {
             com.tabula.v3.data.intent.DeepSeekTextAssist.overrideTransportForDebugTest(null)
             IntentTesseractFactory.override(null)

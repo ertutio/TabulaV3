@@ -10,6 +10,7 @@ import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
@@ -537,6 +538,60 @@ class IntentVerdictCacheTest {
         assertEquals(5, recognizer.calls)
         assertEquals(0, next.assistRequestCount)
         assertTrue(resumeLocalIntentChecks(local, emptyList(), now).isEmpty())
+    }
+
+    @Test
+    fun reauthorizingOpenCodeKeepsCheckedPrefixAndRefinesOnlyUncertainRows() = runBlocking {
+        val images = (301L..303L).map { photo(it) }
+        val store = IntentOcrCache(context)
+        try {
+            val recognizer = TestRecognizer { call ->
+                if (call == 1) expiredCoupon else OcrResult.Success(listOf("今天讨论界面布局"), 0.9f)
+            }
+            val local = IntentBatchAnalyzer(context, recognizer, cache, ocrCache = store)
+                .analyze(images.take(2), 10, now)
+            val checked = resumeLocalIntentChecks(local.checkedCandidates, images, now)
+            assertEquals(listOf(IntentRecommendation.RECOMMEND, IntentRecommendation.UNCERTAIN),
+                checked.map { it.verdict.recommendation })
+            val remoteStarted = CompletableDeferred<Unit>()
+            val releaseRemote = CompletableDeferred<Unit>()
+            val remote = object : TextAssist {
+                override val isEnabled = true
+                override suspend fun classify(snippet: IntentTextSanitizer.SanitizedSnippet): AssistSuggestion {
+                    assertTrue(snippet.sendable)
+                    remoteStarted.complete(Unit)
+                    releaseRemote.await()
+                    return AssistSuggestion(IntentRecommendation.KEEP, "保护")
+                }
+            }
+            val progress = mutableListOf<Int>()
+            val analyzer = IntentBatchAnalyzer(
+                context, recognizer, cache, remote, assistCachePrefix = "assist-opencode-go", ocrCache = store
+            )
+            val assisted = async {
+                analyzer.analyze(
+                    images, 10, now, allowTextAssist = true, previouslyChecked = checked,
+                    onProgress = { if (it is IntentBatchProgress.Checking) progress += it.checked }
+                )
+            }
+            withTimeout(10_000) { remoteStarted.await() }
+            assertFalse(assisted.isCompleted)
+            assertEquals(2, progress.first())
+            assertTrue(progress.all { it >= 2 })
+            releaseRemote.complete(Unit)
+            val result = assisted.await()
+            assertEquals(1, result.ocrAttemptCount)
+            assertEquals(2, result.assistRequestCount)
+            assertEquals(listOf(IntentRecommendation.RECOMMEND, IntentRecommendation.KEEP, IntentRecommendation.KEEP),
+                result.checkedCandidates.map { it.verdict.recommendation })
+
+            val repeated = analyzer.analyze(images, 10, now, allowTextAssist = true, previouslyChecked = checked)
+            assertEquals(0, repeated.ocrAttemptCount)
+            assertEquals(0, repeated.assistRequestCount)
+            assertEquals(3, recognizer.calls)
+        } finally {
+            store.close()
+        }
     }
 
     private fun photo(id: Long, savedAtMillis: Long = now - 10L * 86_400_000L): ImageFile {
