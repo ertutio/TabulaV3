@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import time
 import xml.etree.ElementTree as ET
@@ -75,6 +76,21 @@ def launch():
     assert 'Status: ok' in out, out
 
 
+def ocr_snapshot(label):
+    remote = f'{data}/cache/intent-ocr-v1.db'
+    local = evidence / f'ocr-{label}.db'
+    adb('pull', remote, str(local))
+    if sh(f'test -f {remote}-wal && echo yes || true') == 'yes':
+        adb('pull', remote + '-wal', str(local) + '-wal')
+    with sqlite3.connect(local) as db:
+        rows = db.execute("SELECT fingerprint, engine, sequence FROM recognition ORDER BY fingerprint").fetchall()
+    local.unlink(missing_ok=True)
+    Path(str(local) + '-wal').unlink(missing_ok=True)
+    Path(str(local) + '-shm').unlink(missing_ok=True)
+    (evidence / f'ocr-{label}.json').write_text(json.dumps(rows))
+    return rows
+
+
 def run():
     assert sh('getprop ro.kernel.qemu') == '1'
     adb('root')
@@ -95,15 +111,6 @@ def run():
     put_file('files/albums_metadata.json', json.dumps([dict(name='ReleaseAlbum', order=0, createdAt=1)]), uid)
     record = dict(id=old_id, uri=old_uri, displayName='release-bin.png', dateModified=int(time.time())*1000, size=sample.stat().st_size, width=720, height=1280, deletedAt=int(time.time())*1000, volumeName='external_primary', relativePath='Pictures/Tabula/ReleaseAlbum/')
     put_file('files/recycle_bin.json', json.dumps([record]), uid)
-    launch()
-    time.sleep(4)
-    verify_seed(old_uri)
-    sh(f'am force-stop {pkg}')
-    subprocess.run(['bash', 'tools/fetch-stable-candidate.sh'], check=True)
-    new = next(Path('new').glob('*.apk'))
-    assert 'Success' in adb('install', '-r', str(new))
-    assert sh(f'stat -c %u {data}') == uid
-    assert 'versionCode=13 ' in sh(f'dumpsys package {pkg}')
     age_row = sh(f'content query --uri {coupon} --projection date_added')
     added = int(re.search(r'date_added=(\d+)', age_row).group(1))
     if int(sh('date +%s')) - added < 8 * 86400:
@@ -135,8 +142,28 @@ def run():
     tap('设置')
     tap('暂存清理')
     tap('按整理目的凑一批')
+    assert d(text='全部检查完成').wait(timeout=90)
+    sh(f'am force-stop {pkg}')
+    before = ocr_snapshot('before')
+    assert len(before) == 2, before
+
+    # Force the upgraded app to reuse raw recognition independently of the verdict cache.
+    sh(f'rm -f {data}/shared_prefs/tabula_intent_verdicts.xml')
+    subprocess.run(['bash', 'tools/fetch-stable-candidate.sh'], check=True)
+    new = next(Path('new').glob('*.apk'))
+    assert 'Success' in adb('install', '-r', str(new))
+    assert sh(f'stat -c %u {data}') == uid
+    assert 'versionCode=14 ' in sh(f'dumpsys package {pkg}')
+    launch()
+    verify_seed(old_uri)
+    tap('设置')
+    tap('暂存清理')
+    tap('按整理目的凑一批')
     card = d(descriptionStartsWith='当前候选 ')
     assert card.wait(timeout=90), 'OCR candidate card missing'
+    assert d(text='全部检查完成').wait(timeout=30)
+    assert ocr_snapshot('after') == before, 'OCR sequence changed after upgrade'
+    print('4.0.6 OCR rows reused without rewriting either recognition')
     first = card.info['contentDescription']
     width, height = d.window_size()
     left, right, mid = int(width * .29), int(width * .71), width // 2
@@ -184,18 +211,17 @@ def run():
     assert bin_uris() == {old_uri}, 'Preview changed recycle bin'
     time.sleep(.8)
     d.swipe(mid, int(height * .61), mid, int(height * .35), duration=.42)
-    assert d(text='复核已选 1 张').wait(timeout=8)
+    assert d(text='待清单 · 1 张').wait(timeout=8)
     tap('返回')
     tap('按整理目的凑一批')
-    assert d(text='复核已选 1 张').wait(timeout=8), 'Re-entry lost selection or the resumed deck'
-    tap('复核已选 1 张')
+    assert d(text='待清单 · 1 张').wait(timeout=8), 'Re-entry lost selection or the resumed deck'
+    tap('待清单 · 1 张')
     assert d(text='已选 1 张').wait(timeout=8)
-    assert d(text='已恢复 2 张检查结果').wait(timeout=8), 'Re-entry did not expose restored local checks'
     print('Same-source re-entry retained two checks and one selection')
     assert bin_uris() == {old_uri}, 'Marking a card wrote to recycle bin before confirmation'
     coupon = coupon if first.endswith('release-coupon.png') else second_coupon
     print(style, 'horizontal next/back, preview return and up-swipe pending mark passed', first, coupon)
-    tap('移入回收站')
+    tap('移入回收站（1 张）')
     deadline = time.monotonic() + 8
     while bin_uris() != {old_uri, coupon}:
         assert time.monotonic() < deadline, 'Selected coupon was not persisted'

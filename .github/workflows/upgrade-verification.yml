@@ -1,5 +1,13 @@
 name: Verify signed stable upgrade
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_run:
+        required: true
+        type: string
+      candidate_sha:
+        required: true
+        type: string
 permissions:
   contents: read
   actions: read
@@ -10,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        old: [V4.0.5]
+        old: [V4.0.6]
         style: [SHUFFLE]
         theme: [LIGHT, DARK]
     steps:
@@ -40,6 +48,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CARD_STYLE: ${{ matrix.style }}
           TABULA_THEME: ${{ matrix.theme }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
         with:
           api-level: 34
           target: google_apis
