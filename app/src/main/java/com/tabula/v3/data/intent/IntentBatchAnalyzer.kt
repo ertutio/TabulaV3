@@ -227,16 +227,16 @@ class IntentBatchAnalyzer(
         }
 
         var lastProgressAt = SystemClock.elapsedRealtime()
-        suspend fun publishChecked(checked: Int) {
+        suspend fun publishChecked(checked: Int, initial: Boolean = false) {
             if (onProgress == null || batchGeneration() != startedGeneration) return
             val now = SystemClock.elapsedRealtime()
-            if (checked <= 1 || checked == images.size || now - lastProgressAt >= 200L) {
+            if (initial || checked <= 1 || checked == images.size || now - lastProgressAt >= 200L) {
                 onProgress(IntentBatchProgress.Checking(checked, images.size))
                 lastProgressAt = now
             }
         }
 
-        publishChecked(previouslyChecked.size)
+        publishChecked(previouslyChecked.size, initial = true)
         // Local previews are provisional and must never populate an assisted verdict cache.
         suspend fun publishLocal(classified: List<IntentBatchBuilder.Classified>) {
             if (classified.any { it.verdict.recommendation.isCleanable }) {
