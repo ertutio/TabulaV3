@@ -312,10 +312,10 @@ class IntentBatchPageFlowTest {
         fun walk(n: AccessibilityNodeInfo?, depth: Int) {
             if (n == null || depth > 40) return
             if (n.contentDescription?.toString() == fileName) {
-                var cur = n.parent
+                var cur = n
                 var hops = 0
                 while (cur != null && hops < 6) {
-                    if (cur.isClickable) {
+                    if (cur.isCheckable && cur.isClickable) {
                         val r = android.graphics.Rect(); cur.getBoundsInScreen(r)
                         if (r.height() in 1..(screenHeightPx() / 2)) out += n to cur
                         break

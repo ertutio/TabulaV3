@@ -402,10 +402,13 @@ fun IntentBatchContent(
                     TextButton(onClick = onResumeAnalysis, enabled = !isSaving) { Text("继续复核") }
                 } else if (remaining != null && remaining > 0) {
                     Column(horizontalAlignment = Alignment.End) {
-                        if (onContinueAll != null) {
+                        if (onContinueAll != null && !assistEnabledForBatch) {
                             TextButton(onClick = onContinueAll, enabled = !isSaving) { Text("扫完剩余照片") }
                         }
-                        TextButton(onClick = onContinue, enabled = !isSaving) { Text("扫描下一段") }
+                        val stopped = analysisProgress == IntentBatchProgress.Stopped
+                        TextButton(onClick = if (stopped) onResumeAnalysis else onContinue, enabled = !isSaving) {
+                            Text(if (stopped) "继续检查" else "扫描下一段")
+                        }
                     }
                 }
             }
