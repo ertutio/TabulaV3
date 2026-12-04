@@ -307,7 +307,7 @@ jobs:
             grep -E 'INSTRUMENTATION_STATUS: test=|INSTRUMENTATION_STATUS_CODE:|OK \(|FAILURES' device-results/instrumentation-page.txt > device-results/summary-page.txt || true
             cat device-results/summary-page.txt
             adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/batch-undo-evidence device-results/regular-page-ui || true
-            # 26 条：三段扫描期间的后台恢复、分段检查、上一段结果在继续检查时的可见性，以及实际入口的冷暖用时、进度、停止与迟到返回，以及入口、辅助默认关闭、订单截图不进推荐、
+            # 27 条：三段扫描期间的后台恢复、分段检查、上一段结果在继续检查时的可见性，以及实际入口的冷暖用时、进度、停止与迟到返回，以及入口、辅助默认关闭、订单截图不进推荐、
             # 真实交互提交→回收站→大图浮层恢复、三种「世界变了」不得提交、
             # 授权不随批次重建存活、Key 落盘
             #
@@ -320,7 +320,7 @@ jobs:
             # 现在定位改为「只取有可点祖先的列表行缩略图」，并轮询等到
             # 「已选 N 张」真的更新（a11y 快照比状态慢一拍），本机复跑
             # `OK (1 test)` 全链路通过。断言恢复为精确匹配。
-            grep -Fx 'OK (26 tests)' device-results/instrumentation-page.txt
+            grep -Fx 'OK (27 tests)' device-results/instrumentation-page.txt
             grep -E 'IntentBatchCache.*prepare thread=.* main=false existing=1199 incoming=8 evicted=7 elapsedUs=[0-9]+' device-results/stdout-page.txt
             grep -E 'IntentBatchCache.*apply thread=main main=true existing=1199 incoming=8 evicted=7 elapsedUs=[0-9]+' device-results/stdout-page.txt
             grep -E 'IntentBatchCache.*prepare thread=.* main=false existing=1200 incoming=24 evicted=16 elapsedUs=[0-9]+' device-results/stdout-page.txt
@@ -419,11 +419,11 @@ jobs:
             mkdir -p device-results
             adb install -r device-apks/app-debug.apk
             adb install -r device-apks/app-debug-androidTest.apk
-            timeout 1500s adb shell am instrument -w -r -e class com.tabula.v3.IntentBatchPageFlowTest#assistResultReturnsToLocalTierAfterBackgroundResume,com.tabula.v3.IntentBatchPageFlowTest#backgroundResumeDuringThirdSegmentPreservesPublishedResults,com.tabula.v3.IntentBatchPageFlowTest#changedSecondSegmentSelectionIsNotRestoredAcrossBackgrounds com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-recovery-page.txt 2>&1 || true
+            timeout 1500s adb shell am instrument -w -r -e class com.tabula.v3.IntentBatchPageFlowTest#assistResultReturnsToLocalTierAfterBackgroundResume,com.tabula.v3.IntentBatchPageFlowTest#backgroundResumeDuringThirdSegmentPreservesPublishedResults,com.tabula.v3.IntentBatchPageFlowTest#changedSecondSegmentSelectionIsNotRestoredAcrossBackgrounds,com.tabula.v3.IntentBatchPageFlowTest#reviewedSelectionCanSubmitWhileUnselectedTextIsStillWaiting com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-recovery-page.txt 2>&1 || true
             cat device-results/instrumentation-recovery-page.txt
             adb logcat -d -s System.out > device-results/stdout-recovery-page.txt
             grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-recovery-page.txt > device-results/summary-recovery-page.txt
-            grep -Fx 'OK (3 tests)' device-results/instrumentation-recovery-page.txt
+            grep -Fx 'OK (4 tests)' device-results/instrumentation-recovery-page.txt
       - name: Verify large-batch results
         if: ${{ always() && env.RUN_LARGE_BATCH == 'true' }}
         run: |
