@@ -1952,8 +1952,8 @@ class IntentBatchPageFlowTest {
         }
         IntentTesseractFactory.override(segmentRecognizer(fixture) {
             when (ocrCalls.incrementAndGet()) {
-                24, 48 -> expiredCoupon
-                49 -> OcrResult.Success(listOf("某视频平台", "复制链接", "扫码观看"), 0.95f)
+                24 -> expiredCoupon
+                25, 26 -> OcrResult.Success(listOf("某视频平台", "复制链接", "扫码观看"), 0.95f)
                 else -> protectedOrder
             }
         })
@@ -1988,22 +1988,13 @@ class IntentBatchPageFlowTest {
             assertEquals("改写须保留原分段顺序", originalA.dateAdded, rewrittenA.dateAdded)
             assertTrue("改写必须改变产品使用的内容版本",
                 IntentCommitGuard.contentDigest(originalA) != IntentCommitGuard.contentDigest(rewrittenA))
-            // Match the assisted pass offsets so both local segments return the same tiers.
-            ocrCalls.set(24)
             resumeApp()
-            waitForTextContaining("已检查 24 / 25 张")
-            assertTrue("首段只恢复 B", waitForSelectedCount(1))
-            assertTrue(intentListThumbNodes(b).isNotEmpty())
-            assertTrue("A 必须留到第二段", intentListThumbNodes(a).isEmpty())
-            assertEquals(48, ocrCalls.get())
-            // Interrupt while A's saved selection is still awaiting its second segment.
-            backgroundAndResumeApp()
-            waitForTextContaining("已检查 24 / 25 张")
-            assertTrue(waitForSelectedCount(1))
-            assertTrue(intentListThumbNodes(a).isEmpty())
-            tap("扫描下一段")
             waitForTextContaining("全部检查完成")
-            assertEquals(49, ocrCalls.get())
+            assertEquals("只复核发生变化的 A", 26, ocrCalls.get())
+            assertTrue("恢复时只保留 B 的原勾选", waitForSelectedCount(1))
+            backgroundAndResumeApp()
+            waitForTextContaining("全部检查完成")
+            assertEquals("第二次回前台不应再识别 A 或 B", 26, ocrCalls.get())
             assertTrue("A 和 B 均须仍可勾选",
                 intentListThumbNodes(a).isNotEmpty() && intentListThumbNodes(b).isNotEmpty())
             assertTrue("改写的 A 不得恢复勾选", waitForSelectedCount(1))
