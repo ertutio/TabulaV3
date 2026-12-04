@@ -158,7 +158,8 @@ fun IntentBatchContent(
     onReviewSelected: (Boolean) -> Unit = {},
     autoContinueLocal: Boolean = false,
     textReviewSummary: IntentBatchProgress.ReviewingText? = null,
-    submitUnavailable: Boolean = false
+    submitUnavailable: Boolean = false,
+    onRetryTextReview: () -> Unit = onResumeAnalysis
 ) {
     val context = LocalContext.current
     val isDark = LocalIsDarkTheme.current
@@ -178,6 +179,9 @@ fun IntentBatchContent(
     fun setReviewSelected(value: Boolean) {
         localReviewSelected = value
         onReviewSelected(value)
+    }
+    LaunchedEffect(reviewingSelection, selectedIdentityKeys.isEmpty(), isSaving) {
+        if (reviewingSelection && selectedIdentityKeys.isEmpty() && !isSaving) setReviewSelected(false)
     }
     var cardOrder by remember { mutableStateOf(IntentCardOrder()) }
     val published = remember(batch) { batch?.let { it.ordered + it.uncertain }.orEmpty() }
@@ -416,7 +420,7 @@ fun IntentBatchContent(
                 } else if (analysisProgress == IntentBatchProgress.Stopped && remaining == 0 && assistEnabledForBatch) {
                     TextButton(onClick = onResumeAnalysis, enabled = !isSaving) { Text("继续复核") }
                 } else if (analysisProgress == null && assistEnabledForBatch && (textReviewSummary?.failed ?: 0) > 0) {
-                    TextButton(onClick = onResumeAnalysis, enabled = !isSaving) { Text("重试未完成项") }
+                    TextButton(onClick = onRetryTextReview, enabled = !isSaving) { Text("重试未完成项") }
                 } else if (remaining != null && remaining > 0 && (analysisProgress == IntentBatchProgress.Stopped || !autoContinueLocal)) {
                     Column(horizontalAlignment = Alignment.End) {
                         if (onContinueAll != null && !assistEnabledForBatch) {

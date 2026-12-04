@@ -154,7 +154,7 @@ class IntentVerdictCache(
         evicted.forEach { if (it in all) editor.remove(it) }
         // 4.0.6 stored assisted and local verdicts in the same slot. Preserve any
         // durable assisted answer before a new local check replaces that slot.
-        if (!assistTag.endsWith("-on")) {
+        if (keyPrefix(assistTag) == KEY_PREFIX) {
             (pending.keys + evicted).forEach { key ->
                 val legacy = all[key] as? String ?: return@forEach
                 val entry = decode(legacy) ?: return@forEach
@@ -243,7 +243,7 @@ class IntentVerdictCache(
     // ---------------- 编码 ----------------
 
     private fun keyPrefix(assistTag: String): String =
-        if (assistTag.endsWith("-on")) "$ASSIST_PREFIX$assistTag:" else KEY_PREFIX
+        if (assistTag.endsWith("-on") || assistTag.endsWith("-pending")) "$ASSIST_PREFIX$assistTag:" else KEY_PREFIX
 
     private fun keyOf(identityKey: String, assistTag: String = ""): String =
         keyPrefix(assistTag) + identityKey

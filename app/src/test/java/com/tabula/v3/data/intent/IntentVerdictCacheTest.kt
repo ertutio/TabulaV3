@@ -657,10 +657,14 @@ class IntentVerdictCacheTest {
                 override suspend fun classify(snippet: IntentTextSanitizer.SanitizedSnippet): AssistSuggestion =
                     AssistSuggestion(IntentRecommendation.LOWER_PRIORITY, "低优先级")
             }
-            val resumed = IntentBatchAnalyzer(
+            val analyzer = IntentBatchAnalyzer(
                 context, engine, IntentVerdictCache(prefs), service,
                 assistCachePrefix = servicePrefix, ocrCache = reopened
-            ).analyze(images, 10, now, allowTextAssist = true)
+            )
+            val restored = analyzer.analyze(images, 10, now, allowTextAssist = true)
+            assertEquals(0, restored.ocrAttemptCount)
+            assertEquals(0, restored.assistRequestCount)
+            val resumed = analyzer.analyze(images, 10, now, allowTextAssist = true, retryInterruptedReview = true)
             assertEquals(0, resumed.ocrAttemptCount)
             assertEquals(1, resumed.assistRequestCount)
             assertEquals(

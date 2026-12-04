@@ -116,12 +116,14 @@ class IntentBatchAnalyzer(
         onCompleteResult: (suspend (Analysis, commit: (() -> Unit) -> Boolean) -> Boolean)? = null,
         publishLocalBeforeAssist: Int? = null,
         onLocalChecked: (suspend (IntentCandidate) -> Unit)? = null,
+        retryInterruptedReview: Boolean = false,
         onProgress: (suspend (IntentBatchProgress) -> Unit)? = null
     ): Analysis = withContext(Dispatchers.Default) {
         val startedAt = System.currentTimeMillis()
         val assistEnabled = allowTextAssist && textAssist?.isEnabled == true
         val localTag = "$assistCachePrefix-off"
         val assistedTag = "$assistCachePrefix-on"
+        val pendingTag = "$assistCachePrefix-pending"
 
         require(maxOcrAttempts == null || (maxOcrAttempts > 0 && !assistEnabled))
         require(publishAfterOcrAttempts == null ||
@@ -380,7 +382,17 @@ class IntentBatchAnalyzer(
                     (remembered as? OcrResult.Success)?.lines.orEmpty()
                 }
                 val snippet = IntentTextSanitizer.sanitizeForAssistant(lines)
-                if (snippet.sendable) pending[identity] = index to snippet
+                if (snippet.sendable) {
+                    if (!retryInterruptedReview &&
+                        cache.read(identity, fingerprint, recognizer.engineId, pendingTag, nowMillis) != null
+                    ) {
+                        // The provider might already have accepted the interrupted request.
+                        completed++
+                        failed++
+                    } else {
+                        pending[identity] = index to snippet
+                    }
+                }
             }
             val total = completed + pending.size
 
@@ -391,30 +403,35 @@ class IntentBatchAnalyzer(
                 onProgress?.invoke(IntentBatchProgress.ReviewingText(completed, total, pending.keys.toSet(), failed))
             }
 
+            fun storeReviewState(candidate: IntentCandidate, verdict: IntentVerdict, tag: String): Boolean {
+                val identity = IntentBatchBuilder.cleanupIdentity(candidate.image)
+                val fingerprint = IntentOcrCache.fingerprint(candidate.image)
+                val prepared = cache.prepareWriteBatch(
+                    listOf(IntentVerdictCache.Write(identity, verdict, fingerprint)), recognizer.engineId, tag
+                )
+                return synchronized(cache) {
+                    analysisContext.ensureActive()
+                    if (batchGeneration() != startedGeneration) return@synchronized false
+                    if (!cache.applyPreparedWrite(prepared)) {
+                        cache.write(identity, verdict, fingerprint, recognizer.engineId, tag)
+                    }
+                    true
+                }
+            }
+
             publishReview()
             while (pending.isNotEmpty()) {
                 val (identity, work) = pending.entries.first()
                 val (index, snippet) = work
                 val candidate = reviewed[index]
+                if (!storeReviewState(candidate, candidate.verdict, pendingTag)) return@withContext staleAnalysis()
                 assistCount++
                 val suggestion = checkNotNull(textAssist).classify(snippet)
                 ensureActive()
                 if (batchGeneration() != startedGeneration || suggestion.stale) return@withContext staleAnalysis()
                 if (suggestion.completed) {
                     val verdict = IntentBatchBuilder.applyAssist(candidate.verdict, suggestion)
-                    val prepared = cache.prepareWriteBatch(
-                        listOf(IntentVerdictCache.Write(identity, verdict, IntentOcrCache.fingerprint(candidate.image))),
-                        recognizer.engineId,
-                        assistedTag
-                    )
-                    synchronized(cache) {
-                        ensureActive()
-                        if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
-                        if (!cache.applyPreparedWrite(prepared)) {
-                            cache.write(identity, verdict, IntentOcrCache.fingerprint(candidate.image),
-                                recognizer.engineId, assistedTag)
-                        }
-                    }
+                    if (!storeReviewState(candidate, verdict, assistedTag)) return@withContext staleAnalysis()
                     reviewed[index] = candidate.copy(verdict = verdict)
                 } else {
                     failed++
@@ -477,8 +494,6 @@ class IntentBatchAnalyzer(
             initializationNanos, decodeNanos, nativeRecognitionNanos, cacheWriteNanos, decodedSizes.toList()
         )
     }
-
-
 }
 
 /** 已展示的全部候选（含被保护的），用于界面统计和操作。 */

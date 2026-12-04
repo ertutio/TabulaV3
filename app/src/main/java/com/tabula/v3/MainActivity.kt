@@ -1336,7 +1336,8 @@ private fun TabulaApp(
         recheckSelections: Boolean = false,
         continueToEnd: Boolean = false,
         undoReceipt: Long? = null,
-        refreshAssist: Boolean = false
+        refreshAssist: Boolean = false,
+        retryInterruptedReview: Boolean = false
     ) {
         if (!intentMediaReady() || currentScreen != AppScreen.INTENT_BATCH) return
         val checkpoint = if (continuing) intentScan ?: return else null
@@ -1514,6 +1515,7 @@ private fun TabulaApp(
                             cacheReader = segmentStart.cacheReader,
                             publishAfterOcrAttempts = INTENT_FIRST_PUBLICATION_OCR_ATTEMPTS.takeIf { earlyPublication && segmentStart.checked.isEmpty() },
                             publishLocalBeforeAssist = INTENT_FIRST_PUBLICATION_OCR_ATTEMPTS.takeIf { allowAssist },
+                            retryInterruptedReview = retryInterruptedReview,
                             onLocalChecked = { candidate ->
                                 withContext(Dispatchers.Main.immediate) {
                                     if (intentBatchGeneration.get() == generationAtStart) {
@@ -1638,7 +1640,7 @@ private fun TabulaApp(
         return true
     }
 
-    fun reanalyzeCurrentBatch(undoReceipt: Long? = null) {
+    fun reanalyzeCurrentBatch(undoReceipt: Long? = null, retryInterruptedReview: Boolean = false) {
         if (!intentMediaReady() || currentScreen != AppScreen.INTENT_BATCH) return
         val resumed = restoreCurrentLocalChecks()
         runIntentBatchAnalysis(
@@ -1646,6 +1648,7 @@ private fun TabulaApp(
             continuing = resumed,
             recheckSelections = !resumed,
             refreshAssist = resumed,
+            retryInterruptedReview = retryInterruptedReview,
             undoReceipt = undoReceipt
         )
     }
@@ -3721,6 +3724,9 @@ private fun TabulaApp(
             },
             onAnalyze = { if (!intentBatchSaving) rebuildIntentBatch() },
             onResumeAnalysis = { if (!intentBatchSaving) reanalyzeCurrentBatch() },
+            onRetryTextReview = {
+                if (!intentBatchSaving) reanalyzeCurrentBatch(retryInterruptedReview = true)
+            },
             onStopAnalysis = {
                 if (!intentMediaReady() || intentBatchSaving) return@IntentBatchContent
                 val stoppedReview = intentReviewSummary
