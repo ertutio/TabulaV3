@@ -65,7 +65,8 @@ class IntentVerdictCache(
         assistTag: String,
         nowMillis: Long = System.currentTimeMillis()
     ): IntentVerdict? = readEntry(
-        prefs.getString(keyOf(identityKey), null), mediaFingerprint, engineId, assistTag, nowMillis
+        prefs.getString(keyOf(identityKey, assistTag), null) ?: prefs.getString(keyOf(identityKey), null),
+        mediaFingerprint, engineId, assistTag, nowMillis
     )
 
     // Capture on the analyzer's first background read, then keep the inputs across segments
@@ -73,7 +74,8 @@ class IntentVerdictCache(
     internal fun snapshotReader(): (String, String, String, String, Long) -> IntentVerdict? {
         val entries by lazy { prefs.all }
         return { identityKey, fingerprint, engineId, assistTag, nowMillis ->
-            readEntry(entries[keyOf(identityKey)] as? String, fingerprint, engineId, assistTag, nowMillis)
+            readEntry((entries[keyOf(identityKey, assistTag)] ?: entries[keyOf(identityKey)]) as? String,
+                fingerprint, engineId, assistTag, nowMillis)
         }
     }
 
@@ -133,11 +135,12 @@ class IntentVerdictCache(
         val all = prefs.all
         val pending = LinkedHashMap<String, Write>()
         writes.forEach { write ->
-            val key = keyOf(write.identityKey)
+            val key = keyOf(write.identityKey, assistTag)
             pending.remove(key)
             pending[key] = write
         }
-        val olderKeys = all.keys.filter { it.startsWith(KEY_PREFIX) && it !in pending }
+        val prefix = keyPrefix(assistTag)
+        val olderKeys = all.keys.filter { it.startsWith(prefix) && it !in pending }
         val surplus = olderKeys.size + pending.size - maxEntries
         val evicted = if (surplus > 0) {
             // 新写入的条目比快照里的条目更新。同一批的写入按候选顺序淘汰。
@@ -149,6 +152,18 @@ class IntentVerdictCache(
         }
         val editor = prefs.edit()
         evicted.forEach { if (it in all) editor.remove(it) }
+        // 4.0.6 stored assisted and local verdicts in the same slot. Preserve any
+        // durable assisted answer before a new local check replaces that slot.
+        if (!assistTag.endsWith("-on")) {
+            (pending.keys + evicted).forEach { key ->
+                val legacy = all[key] as? String ?: return@forEach
+                val entry = decode(legacy) ?: return@forEach
+                if (entry.assistantUsed && entry.assistTag.endsWith("-on")) {
+                    val migratedKey = keyOf(key.removePrefix(KEY_PREFIX), entry.assistTag)
+                    if (migratedKey !in all) editor.putString(migratedKey, legacy)
+                }
+            }
+        }
         val writtenAt = System.currentTimeMillis()
         pending.forEach { (key, write) ->
             if (key in evicted) return@forEach
@@ -198,7 +213,10 @@ class IntentVerdictCache(
 
     /** 移除陈旧条目（例如权限被撤回、目录已不可访问）。下次读取返回 null。 */
     fun invalidate(identityKey: String) = synchronized(prefs) {
-        prefs.edit().remove(keyOf(identityKey)).apply()
+        val editor = prefs.edit().remove(keyOf(identityKey))
+        prefs.all.keys.filter { it.startsWith(ASSIST_PREFIX) && it.substringAfter(':') == identityKey }
+            .forEach { editor.remove(it) }
+        editor.apply()
         revision.incrementAndGet()
         Unit
     }
@@ -206,7 +224,8 @@ class IntentVerdictCache(
     /** 全量清空（换 OCR 引擎、用户主动清除分析结果时用）。 */
     fun clear() = synchronized(prefs) {
         val editor = prefs.edit()
-        prefs.all.keys.filter { it.startsWith(KEY_PREFIX) }.forEach { editor.remove(it) }
+        prefs.all.keys.filter { it.startsWith(KEY_PREFIX) || it.startsWith(ASSIST_PREFIX) }
+            .forEach { editor.remove(it) }
         editor.apply()
         revision.incrementAndGet()
         Unit
@@ -223,7 +242,11 @@ class IntentVerdictCache(
 
     // ---------------- 编码 ----------------
 
-    private fun keyOf(identityKey: String): String = "$KEY_PREFIX$identityKey"
+    private fun keyPrefix(assistTag: String): String =
+        if (assistTag.endsWith("-on")) "$ASSIST_PREFIX$assistTag:" else KEY_PREFIX
+
+    private fun keyOf(identityKey: String, assistTag: String = ""): String =
+        keyPrefix(assistTag) + identityKey
 
     /**
      * 极简编码：用不会出现在这些枚举名/理由里的分隔符 `\u0001`，避免引入 JSON 依赖。
@@ -273,6 +296,7 @@ class IntentVerdictCache(
 
     companion object {
         private val revisions = WeakHashMap<SharedPreferences, AtomicLong>()
+        private const val ASSIST_PREFIX = "intent_assisted_"
         private const val KEY_PREFIX = "intent_verdict_"
         private const val SEP = "\u0001"
         /** 上限：只保留最近若干张的判定，避免把偏好文件撑大。 */

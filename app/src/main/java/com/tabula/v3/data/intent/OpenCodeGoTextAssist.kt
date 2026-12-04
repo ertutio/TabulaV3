@@ -219,6 +219,7 @@ class OpenCodeGoTextAssist(
                 recommendation = IntentRecommendation.LOWER_PRIORITY,
                 reason = "文字辅助判断为低优先级"
             )
+            content.equals("NONE", ignoreCase = true) -> EMPTY.copy(completed = true)
             else -> EMPTY
         }
     } catch (e: Throwable) {
@@ -288,7 +289,8 @@ class OpenCodeGoTextAssist(
 
         val EMPTY = AssistSuggestion(
             recommendation = IntentRecommendation.UNCERTAIN,
-            reason = ""
+            reason = "",
+            completed = false
         )
     }
 }

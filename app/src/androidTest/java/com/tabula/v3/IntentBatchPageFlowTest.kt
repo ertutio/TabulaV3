@@ -72,6 +72,7 @@ class IntentBatchPageFlowTest {
 
     @Before
     fun setUp() {
+        MainActivity.manualIntentSegmentsForDebugTest = true
         prefs = AppPreferences(ctx)
         prefs.hasCompletedOnboarding = true
         prefs.hasAcknowledgedDisclaimer = true
@@ -95,6 +96,7 @@ class IntentBatchPageFlowTest {
 
     @After
     fun cleanUp(): Unit = runBlocking {
+        MainActivity.manualIntentSegmentsForDebugTest = false
         inserted.forEach { runCatching { ctx.contentResolver.delete(it, null, null) } }
         runCatching { RecycleBinManager.getInstance(ctx).clearRecycleBin() }
         IntentAssistKeyStore(ctx).delete()

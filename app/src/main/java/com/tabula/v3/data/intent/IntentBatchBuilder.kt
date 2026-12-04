@@ -90,26 +90,25 @@ object IntentBatchBuilder {
             // 命中敏感字段的截图整张不进辅助（值可能跨行延续，见 SanitizedSnippet.containsSecretField）。
             // 其余截图仍按批辅助；不合格的这张走本地 OCR + 规则结果。
             if (!snippet.sendable) return@map item
-            when (val suggestion = assist.classify(snippet)) {
-                is AssistSuggestion -> if (suggestion.stale) item else when (suggestion.recommendation) {
-                    IntentRecommendation.KEEP -> item.copy(
-                        verdict = item.verdict.copy(
-                            category = IntentCategory.PROTECTED,
-                            recommendation = IntentRecommendation.KEEP,
-                            reason = suggestion.reason,
-                            assistantUsed = true
-                        )
-                    )
-                    IntentRecommendation.LOWER_PRIORITY -> item.copy(
-                        verdict = item.verdict.copy(
-                            recommendation = IntentRecommendation.LOWER_PRIORITY,
-                            reason = suggestion.reason,
-                            assistantUsed = true
-                        )
-                    )
-                    else -> item
-                }
-            }
+            item.copy(verdict = applyAssist(item.verdict, assist.classify(snippet)))
+        }
+    }
+
+    internal fun applyAssist(verdict: IntentVerdict, suggestion: AssistSuggestion): IntentVerdict {
+        if (suggestion.stale || !suggestion.completed) return verdict
+        return when (suggestion.recommendation) {
+            IntentRecommendation.KEEP -> verdict.copy(
+                category = IntentCategory.PROTECTED,
+                recommendation = IntentRecommendation.KEEP,
+                reason = suggestion.reason,
+                assistantUsed = true
+            )
+            IntentRecommendation.LOWER_PRIORITY -> verdict.copy(
+                recommendation = IntentRecommendation.LOWER_PRIORITY,
+                reason = suggestion.reason,
+                assistantUsed = true
+            )
+            else -> verdict.copy(assistantUsed = true)
         }
     }
 
@@ -233,5 +232,6 @@ data class AssistSuggestion(
     val reason: String,
     val category: IntentCategory = IntentCategory.UNCERTAIN,
     val usedTokens: Int = 0,
-    val stale: Boolean = false
+    val stale: Boolean = false,
+    val completed: Boolean = true
 )
