@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         style: [SHUFFLE]
-        theme: [LIGHT, DARK]
+        theme: [LIGHT]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:

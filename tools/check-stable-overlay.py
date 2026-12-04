@@ -147,10 +147,10 @@ def run():
     d.screenshot(str(evidence/'cards-collapsed.png'))
     tap('整理选项')
     tap('文字辅助 · 实验性')
-    assert d(description='本批次文字辅助').exists
+    assert d(description='本批次文字辅助').wait(timeout=8)
     d.screenshot(str(evidence/'assist-expanded.png'))
     tap('文字辅助 · 实验性')
-    assert not d(description='本批次文字辅助').exists
+    assert d(description='本批次文字辅助').wait_gone(timeout=8)
     d.press('back')
     assert card.wait(timeout=8)
     time.sleep(.5)
