@@ -374,8 +374,12 @@ fun IntentBatchContent(
             ) {
                 Column(Modifier.weight(1f)) {
                     Text(
-                        if (remaining == 0) "全部检查完成" else
-                            "已检查 $liveChecked / $totalCount 张",
+                        when {
+                            assistEnabledForBatch && analysisProgress is IntentBatchProgress.OrganizingChecked ->
+                                "本地检查完成，正在复核文字"
+                            liveChecked == totalCount -> "全部检查完成"
+                            else -> "已检查 $liveChecked / $totalCount 张"
+                        },
                         color = textColor, fontSize = 13.sp
                     )
                     if (remaining != null && remaining > 0) {
