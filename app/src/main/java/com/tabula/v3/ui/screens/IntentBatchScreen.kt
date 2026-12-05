@@ -609,7 +609,7 @@ fun IntentBatchContent(
                 } else {
                     Column(horizontalAlignment = Alignment.End) {
                         val stopped = analysisProgress == IntentBatchProgress.Stopped
-                        if (stopped && remaining == 0 && assistEnabledForBatch && textReviewSummary != null &&
+                        if (stopped && remaining == 0 && (assistEnabledForBatch || detailedReviewEnabled) && textReviewSummary != null &&
                             (textReviewSummary.failed == 0 && restoredUnfinishedReviews == 0)) {
                             TextButton(onClick = onResumeAnalysis, enabled = !isSaving) { Text("继续复核") }
                         } else if (maxOf(textReviewSummary?.failed ?: 0, restoredUnfinishedReviews) > 0) {

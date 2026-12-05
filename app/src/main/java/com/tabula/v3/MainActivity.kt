@@ -1364,6 +1364,28 @@ private fun TabulaApp(
      */
     fun intentMediaReady() = !intentMediaRefreshPending && isMediaSnapshotCurrent(intentMediaRevision)
 
+    suspend fun refreshIntentReviewCounts(
+        source: Set<String>,
+        provider: String,
+        generation: Long,
+        nowMillis: Long
+    ): Map<String, IntentReviewSessionStore.Review>? {
+        val uncertainImages = localIntentChecks.values.filter {
+            it.verdict.recommendation == com.tabula.v3.data.intent.IntentRecommendation.UNCERTAIN
+        }.map { it.image }
+        val reviews = intentReviewSession.readReviews(
+            source, uncertainImages, IntentTesseractFactory.get(context).engineId, provider, nowMillis
+        )
+        if (intentBatchGeneration.get() != generation || !intentMediaReady() ||
+            source != intentReviewSource || currentScreen != AppScreen.INTENT_BATCH
+        ) return null
+        recoveredReviewCounts = recoveredReviewCounts + (provider to IntentReviewSessionStore.ReviewCounts(
+            completed = reviews.values.count { it.verdict != null },
+            unfinished = reviews.values.count { it.interrupted }
+        ))
+        return reviews
+    }
+
     fun persistIntentReview() {
         val sources = intentReviewSource ?: return
         if (!intentMediaReady() || sources != preferences.stagedCleanupSourceKeys) return
@@ -1742,31 +1764,20 @@ private fun TabulaApp(
                 } while (scanAll && scan.processedCount < scan.images.size &&
                     intentBatchGeneration.get() == generationAtStart && intentMediaReady())
                 if (reviewSource != null && scan.processedCount == scan.images.size) {
-                    val uncertainImages = localIntentChecks.values.filter {
-                        it.verdict.recommendation == com.tabula.v3.data.intent.IntentRecommendation.UNCERTAIN
-                    }.map { it.image }
-                    val reviews = intentReviewSession.readReviews(
-                        reviewSource, uncertainImages, IntentTesseractFactory.get(context).engineId,
-                        reviewProvider, scan.nowMillis
+                    val reviews = refreshIntentReviewCounts(
+                        reviewSource, reviewProvider, generationAtStart, scan.nowMillis
                     )
-                    if (intentBatchGeneration.get() == generationAtStart && intentMediaReady()) {
-                        recoveredReviewCounts = recoveredReviewCounts + (reviewProvider to
-                            IntentReviewSessionStore.ReviewCounts(
-                                completed = reviews.values.count { it.verdict != null },
-                                unfinished = reviews.values.count { it.interrupted }
-                            ))
-                        if (!allowAssist) {
-                            recoveredIntentVerdicts = reviews.mapNotNull { (key, review) ->
-                                review.verdict?.let { key to it }
-                            }.toMap()
-                            val visible = applyRecoveredIntentReviews(scan.checked, recoveredIntentVerdicts)
-                            val selectable = visible.filter { it.verdict.recommendation.isCleanable }
-                                .mapTo(mutableSetOf(), ::intentIdentityOf)
-                            intentBatchSelectedKeys = intentBatchSelectedKeys.intersect(selectable)
-                            intentScan = scan.copy(checked = visible)
-                            intentBatch = IntentBatchBuilder.assembleCandidates(visible, MAX_INTENT_BATCH)
-                            persistIntentReview()
-                        }
+                    if (!allowAssist && reviews != null) {
+                        recoveredIntentVerdicts = reviews.mapNotNull { (key, review) ->
+                            review.verdict?.let { key to it }
+                        }.toMap()
+                        val visible = applyRecoveredIntentReviews(scan.checked, recoveredIntentVerdicts)
+                        val selectable = visible.filter { it.verdict.recommendation.isCleanable }
+                            .mapTo(mutableSetOf(), ::intentIdentityOf)
+                        intentBatchSelectedKeys = intentBatchSelectedKeys.intersect(selectable)
+                        intentScan = scan.copy(checked = visible)
+                        intentBatch = IntentBatchBuilder.assembleCandidates(visible, MAX_INTENT_BATCH)
+                        persistIntentReview()
                     }
                 }
             } catch (e: CancellationException) {
@@ -4103,6 +4114,12 @@ private fun TabulaApp(
                 persistIntentReview()
                 intentReviewSummary = stoppedReview
                 intentBatchProgress = IntentBatchProgress.Stopped
+                val source = intentReviewSource ?: return@IntentBatchContent
+                val provider = intentAssistService.reviewCachePrefix()
+                val generation = intentBatchGeneration.get()
+                scope.launch {
+                    refreshIntentReviewCounts(source, provider, generation, System.currentTimeMillis())
+                }
             },
             onNavigateBack = { handleIntentBatchSystemBack() }
         )
