@@ -105,6 +105,26 @@ class IntentAssistResponseParsingTest {
     }
 
     @Test
+    fun summaryReviewUsesEvidenceCodesAndRejectsUnrecognizedCleanupReasons() = runBlocking {
+        for (openCode in listOf(false, true)) {
+            suspend fun classify(content: String): AssistSuggestion {
+                val transport = FixedTransport("""{"choices":[{"message":{"content":"$content"}}]}""")
+                val client = if (openCode) OpenCodeGoTextAssist(keyStore, true, transport) else assist(transport)
+                val suggestion = client.classify(snippet())
+                val system = org.json.JSONObject(transport.payload).getJSONArray("messages")
+                    .getJSONObject(0).getString("content")
+                assertEquals(IntentAssistPrompt.SYSTEM_PROMPT, system)
+                return suggestion
+            }
+            val accepted = classify("LOWER INVALID_SHARE")
+            assertEquals(IntentRecommendation.LOWER_PRIORITY, accepted.recommendation)
+            assertEquals("文字显示分享已失效", accepted.reason)
+            assertEquals(DeepSeekTextAssist.EMPTY, classify("LOWER 95 PERCENT"))
+            assertTrue(classify("NONE").completed)
+        }
+    }
+
+    @Test
     fun detailedProtocolAcceptsOnlyKnownDecisionAndEvidencePairs() = runBlocking {
         val snippet = IntentTextSanitizer.sanitizeForDetailedAssistant(listOf("活动相关提醒"))
         for (content in listOf("KEEP", "KEEP ENDED_EVENT", "LOWER UNKNOWN", "KEEP RECEIPT 我的原文")) {
@@ -167,7 +187,7 @@ class IntentAssistResponseParsingTest {
         // 有些序列化器会 pretty-print：冒号后是换行 + 缩进
         val suggestion = classify(
             "{\n  \"choices\": [\n    {\n      \"message\": {\n" +
-                "        \"role\": \"assistant\",\n        \"content\":\n          \"LOWER\"\n      }\n" +
+                "        \"role\": \"assistant\",\n        \"content\":\n          \"LOWER ENDED_EVENT\"\n      }\n" +
                 "    }\n  ]\n}"
         )
         assertEquals(
@@ -308,14 +328,14 @@ class IntentAssistResponseParsingTest {
         assertEquals(
             "小写建议词必须同样识别",
             IntentRecommendation.LOWER_PRIORITY,
-            classify("""{"choices":[{"message":{"content":" lower "}}]}""").recommendation
+            classify("""{"choices":[{"message":{"content":" lower ended_event "}}]}""").recommendation
         )
     }
 
     /** 前导空白（真实模型常带）不得影响判定。 */
     @Test
     fun leadingWhitespaceInContentIsTrimmed() {
-        val suggestion = classify("""{"choices":[{"message":{"content": "  \n  LOWER"}}]}""")
+        val suggestion = classify("""{"choices":[{"message":{"content": "  \n  LOWER ENDED_EVENT"}}]}""")
         assertEquals(IntentRecommendation.LOWER_PRIORITY, suggestion.recommendation)
     }
 }

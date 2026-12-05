@@ -1,10 +1,12 @@
 package com.tabula.v3.data.intent
 
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
 import android.net.Uri
 import com.tabula.v3.data.cleanup.cleanupIdentityKey
 import com.tabula.v3.data.model.ImageFile
+import java.io.File
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -165,25 +167,80 @@ class IntentReviewSessionStoreTest {
     }
 
     @Test
-    fun switchingSourceAndClearingRejectLateWritesAndRetirePreviousState() = runBlocking {
+    fun switchingSourcePreservesReviewsForMatchingMediaAndClearingErasesThem() = runBlocking {
         val photo = image(1)
+        val unfinished = image(2)
+        val nextSource = setOf("other source")
         val store = IntentReviewSessionStore(context)
         assertTrue(store.activate(source))
         store.save(source, listOf(candidate(photo)), emptyMap(), null, engine)
         assertTrue(store.writeReview(source, photo, engine, "one", completed) { true })
-        assertTrue(store.activate(setOf("other source")))
+        assertTrue(store.writeReview(source, unfinished, engine, "one", null) { true })
+        assertTrue(store.activate(nextSource))
         store.save(source, listOf(candidate(photo)), emptyMap(), null, engine)
         assertFalse(store.writeReview(source, photo, engine, "one", completed) { true })
         assertNull(store.restore(source, listOf(photo), engine, now))
-
-        assertTrue(store.activate(source))
-        assertTrue(requireNotNull(store.restore(source, listOf(photo), engine, now)).checked.isEmpty())
         assertNull(store.readReview(source, photo, engine, "one", now))
-        store.clear()
-        store.save(source, listOf(candidate(photo)), emptyMap(), null, engine)
-        assertFalse(store.writeReview(source, photo, engine, "one", null) { true })
-        assertNull(store.restore(source, listOf(photo), engine, now))
         store.close()
+
+        val reopened = IntentReviewSessionStore(context)
+        assertTrue(requireNotNull(reopened.restore(nextSource, listOf(photo), engine, now)).checked.isEmpty())
+        assertEquals(completed, reopened.readReview(nextSource, photo, engine, "one", now)?.verdict)
+        assertEquals(true, reopened.readReview(nextSource, unfinished, engine, "one", now)?.interrupted)
+        assertFalse(reopened.writeReview(nextSource, photo, engine, "one", null) { true })
+        assertFalse(reopened.writeReview(nextSource, unfinished, engine, "one", null) { true })
+        assertFalse(reopened.writeReview(nextSource, photo, engine, "one", completed.copy(reason = "迟到的回复")) { true })
+        assertNull(reopened.readReview(nextSource, photo, engine, "two", now))
+        assertTrue(reopened.readReviews(nextSource, listOf(photo.copy(deletedAt = now)), engine, "one", now).isEmpty())
+        reopened.save(nextSource, listOf(candidate(photo)), emptyMap(), null, engine)
+        assertEquals(
+            mapOf("one" to IntentReviewSessionStore.ReviewCounts(completed = 1)),
+            reopened.restore(nextSource, listOf(photo), engine, now)?.reviewCounts
+        )
+        reopened.clear()
+        assertFalse(reopened.writeReview(nextSource, photo, engine, "one", null) { true })
+        assertTrue(reopened.activate(source))
+        assertNull(reopened.readReview(source, photo, engine, "one", now))
+        assertNull(reopened.readReview(source, unfinished, engine, "one", now))
+        reopened.close()
+    }
+
+    @Test
+    fun reviewSchemaMigrationKeepsOldRowsAndAllowsAnotherVersionOfTheSameMedia() = runBlocking {
+        val first = image(1)
+        val second = image(2)
+        val store = IntentReviewSessionStore(context)
+        assertTrue(store.activate(source))
+        store.save(source, listOf(candidate(first), candidate(second)), emptyMap(), null, engine)
+        assertTrue(store.writeReview(source, first, engine, "one", completed) { true })
+        assertTrue(store.writeReview(source, second, engine, "one", null) { true })
+        store.close()
+
+        // Rebuild the review table with the shipped v1 schema while retaining its encoded rows.
+        val database = File(context.noBackupFilesDir, "intent-review-session.db")
+        SQLiteDatabase.openDatabase(database.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+            db.execSQL("ALTER TABLE review RENAME TO fixture_rows")
+            db.execSQL(
+                """CREATE TABLE review (
+                    identity TEXT NOT NULL, fingerprint TEXT NOT NULL, date_added INTEGER NOT NULL,
+                    provider TEXT NOT NULL, engine TEXT NOT NULL, rules INTEGER NOT NULL, verdict TEXT,
+                    PRIMARY KEY (provider, identity)
+                )"""
+            )
+            db.execSQL("INSERT INTO review SELECT * FROM fixture_rows")
+            db.execSQL("DROP TABLE fixture_rows")
+            db.version = 1
+        }
+
+        val reopened = IntentReviewSessionStore(context)
+        val restored = requireNotNull(reopened.restore(source, listOf(first, second), engine, now))
+        assertEquals(mapOf("one" to IntentReviewSessionStore.ReviewCounts(1, 1)), restored.reviewCounts)
+        val replacement = first.copy(dateAdded = first.dateAdded + 1)
+        assertTrue(reopened.readReviews(source, listOf(replacement), engine, "one", now).isEmpty())
+        assertTrue(reopened.writeReview(source, replacement, engine, "one", null) { true })
+        assertEquals(completed, reopened.readReview(source, first, engine, "one", now)?.verdict)
+        assertEquals(true, reopened.readReview(source, replacement, engine, "one", now)?.interrupted)
+        reopened.close()
     }
 
     private fun image(id: Long) = ImageFile(

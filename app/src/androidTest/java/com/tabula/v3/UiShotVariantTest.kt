@@ -276,7 +276,7 @@ class UiShotVariantTest {
 
         // 凑一批
         if (tap("按整理目的凑一批")) {
-            waitText("文字辅助 · 实验性", 30000)
+            waitText("仅本地", 30000)
             waitText("候选 ", 180000)
             android.os.SystemClock.sleep(1500)
             shot("03-intent-top.png")

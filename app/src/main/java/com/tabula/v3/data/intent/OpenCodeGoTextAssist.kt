@@ -171,7 +171,7 @@ class OpenCodeGoTextAssist(
             lastFailure = "stale"
             return EMPTY.copy(stale = true)
         }
-        return if (snippet.detailed) IntentAssistPrompt.parseDetailed(response) ?: EMPTY else parse(response)
+        return if (snippet.detailed) IntentAssistPrompt.parseDetailed(response) ?: EMPTY else IntentAssistPrompt.parseDetailed(response) ?: parse(response)
     }
 
     /**
@@ -213,12 +213,8 @@ class OpenCodeGoTextAssist(
         when {
             content.startsWith("KEEP", ignoreCase = true) -> AssistSuggestion(
                 recommendation = IntentRecommendation.KEEP,
-                reason = "文字辅助判断为应保留",
+                reason = "建议保留",
                 category = IntentCategory.PROTECTED
-            )
-            content.startsWith("LOWER", ignoreCase = true) -> AssistSuggestion(
-                recommendation = IntentRecommendation.LOWER_PRIORITY,
-                reason = "文字辅助判断为低优先级"
             )
             content.equals("NONE", ignoreCase = true) -> EMPTY.copy(completed = true)
             else -> EMPTY

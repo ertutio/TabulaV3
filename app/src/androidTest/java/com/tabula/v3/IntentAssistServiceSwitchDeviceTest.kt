@@ -254,14 +254,14 @@ class IntentAssistServiceSwitchDeviceTest {
         assertTrue("必须能看到入口", waitText("按整理目的凑一批", 20000))
         assertTrue("入口必须可点", tap("按整理目的凑一批"))
         assertTrue("必须进入凑一批页", tap("整理选项", timeout = 30000))
-        assertTrue(tap("文字辅助 · 实验性"))
+        assertTrue(tap("服务设置"))
     }
 
     /** 页面上当前显示的服务名（那一行里的可点服务文本）。 */
     private fun revealAssistOptions() {
         if (texts().any { it.contains("管理服务") }) return
-        if (texts().none { it.contains("文字辅助 · 实验性") }) tap("整理选项")
-        tap("文字辅助 · 实验性")
+        if (texts().none { it.contains("服务设置") }) tap("整理选项")
+        tap("服务设置")
     }
 
     private fun currentServiceOnPage(): IntentAssistService? {
@@ -420,7 +420,7 @@ class IntentAssistServiceSwitchDeviceTest {
             assertTrue(tap("明白，本批次开启", timeout = 10000))
             android.os.SystemClock.sleep(2000)
         }
-        assertTrue("开启后必须显示已启用", waitText("本批次已启用", 60000))
+        assertTrue("开启后必须显示已启用", waitText("摘要复核 ·", 60000))
 
         // 2) 从弹层切换服务
         openServiceDialog()
@@ -434,16 +434,18 @@ class IntentAssistServiceSwitchDeviceTest {
 
         // 3) 回页面：必须是关闭态，且不是自动重新开启
         val deadline = android.os.SystemClock.uptimeMillis() + 30000
-        revealAssistOptions()
         var after = texts()
         while (android.os.SystemClock.uptimeMillis() < deadline) {
             after = texts()
-            if (after.none { it.contains("本批次已启用") }) break
+            if (after.any { it.contains("仅本地") }) break
             android.os.SystemClock.sleep(300)
         }
+        assertTrue("切换服务后应仅使用本地结果", after.any { it.contains("仅本地") })
+        revealAssistOptions()
+        after = texts()
         assertFalse(
             "切换服务后不得仍显示已启用（屏幕：$after）",
-            after.any { it.contains("本批次已启用") }
+            after.any { it.contains("摘要复核 ·") }
         )
         assertTrue(
             "切换后必须回到关闭态（屏幕：$after）",
@@ -486,7 +488,7 @@ class IntentAssistServiceSwitchDeviceTest {
             assertTrue(tap("明白，本批次开启", timeout = 10000))
             android.os.SystemClock.sleep(2000)
         }
-        assertTrue("开启后必须显示已启用", waitText("本批次已启用", 60000))
+        assertTrue("开启后必须显示已启用", waitText("摘要复核 ·", 60000))
 
         // 2) 弹层里切到另一家（目标服务已配置 Key）
         openServiceDialog()
@@ -500,16 +502,18 @@ class IntentAssistServiceSwitchDeviceTest {
 
         // 3) 回页面：仍必须是关闭态
         val deadline = android.os.SystemClock.uptimeMillis() + 30000
-        revealAssistOptions()
         var after = texts()
         while (android.os.SystemClock.uptimeMillis() < deadline) {
             after = texts()
-            if (after.none { it.contains("本批次已启用") }) break
+            if (after.any { it.contains("仅本地") }) break
             android.os.SystemClock.sleep(300)
         }
+        assertTrue("切换服务后应仅使用本地结果", after.any { it.contains("仅本地") })
+        revealAssistOptions()
+        after = texts()
         assertFalse(
             "目标服务已配置 Key 时切换，仍不得保持已启用（屏幕：$after）",
-            after.any { it.contains("本批次已启用") }
+            after.any { it.contains("摘要复核 ·") }
         )
         // 关键区分：这条路径下文案不会是「未配置 Key」——两家都有 Key。
         assertTrue(
@@ -536,20 +540,8 @@ class IntentAssistServiceSwitchDeviceTest {
         IntentAssistService.OPENCODE_GO
     )
 
-    /** 开关点击（Compose Switch 在无障碍树上是 checkable）。 */
     private fun tapAssistSwitch(): Boolean {
-        revealAssistOptions()
-        repeat(6) {
-            val checkable = allNodes().firstOrNull {
-                it.isCheckable && it.contentDescription?.toString() == "本批次文字辅助"
-            }
-            if (checkable != null && checkable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                android.os.SystemClock.sleep(1200)
-                val t = texts()
-                if (t.any { it.contains("开启前请确认") } || t.any { it.contains("本批次已启用") }) return true
-            }
-            android.os.SystemClock.sleep(800)
-        }
-        return false
+        if (texts().none { it == "文字复核" }) tap("整理选项")
+        return tap("文字复核") && tap("摘要复核")
     }
 }

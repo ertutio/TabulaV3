@@ -280,7 +280,7 @@ class IntentAssistDialogLargeFontDeviceTest {
         assertTrue("必须能看到入口", waitText("按整理目的凑一批", 20000))
         assertTrue("入口必须可点", tap("按整理目的凑一批"))
         assertTrue("必须进入凑一批页", tap("整理选项", timeout = 30000))
-        assertTrue(tap("文字辅助 · 实验性"))
+        assertTrue(tap("服务设置"))
     }
 
     private fun openDialog() {

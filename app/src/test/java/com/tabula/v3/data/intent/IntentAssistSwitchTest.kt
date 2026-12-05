@@ -38,7 +38,7 @@ class IntentAssistSwitchTest {
 
     /** 记录调用次数与请求体的假传输层。 */
     private class CountingTransport(
-        private val respond: (String) -> String = { """{"choices":[{"message":{"content":"LOWER"}}]}""" },
+        private val respond: (String) -> String = { """{"choices":[{"message":{"content":"LOWER ENDED_EVENT"}}]}""" },
         private val delayMs: Long = 0
     ) : AssistTransport {
         val payloads = mutableListOf<String>()
@@ -289,9 +289,9 @@ class IntentAssistSwitchTest {
         assertEquals(0, nativeCalls)
         assertEquals(
             listOf(
-                IntentBatchProgress.Checking(0, 2),
-                IntentBatchProgress.Checking(1, 2),
-                IntentBatchProgress.Checking(2, 2),
+                IntentBatchProgress.Checking(0, 2, ocrAttempts = 0, reused = 0),
+                IntentBatchProgress.Checking(1, 2, ocrAttempts = 0, reused = 1),
+                IntentBatchProgress.Checking(2, 2, ocrAttempts = 1, reused = 1),
                 IntentBatchProgress.Organizing
             ),
             progress
