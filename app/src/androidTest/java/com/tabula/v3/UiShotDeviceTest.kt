@@ -233,7 +233,7 @@ class UiShotDeviceTest {
 
         // 进凑一批
         if (tap("按整理目的凑一批")) {
-            waitText("文字辅助 · 实验性", 20000)
+            waitText("仅本地", 20000)
             android.os.SystemClock.sleep(1500)
             shot("05-intent-batch.png")
 

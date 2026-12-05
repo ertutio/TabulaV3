@@ -360,7 +360,7 @@ class IntentOpenCodeGoAssistTest {
         assist(transport = safeTransport).classify(safeSnippet)
         val payload = safeTransport.calls.single().body
         listOf("4471", "请在页面上输入", "取件码", "注意", "说明").forEach { secret ->
-            assertFalse("敏感内容不得出现在请求体（$secret）：$payload", payload.contains(secret))
+            assertFalse("敏感内容不得出现在请求体（$secret）：$payload", org.json.JSONObject(payload).getJSONArray("messages").getJSONObject(1).getString("content").contains(secret))
         }
         assertTrue("独立的截止日期必须保留：$payload", payload.contains("2026-11-10"))
         assertTrue("时刻必须保留：$payload", payload.contains("23:59"))
@@ -502,7 +502,7 @@ class IntentOpenCodeGoAssistTest {
         assertEquals(IntentCategory.PROTECTED, keep.category)
 
         // LOWER
-        val lower = assist(transport = RecordingTransport { """{"choices":[{"message":{"content":"LOWER"}}]}""" })
+        val lower = assist(transport = RecordingTransport { """{"choices":[{"message":{"content":"LOWER ENDED_EVENT"}}]}""" })
             .classify(safeSnippet())
         assertEquals(IntentRecommendation.LOWER_PRIORITY, lower.recommendation)
 
@@ -519,7 +519,7 @@ class IntentOpenCodeGoAssistTest {
         goStore.write("oc_sk_synthetic_not_a_real_key")
         // 官方把推理放在 reasoning_content；本项目不用它（也不该把它当答案）
         val transport = RecordingTransport {
-            """{"choices":[{"message":{"reasoning_content":"KEEP","content":"LOWER"}}]}"""
+            """{"choices":[{"message":{"reasoning_content":"KEEP","content":"LOWER ENDED_EVENT"}}]}"""
         }
         val suggestion = assist(transport = transport).classify(safeSnippet())
         assertEquals(
@@ -590,7 +590,7 @@ class IntentOpenCodeGoAssistTest {
     fun staleSuggestionIsIgnoredByBuilder() = runBlocking {
         // 端到端：Go 的在途结果迟到 → refineWithAssist 丢弃 → 判定仍是本地结果
         goStore.write("oc_sk_synthetic_not_a_real_key")
-        val transport = RecordingTransport { """{"choices":[{"message":{"content":"LOWER"}}]}""" }
+        val transport = RecordingTransport { """{"choices":[{"message":{"content":"LOWER ENDED_EVENT"}}]}""" }
         transport.gate = java.util.concurrent.CountDownLatch(1)
         transport.entered = java.util.concurrent.CountDownLatch(1)
         val assist = assist(transport = transport)
@@ -787,6 +787,6 @@ class IntentOpenCodeGoAssistTest {
     }
 
     companion object {
-        private const val SUCCESS_RESPONSE = """{"choices":[{"message":{"content":"LOWER"}}]}"""
+        private const val SUCCESS_RESPONSE = """{"choices":[{"message":{"content":"LOWER ENDED_EVENT"}}]}"""
     }
 }

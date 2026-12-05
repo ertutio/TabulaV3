@@ -1387,7 +1387,7 @@ class IntentBatchPageFlowTest {
             PartialSelectionUi.clickNode(back, "intent-recycle-back-to-staged")
             waitForTextContaining("换来源")
             waitForTextContaining("按整理目的凑一批")
-            assertFalse(screenTexts().any { it.contains("文字辅助 · 实验性") })
+            assertFalse(screenTexts().any { it == "仅本地" })
         }
         fun assertNoSuccessOrUndo() {
             assertFalse(screenTexts().any { it.contains("已移入回收站") })
@@ -1553,10 +1553,9 @@ class IntentBatchPageFlowTest {
             "未配置 Key 时必须明确说明（屏幕：$texts）",
             texts.any { it.contains("未配置 Key") } || texts.any { it.contains("未提供文字辅助") }
         )
-        val toggle = requireNotNull(find("本批次文字辅助"))
-        assertTrue("应暴露开关状态", toggle.isCheckable)
-        assertFalse("没有 Key 时开关应禁用", toggle.isEnabled)
-        assertFalse("开关应默认关闭", toggle.isChecked)
+        val choice = requireNotNull(find("摘要复核"))
+        assertFalse("没有 Key 时摘要复核应禁用", choice.isEnabled)
+        assertTrue("应默认仅本地", texts.any { it.contains("当前：仅本地") })
     }
 
     @Test
@@ -1949,7 +1948,7 @@ class IntentBatchPageFlowTest {
         val transport = object : com.tabula.v3.data.intent.AssistTransport {
             override fun post(url: String, body: String, authHeader: String, timeoutMillis: Int, headers: Map<String, String>): String {
                 calls.incrementAndGet()
-                return """{"choices":[{"message":{"content":"LOWER"}}]}"""
+                return """{"choices":[{"message":{"content":"LOWER ENDED_EVENT"}}]}"""
             }
         }
         IntentTesseractFactory.override(segmentRecognizer(fixture) {
@@ -1971,7 +1970,7 @@ class IntentBatchPageFlowTest {
             if (screenTexts().any { it.contains("开启前请确认") }) {
                 assertTrue(tapByBounds("明白，本批次开启", timeout = 10000))
             }
-            waitForTextContaining("低优先级 · 文字辅助", timeout = 60000)
+            waitForTextContaining("可以考虑清理 · 文字显示活动已结束", timeout = 60000)
             assertEquals(1, calls.get())
             val a = images.keys.single { it != b && intentListThumbNodes(it).isNotEmpty() }
             assertTrue(tapIntentThumb(b, expectedSelected = 1))
@@ -2094,7 +2093,7 @@ class IntentBatchPageFlowTest {
         val transport = object : com.tabula.v3.data.intent.AssistTransport {
             override fun post(url: String, body: String, authHeader: String, timeoutMillis: Int, headers: Map<String, String>): String {
                 calls.incrementAndGet()
-                return """{"choices":[{"message":{"content":"LOWER"}}]}"""
+                return """{"choices":[{"message":{"content":"LOWER ENDED_EVENT"}}]}"""
             }
         }
         IntentTesseractFactory.override(segmentRecognizer(fixture) {
@@ -2116,7 +2115,7 @@ class IntentBatchPageFlowTest {
             if (screenTexts().any { it.contains("开启前请确认") }) {
                 assertTrue(tapByBounds("明白，本批次开启", timeout = 10000))
             }
-            waitForTextContaining("低优先级 · 文字辅助", timeout = 60000)
+            waitForTextContaining("可以考虑清理 · 文字显示活动已结束", timeout = 60000)
             assertEquals("开启辅助只识别未检查的第 25 张", 25, ocrCalls.get())
             assertEquals("辅助结果须由一次请求产生", 1, calls.get())
             val name = images.keys.single { intentListThumbNodes(it).isNotEmpty() }
@@ -2127,15 +2126,14 @@ class IntentBatchPageFlowTest {
             waitForTextContaining("全部检查完成")
             waitForTextContaining("待定 · 需自行确认")
             assertEquals("回前台不能重扫本地 OCR", 25, ocrCalls.get())
-            assertFalse(screenTexts().any { it.contains("低优先级 · 文字辅助") })
+            assertFalse(screenTexts().any { it.contains("可以考虑清理 · 文字显示活动已结束") })
             assertTrue("本地判定仍允许选中同一张照片", waitForSelectedCount(1))
             assertEquals("刷新不会自行重新授权", 1, calls.get())
 
-            openAssistOptions()
-            assertTrue(screenTexts().any { it.contains("默认关闭") })
+            assertTrue(screenTexts().any { it.contains("仅本地") })
             assertTrue(tapAssistSwitch())
             assertTrue(tapByBounds("明白，本批次开启", timeout = 10000))
-            waitForTextContaining("低优先级 · 文字辅助", timeout = 60000)
+            waitForTextContaining("可以考虑清理 · 文字显示活动已结束", timeout = 60000)
             assertTrue("复核期间及结束后仍保留原勾选", waitForSelectedCount(1))
             assertEquals("重新授权复用已经完成的同服务复核", 1, calls.get())
             assertEquals("重新授权不重做任何本地 OCR", 25, ocrCalls.get())
@@ -2174,15 +2172,11 @@ class IntentBatchPageFlowTest {
         val before = screenTexts()
         assertTrue(
             "有 Key 也必须默认关闭（屏幕：$before）",
-            before.any { it.contains("默认关闭") }
+            before.any { it.contains("仅本地") }
         )
         assertFalse(
             "不该显示已启用（屏幕：$before）",
-            before.any { it.contains("本批次已启用") }
-        )
-        assertTrue(
-            "必须标注实验性（屏幕：$before）",
-            before.any { it.contains("实验性") }
+            before.any { it.contains("摘要复核 ·") }
         )
 
         // 2) 打开开关：先出确认弹窗，确认后才生效
@@ -2192,7 +2186,7 @@ class IntentBatchPageFlowTest {
             assertTrue("确认后才允许开启", tapByBounds("明白，本批次开启", timeout = 10000))
             android.os.SystemClock.sleep(2000)
         }
-        waitForTextContaining("本批次已启用", timeout = 60000)
+        waitForTextContaining("摘要复核 ·", timeout = 60000)
 
         // 3) 提交一张 → 触发重建
         val thumb = run {
@@ -2231,16 +2225,16 @@ class IntentBatchPageFlowTest {
         var after: Set<String> = screenTexts()
         while (now() < deadline) {
             after = screenTexts()
-            if (after.none { it.contains("本批次已启用") }) break
+            if (after.any { it.contains("仅本地") }) break
             android.os.SystemClock.sleep(300)
         }
         assertFalse(
             "重建后不得再显示已启用（屏幕：$after）",
-            after.any { it.contains("本批次已启用") }
+            after.any { it.contains("摘要复核 ·") }
         )
         assertTrue(
             "重建后必须回到默认关闭（屏幕：$after）",
-            after.any { it.contains("默认关闭") }
+            after.any { it.contains("仅本地") }
         )
     }
 
@@ -2250,84 +2244,15 @@ class IntentBatchPageFlowTest {
      * 优先 `onBackPressedDispatcher`（返回键与返回手势的共同入口）；
      * 取不到 Activity 时退回键盘注入。
      */
-    /**
-     * 打开文字辅助开关。
-     *
-     * Compose 的 `Switch` 在无障碍树里没有 Switch 类名、也不一定可点，
-     * 按「实验性」文字点也点不到（第 3 轮实测）。因此按优先级：
-     * 1. 有「本批次文字辅助」标签的开关节点；
-     * 2. 含「文字辅助」那一行的**右边缘**（开关在行尾）。
-     */
-    private fun tapAssistSwitch(): Boolean {
-        // 重试几次：分析与列表加载完成后页面会重组，第一帧可能还没有 Switch
-        repeat(6) { attempt ->
-            if (tapAssistSwitchOnce()) {
-                android.os.SystemClock.sleep(600)
-                // 确认真的切过去（文案变化）或弹出了确认框
-                val texts = screenTexts()
-                if (texts.any { it.contains("开启前请确认") } ||
-                    texts.any { it.contains("本批次已启用") }
-                ) return true
-            }
-            android.os.SystemClock.sleep(800)
-        }
-        return false
-    }
-
     private fun openAssistOptions() {
-        if (find("本批次文字辅助") != null) return
-        if (find("文字辅助 · 实验性") == null) tap("整理选项")
-        tap("文字辅助 · 实验性")
+        if (find("摘要复核") != null) return
+        if (find("文字复核") == null) tap("整理选项")
+        tap("文字复核")
     }
 
-    private fun tapAssistSwitchOnce(): Boolean {
+    private fun tapAssistSwitch(): Boolean {
         openAssistOptions()
-        val root = ins.uiAutomation.rootInActiveWindow ?: return false
-
-        var checkable: AccessibilityNodeInfo? = null
-        fun findCheckable(n: AccessibilityNodeInfo?, depth: Int) {
-            if (n == null || checkable != null || depth > 24) return
-            if (n.isCheckable && n.contentDescription?.toString() == "本批次文字辅助") {
-                checkable = n
-                return
-            }
-            for (i in 0 until n.childCount) findCheckable(n.getChild(i), depth + 1)
-        }
-        findCheckable(root, 0)
-        checkable?.let { node ->
-            if (node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                android.os.SystemClock.sleep(1000)
-                return true
-            }
-        }
-
-        var row: AccessibilityNodeInfo? = null
-        fun findRow(n: AccessibilityNodeInfo?, depth: Int) {
-            if (n == null || row != null || depth > 24) return
-            if (n.text?.toString()?.contains("文字辅助") == true) { row = n; return }
-            for (i in 0 until n.childCount) findRow(n.getChild(i), depth + 1)
-        }
-        findRow(root, 0)
-        row?.let { label ->
-            var container: AccessibilityNodeInfo? = label
-            var hops = 0
-            var widest: AccessibilityNodeInfo? = label
-            val labelRect = android.graphics.Rect(); label.getBoundsInScreen(labelRect)
-            while (container != null && hops < 4) {
-                val r = android.graphics.Rect(); container.getBoundsInScreen(r)
-                if (r.width() > labelRect.width() * 2) widest = container
-                container = container.parent
-                hops++
-            }
-            val r = android.graphics.Rect()
-            (widest ?: label).getBoundsInScreen(r)
-            if (r.width() > 0) {
-                shell("input tap ${r.right - 40} ${r.centerY()}")
-                android.os.SystemClock.sleep(1200)
-                return true
-            }
-        }
-        return false
+        return tapByBounds("摘要复核")
     }
 
     /**

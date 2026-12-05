@@ -26,7 +26,7 @@ import org.robolectric.annotation.Config
 class IntentOutboundBoundaryTest {
 
     private class RecordingTransport(
-        private val response: String = """{"choices":[{"message":{"content":"LOWER"}}]}"""
+        private val response: String = """{"choices":[{"message":{"content":"LOWER ENDED_EVENT"}}]}"""
     ) : AssistTransport {
         val payloads = mutableListOf<String>()
         override fun post(

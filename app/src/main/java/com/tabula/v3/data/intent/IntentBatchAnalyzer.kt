@@ -13,14 +13,21 @@ import kotlinx.coroutines.withContext
 
 sealed interface IntentBatchProgress {
     data object Preparing : IntentBatchProgress
-    data class Checking(val checked: Int, val total: Int, val deferred: Int = 0) : IntentBatchProgress
+    data class Checking(
+        val checked: Int,
+        val total: Int,
+        val deferred: Int = 0,
+        val ocrAttempts: Int? = null,
+        val reused: Int? = null
+    ) : IntentBatchProgress
     data object Organizing : IntentBatchProgress
     data class OrganizingChecked(val checked: Int, val deferred: Int = 0) : IntentBatchProgress
     data class ReviewingText(
         val completed: Int,
         val total: Int,
         val waitingIdentities: Set<String>,
-        val failed: Int
+        val failed: Int,
+        val requests: Int = 0
     ) : IntentBatchProgress
     data object Stopped : IntentBatchProgress
 }
@@ -257,7 +264,7 @@ class IntentBatchAnalyzer(
             if (initial || checked <= 1 || checked + deferredImageKeys.size == images.size ||
                 now - lastProgressAt >= 200L
             ) {
-                onProgress(IntentBatchProgress.Checking(checked, images.size, deferredImageKeys.size))
+                onProgress(IntentBatchProgress.Checking(checked, images.size, deferredImageKeys.size, ocrCount, cachedCount))
                 lastProgressAt = now
             }
         }
@@ -451,6 +458,12 @@ class IntentBatchAnalyzer(
                         ensureActive()
                         if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
                         if (recognition is OcrResult.Success || recognition == OcrResult.Empty) {
+                            if (ocrCache != null) withContext(Dispatchers.IO) {
+                                ocrCache.write(recognizer.engineId, fingerprint, recognition) {
+                                    analysisContext.ensureActive()
+                                    batchGeneration() == startedGeneration
+                                }
+                            }
                             val recognized = recognition as? OcrResult.Success
                             val refreshed = IntentBatchBuilder.classifyAll(
                                 candidates = listOf(IntentCandidateInput(
@@ -492,7 +505,7 @@ class IntentBatchAnalyzer(
                 if (batchGeneration() != startedGeneration) return
                 val snapshot = result(emptyList(), reviewed.toList())
                 publishResult(snapshot, emptyList(), onPartialResult)
-                onProgress?.invoke(IntentBatchProgress.ReviewingText(completed, total, pending.keys.toSet(), failed))
+                onProgress?.invoke(IntentBatchProgress.ReviewingText(completed, total, pending.keys.toSet(), failed, assistCount))
             }
 
             fun storeReviewState(candidate: IntentCandidate, verdict: IntentVerdict, tag: String): Boolean {

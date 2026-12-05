@@ -2,6 +2,7 @@ package com.tabula.v3.data.intent
 
 import android.content.ContentValues
 import android.content.Context
+import android.database.sqlite.SQLiteDatabaseCorruptException
 import android.database.sqlite.SQLiteException
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
@@ -10,13 +11,14 @@ import java.io.File
 import org.json.JSONArray
 import org.json.JSONException
 
-/** Reusable recognition results in Android's private, non-backed-up cache directory. */
+/** Reusable recognition results in persistent device-local, non-backed-up storage. */
 class IntentOcrCache internal constructor(
     context: Context,
-    private val capacity: Int = 1200
+    private val capacity: Int? = null
 ) : AutoCloseable {
+    private val legacyDatabase = File(context.cacheDir, FILE_NAME)
     private val database = object : SQLiteOpenHelper(
-        context, File(context.cacheDir, "intent-ocr-v1.db").absolutePath, null, 1
+        context, File(context.noBackupFilesDir, FILE_NAME).absolutePath, null, 1
     ) {
         override fun onConfigure(db: SQLiteDatabase) {
             db.rawQuery("PRAGMA secure_delete = ON", null).use { it.moveToFirst() }
@@ -32,11 +34,38 @@ class IntentOcrCache internal constructor(
                     confidence REAL NOT NULL
                 )"""
             )
+            migrateLegacy(db)
+        }
+
+        override fun onOpen(db: SQLiteDatabase) {
+            // SQLiteOpenHelper has committed creation and the legacy copy by this point.
+            if (!db.isReadOnly) SQLiteDatabase.deleteDatabase(legacyDatabase)
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            db.execSQL("DROP TABLE recognition")
-            onCreate(db)
+            error("No OCR cache migration from $oldVersion to $newVersion")
+        }
+    }
+
+    private fun migrateLegacy(destination: SQLiteDatabase) {
+        if (!legacyDatabase.isFile) return
+        try {
+            SQLiteDatabase.openDatabase(
+                legacyDatabase.absolutePath, null, SQLiteDatabase.OPEN_READONLY, {}
+            ).use { legacy ->
+                legacy.rawQuery("SELECT fingerprint, engine, lines, confidence FROM recognition", null).use { rows ->
+                    while (rows.moveToNext()) {
+                        destination.insertOrThrow("recognition", null, ContentValues().apply {
+                            put("fingerprint", rows.getString(0))
+                            put("engine", rows.getString(1))
+                            put("lines", rows.getString(2))
+                            put("confidence", rows.getDouble(3))
+                        })
+                    }
+                }
+            }
+        } catch (_: SQLiteDatabaseCorruptException) {
+            // Keep any rows already copied from an unreadable legacy cache.
         }
     }
 
@@ -72,12 +101,14 @@ class IntentOcrCache internal constructor(
                     put("lines", lines)
                     put("confidence", (result as? OcrResult.Success)?.meanConfidence ?: 0f)
                 }, SQLiteDatabase.CONFLICT_REPLACE)
-                db.execSQL(
-                    """DELETE FROM recognition WHERE sequence <= (
-                        SELECT sequence FROM recognition ORDER BY sequence DESC LIMIT 1 OFFSET ?
-                    )""", arrayOf<Any>(capacity)
-                )
-                db.setTransactionSuccessful()
+                if (capacity != null) {
+                    db.execSQL(
+                        """DELETE FROM recognition WHERE sequence <= (
+                            SELECT sequence FROM recognition ORDER BY sequence DESC LIMIT 1 OFFSET ?
+                        )""", arrayOf<Any>(capacity)
+                    )
+                }
+                if (isCurrent()) db.setTransactionSuccessful()
             } finally {
                 db.endTransaction()
             }
@@ -103,6 +134,8 @@ class IntentOcrCache internal constructor(
 
     @Synchronized
     fun clear() {
+        // This also works when a failed migration prevents the durable database from opening.
+        SQLiteDatabase.deleteDatabase(legacyDatabase)
         bestEffort { database.writableDatabase.delete("recognition", null, null) }
     }
 
@@ -110,6 +143,7 @@ class IntentOcrCache internal constructor(
     override fun close() = database.close()
 
     companion object {
+        private const val FILE_NAME = "intent-ocr-v1.db"
         @Volatile private var instance: IntentOcrCache? = null
 
         fun get(context: Context): IntentOcrCache = instance ?: synchronized(this) {

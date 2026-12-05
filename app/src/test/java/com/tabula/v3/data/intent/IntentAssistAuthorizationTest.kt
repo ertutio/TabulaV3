@@ -28,7 +28,7 @@ class IntentAssistAuthorizationTest {
 
     private class CountingTransport(
         private val delayMs: Long = 0,
-        private val answer: String = """{"choices":[{"message":{"content":"LOWER"}}]}"""
+        private val answer: String = """{"choices":[{"message":{"content":"LOWER ENDED_EVENT"}}]}"""
     ) : AssistTransport {
         val payloads = mutableListOf<String>()
         override fun post(

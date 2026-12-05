@@ -537,7 +537,10 @@ class MainActivity : ComponentActivity() {
                     LaunchedEffect(Unit) {
                         intentReviewPersistence.withLock {
                             intentReviewSession.clear()
-                            withContext(Dispatchers.IO) { intentOcrCache.clear() }
+                            withContext(Dispatchers.IO) {
+                                intentOcrCache.clear()
+                                intentVerdictCache.clear()
+                            }
                         }
                     }
                     PermissionRequestScreen(
@@ -1728,7 +1731,12 @@ private fun TabulaApp(
                         ) { progress ->
                             withContext(Dispatchers.Main.immediate) {
                                 if (intentBatchGeneration.get() == generationAtStart) {
-                                    intentBatchProgress = progress
+                                    intentBatchProgress = if (progress is IntentBatchProgress.Checking) {
+                                        progress.copy(
+                                            ocrAttempts = segmentStart.ocrAttempts + (progress.ocrAttempts ?: 0),
+                                            reused = segmentStart.cacheHits + (progress.reused ?: 0)
+                                        )
+                                    } else progress
                                     if (progress is IntentBatchProgress.ReviewingText) intentReviewSummary = progress
                                 }
                             }
@@ -3907,6 +3915,19 @@ private fun TabulaApp(
             onReviewSelected = { intentReviewSelected = it },
             autoContinueLocal = !manualIntentSegments(),
             textReviewSummary = intentReviewSummary,
+            localOcrCount = if (!mediaReady) 0 else
+                (reviewProgress as? IntentBatchProgress.Checking)?.ocrAttempts ?: (intentScan?.ocrAttempts ?: 0),
+            localReuseCount = if (!mediaReady) 0 else
+                intentRecoveredCount + ((reviewProgress as? IntentBatchProgress.Checking)?.reused
+                    ?: (intentScan?.cacheHits ?: 0)),
+            providerCompletedCount = if (!mediaReady) 0 else maxOf(
+                recoveredReviewCounts[intentAssistService.reviewCachePrefix()]?.completed ?: 0,
+                intentReviewSummary?.let { it.completed - it.failed } ?: 0
+            ),
+            providerPendingCount = if (!mediaReady) 0 else
+                if (reviewProgress is IntentBatchProgress.ReviewingText) {
+                    reviewProgress.total - reviewProgress.completed + reviewProgress.failed
+                } else maxOf(restoredUnfinished, intentReviewSummary?.failed ?: 0),
             submitUnavailable = !mediaReady || batchUndoInFlight,
             onConfirm = {
                 if (intentBatchSaving || batchUndoInFlight || !intentMediaReady() || waitingSelectedCount > 0) {

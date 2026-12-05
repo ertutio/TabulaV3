@@ -546,7 +546,7 @@ class IntentOpenCodeGoHttpTransportTest {
             append("      \"index\": 0,\n")
             append("      \"message\": {\n")
             append("        \"role\": \"assistant\",\n")
-            append("        \"content\": \"LOWER\"\n")
+            append("        \"content\": \"LOWER ENDED_EVENT\"\n")
             append("      },\n")
             append("      \"finish_reason\": \"stop\"\n")
             append("    }\n")
@@ -590,6 +590,6 @@ class IntentOpenCodeGoHttpTransportTest {
 
     companion object {
         private const val SUCCESS_BODY =
-            """{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"LOWER"},"finish_reason":"stop"}]}"""
+            """{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"LOWER ENDED_EVENT"},"finish_reason":"stop"}]}"""
     }
 }

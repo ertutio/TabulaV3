@@ -33,7 +33,7 @@ class IntentReviewSessionStore internal constructor(context: Context) {
     data class Review(val verdict: IntentVerdict?, val interrupted: Boolean = verdict == null)
 
     private val app = context.applicationContext
-    private val helper = object : SQLiteOpenHelper(app, File(app.noBackupFilesDir, FILE_NAME).path, null, 1) {
+    private val helper = object : SQLiteOpenHelper(app, File(app.noBackupFilesDir, FILE_NAME).path, null, 2) {
         override fun onConfigure(db: SQLiteDatabase) {
             // The pending marker must reach disk before the caller can send.
             db.execSQL("PRAGMA synchronous = FULL")
@@ -56,26 +56,27 @@ class IntentReviewSessionStore internal constructor(context: Context) {
                 )
                 """.trimIndent()
             )
-            db.execSQL(
-                """
-                CREATE TABLE review (
-                    identity TEXT NOT NULL, fingerprint TEXT NOT NULL, date_added INTEGER NOT NULL,
-                    provider TEXT NOT NULL, engine TEXT NOT NULL, rules INTEGER NOT NULL, verdict TEXT,
-                    PRIMARY KEY (provider, identity)
-                )
-                """.trimIndent()
-            )
+            db.execSQL(CREATE_REVIEW)
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            error("No review session migration from $oldVersion to $newVersion")
+            check(oldVersion == 1 && newVersion == 2) {
+                "No review session migration from $oldVersion to $newVersion"
+            }
+            db.execSQL("ALTER TABLE review RENAME TO review_v1")
+            db.execSQL(CREATE_REVIEW)
+            db.execSQL(
+                """INSERT INTO review (identity, fingerprint, date_added, provider, engine, rules, verdict)
+                    SELECT identity, fingerprint, date_added, provider, engine, rules, verdict FROM review_v1"""
+            )
+            db.execSQL("DROP TABLE review_v1")
         }
     }
 
     suspend fun activate(sourceKeys: Set<String>): Boolean = onDisk(false) { db ->
         val source = sourceFingerprint(sourceKeys)
         if (db.activeSource() != source) {
-            db.clearSession()
+            db.clearLocalSession()
             db.insertOrThrow("session", null, ContentValues().apply {
                 put("id", 1)
                 put("source", source)
@@ -178,27 +179,22 @@ class IntentReviewSessionStore internal constructor(context: Context) {
             .associateBy(::cleanupIdentityKey)
         val counts = mutableMapOf<String, ReviewCounts>()
         val completedReviews = mutableMapOf<String, MutableMap<String, IntentVerdict>>()
-        if (uncertain.isNotEmpty()) {
-            db.rawQuery(REVIEW_QUERY, null).use { rows ->
-                while (rows.moveToNext()) {
-                    val key = rows.getString(0)
-                    val image = uncertain[key] ?: continue
-                    val review = rows.review(image, engineId, nowMillis) ?: continue
-                    val provider = rows.getString(3)
-                    val previous = counts[provider] ?: ReviewCounts()
-                    val verdict = review.verdict
-                    when {
-                        review.interrupted -> counts[provider] = previous.copy(unfinished = previous.unfinished + 1)
-                        verdict != null -> {
-                            counts[provider] = previous.copy(completed = previous.completed + 1)
-                            completedReviews.getOrPut(provider) { mutableMapOf() }[key] = verdict
-                        }
-                    }
-                    if (provider == activeProvider && verdict?.isSelectable() == false) {
-                        selections.remove(key)
-                        if (cursor == key) cursor = null
-                    }
+        db.forEachReview(uncertain, provider = null) { rows, image ->
+            val key = rows.getString(0)
+            val review = rows.review(image, engineId, nowMillis) ?: return@forEachReview
+            val provider = rows.getString(3)
+            val previous = counts[provider] ?: ReviewCounts()
+            val verdict = review.verdict
+            when {
+                review.interrupted -> counts[provider] = previous.copy(unfinished = previous.unfinished + 1)
+                verdict != null -> {
+                    counts[provider] = previous.copy(completed = previous.completed + 1)
+                    completedReviews.getOrPut(provider) { mutableMapOf() }[key] = verdict
                 }
+            }
+            if (provider == activeProvider && verdict?.isSelectable() == false) {
+                selections.remove(key)
+                if (cursor == key) cursor = null
             }
         }
         Saved(checked, selections, cursor, counts, changedMediaKeys, completedReviews)
@@ -213,8 +209,8 @@ class IntentReviewSessionStore internal constructor(context: Context) {
     ): Review? = onDisk(null) { db ->
         if (image.deletedAt != 0L || db.activeSource() != sourceFingerprint(sourceKeys)) return@onDisk null
         db.rawQuery(
-            "$REVIEW_QUERY WHERE provider = ? AND identity = ?",
-            arrayOf(provider, cleanupIdentityKey(image))
+            "$REVIEW_QUERY WHERE $REVIEW_KEY",
+            reviewKey(image, provider)
         ).use { row -> if (row.moveToFirst()) row.review(image, engineId, nowMillis) else null }
     }
 
@@ -227,13 +223,9 @@ class IntentReviewSessionStore internal constructor(context: Context) {
     ): Map<String, Review> = onDisk(emptyMap()) { db ->
         if (db.activeSource() != sourceFingerprint(sourceKeys)) return@onDisk emptyMap()
         val accessible = accessibleImages(images)
-        db.rawQuery("$REVIEW_QUERY WHERE provider = ?", arrayOf(provider)).use { rows ->
-            buildMap {
-                while (rows.moveToNext()) {
-                    val key = rows.getString(0)
-                    val image = accessible[key] ?: continue
-                    rows.review(image, engineId, nowMillis)?.let { put(key, it) }
-                }
+        buildMap {
+            db.forEachReview(accessible, provider) { row, image ->
+                row.review(image, engineId, nowMillis)?.let { put(row.getString(0), it) }
             }
         }
     }
@@ -250,31 +242,37 @@ class IntentReviewSessionStore internal constructor(context: Context) {
         if (image.deletedAt != 0L || db.activeSource() != sourceFingerprint(sourceKeys) || !isCurrent()) {
             return@onDisk false
         }
-        if (verdict == null) {
-            val alreadyReserved = db.rawQuery(
-                "$REVIEW_QUERY WHERE provider = ? AND identity = ?",
-                arrayOf(provider, cleanupIdentityKey(image))
-            ).use { row ->
-                row.moveToFirst() && row.matches(image) && (!row.isNull(6) || !retryPending)
-            }
-            if (alreadyReserved) return@onDisk false
-        }
-        db.insertWithOnConflict("review", null, imageValues(image).apply {
+        val values = imageValues(image).apply {
             put("provider", provider)
             put("engine", engineId)
             put("rules", REVIEW_POLICY_VERSION)
             put("verdict", verdict?.let(::encodeVerdict))
-        }, SQLiteDatabase.CONFLICT_REPLACE) != -1L && isCurrent()
+        }
+        val inserted = db.insertWithOnConflict("review", null, values, SQLiteDatabase.CONFLICT_IGNORE) != -1L
+        val updated = if (!inserted && (verdict != null || retryPending)) {
+            val key = reviewKey(image, provider)
+            // Keep a completed answer immutable. A retry can change the engine on an unfinished row.
+            if (verdict == null) db.update("review", values, "$REVIEW_KEY AND verdict IS NULL", key) == 1
+            else db.update(
+                "review", values, "$REVIEW_KEY AND verdict IS NULL AND engine = ? AND rules = ?",
+                key + arrayOf(engineId, REVIEW_POLICY_VERSION.toString())
+            ) == 1
+        } else {
+            false
+        }
+        (inserted || updated) && isCurrent()
     } && isCurrent()
 
     suspend fun clear() {
-        onDisk(Unit) { it.clearSession() }
+        onDisk(Unit) {
+            it.delete("review", null, null)
+            it.clearLocalSession()
+        }
     }
 
     internal fun close() = helper.close()
 
-    private fun SQLiteDatabase.clearSession() {
-        delete("review", null, null)
+    private fun SQLiteDatabase.clearLocalSession() {
         delete("local_check", null, null)
         delete("session", null, null)
     }
@@ -298,6 +296,26 @@ class IntentReviewSessionStore internal constructor(context: Context) {
 
     private fun accessibleImages(images: List<ImageFile>) =
         images.asSequence().filter { it.deletedAt == 0L }.associateBy(::cleanupIdentityKey)
+
+    private fun SQLiteDatabase.forEachReview(
+        images: Map<String, ImageFile>,
+        provider: String?,
+        consume: (Cursor, ImageFile) -> Unit
+    ) {
+        images.keys.chunked(500).forEach { keys ->
+            val placeholders = List(keys.size) { "?" }.joinToString(",")
+            val condition = if (provider == null) "" else " AND provider = ?"
+            val args = if (provider == null) keys else keys + provider
+            rawQuery("$REVIEW_QUERY WHERE identity IN ($placeholders)$condition", args.toTypedArray()).use { rows ->
+                while (rows.moveToNext()) {
+                    consume(rows, images.getValue(rows.getString(0)))
+                }
+            }
+        }
+    }
+
+    private fun reviewKey(image: ImageFile, provider: String) =
+        arrayOf(cleanupIdentityKey(image), mediaFingerprint(image), image.dateAdded.toString(), provider)
 
     // A local rule change still rechecks eligibility before any saved review is shown.
     private val REVIEW_POLICY_VERSION = 1
@@ -390,5 +408,13 @@ class IntentReviewSessionStore internal constructor(context: Context) {
     private companion object {
         const val FILE_NAME = "intent-review-session.db"
         const val REVIEW_QUERY = "SELECT identity, fingerprint, date_added, provider, engine, rules, verdict FROM review"
+        const val REVIEW_KEY = "identity = ? AND fingerprint = ? AND date_added = ? AND provider = ?"
+        const val CREATE_REVIEW = """
+            CREATE TABLE review (
+                identity TEXT NOT NULL, fingerprint TEXT NOT NULL, date_added INTEGER NOT NULL,
+                provider TEXT NOT NULL, engine TEXT NOT NULL, rules INTEGER NOT NULL, verdict TEXT,
+                PRIMARY KEY (identity, fingerprint, date_added, provider)
+            )
+        """
     }
 }

@@ -117,7 +117,7 @@ internal fun IntentBatchCardReview(
             }
         }
         Text(
-            card.verdict.reason,
+            intentReviewReason(card.verdict),
             color = textColor,
             fontSize = 13.sp,
             maxLines = 2,

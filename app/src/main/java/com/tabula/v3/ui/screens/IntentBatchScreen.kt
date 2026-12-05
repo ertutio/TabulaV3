@@ -183,7 +183,11 @@ fun IntentBatchContent(
     onCancelFastScreeningDownload: () -> Unit = {},
     onScanDeferred: () -> Unit = {},
     persistentAssistAuthorized: Boolean = false,
-    onPersistentAssistChange: (IntentAssistService, Boolean) -> Unit = { _, _ -> }
+    onPersistentAssistChange: (IntentAssistService, Boolean) -> Unit = { _, _ -> },
+    localOcrCount: Int = 0,
+    localReuseCount: Int = 0,
+    providerCompletedCount: Int = 0,
+    providerPendingCount: Int = 0
 ) {
     val context = LocalContext.current
     val isDark = LocalIsDarkTheme.current
@@ -272,7 +276,7 @@ fun IntentBatchContent(
     if (showRetryConsent) AlertDialog(
         onDismissRequest = { showRetryConsent = false },
         title = { Text("重试未完成的文字复核？") },
-        text = { Text("只把未完成项的脱敏文字摘要重新发给 ${assistService.displayName}。已完成项和未送审项不会发出。") },
+        text = { Text("只将已登记但未完成的项目以脱敏文字摘要发给 ${assistService.displayName}。其他照片不会送审。") },
         confirmButton = { TextButton(onClick = {
             showRetryConsent = false
             onRetryTextReview()
@@ -299,6 +303,8 @@ fun IntentBatchContent(
     var showAssistNotice by remember { mutableStateOf(false) }
     var showOptions by remember { mutableStateOf(false) }
     var showAssistOptions by remember { mutableStateOf(false) }
+    var showLocalOptions by remember { mutableStateOf(false) }
+    var showReviewMode by remember { mutableStateOf(false) }
     fun dismissOptions() {
         showOptions = false
         showAssistOptions = false
@@ -343,7 +349,16 @@ fun IntentBatchContent(
                                 }
                             )
                         }
+                        if (assistAvailable) DropdownMenuItem(
+                            text = { Text("文字复核", color = textColor) },
+                            enabled = !isSaving,
+                            onClick = { dismissOptions(); showReviewMode = true }
+                        )
                         DropdownMenuItem(
+                            text = { Text("本地选项", color = textColor) },
+                            onClick = { showLocalOptions = !showLocalOptions }
+                        )
+                        if (showLocalOptions) DropdownMenuItem(
                             text = { Text(if (aggressiveRules) "关闭扩大推荐范围" else "扩大推荐范围", color = textColor) },
                             enabled = analysisProgress == null && !isSaving,
                             onClick = {
@@ -351,16 +366,7 @@ fun IntentBatchContent(
                                 if (aggressiveRules) onAggressiveRulesChange(false) else showAggressiveConsent = true
                             }
                         )
-                        if (assistAvailable) DropdownMenuItem(
-                            text = { Text(if (detailedReviewEnabled) "关闭本批详细复核" else "本批详细复核", color = textColor) },
-                            enabled = assistKeyConfigured && !isSaving,
-                            onClick = {
-                                dismissOptions()
-                                if (detailedReviewEnabled) onDetailedReviewChange(assistService, false)
-                                else showDetailedConsent = true
-                            }
-                        )
-                        if (fastScreeningSupported) {
+                        if (showLocalOptions && fastScreeningSupported) {
                             Row(
                                 modifier = Modifier.width(288.dp).padding(horizontal = 16.dp),
                                 verticalAlignment = Alignment.CenterVertically
@@ -389,7 +395,7 @@ fun IntentBatchContent(
                         }
                         if (assistAvailable) {
                             DropdownMenuItem(
-                                text = { Text("文字辅助 · 实验性", color = textColor) },
+                                text = { Text("服务设置", color = textColor) },
                                 onClick = { showAssistOptions = !showAssistOptions }
                             )
                             if (showAssistOptions) {
@@ -434,22 +440,7 @@ fun IntentBatchContent(
                                     ) {
                                         Text(assistService.displayName, color = accent, fontSize = 12.sp)
                                     }
-                                    Switch(
-                                        modifier = Modifier.semantics { contentDescription = "本批次文字辅助" },
-                                        checked = assistEnabledForBatch && serviceKeyConfigured && assistNoticeAcknowledged,
-                                        enabled = serviceKeyConfigured,
-                                        onCheckedChange = { want ->
-                                            HapticFeedback.lightTap(context)
-                                            if (!want) {
-                                                onToggleAssistForBatch(false)
-                                            } else if (!assistNoticeAcknowledged) {
-                                                dismissOptions()
-                                                showAssistNotice = true
-                                            } else {
-                                                onToggleAssistForBatch(true)
-                                            }
-                                        }
-                                    )
+
                                 }
                                 DropdownMenuItem(
                                     text = { Text(if (persistentAssistAuthorized) "关闭长期授权" else "长期允许 ${assistService.displayName}", color = textColor) },
@@ -467,11 +458,43 @@ fun IntentBatchContent(
             }
         }
 
+        if (showReviewMode) AlertDialog(
+            onDismissRequest = { showReviewMode = false },
+            title = { Text("文字复核") },
+            text = {
+                Column {
+                    Text("当前：" + when {
+                        detailedReviewEnabled -> "详细复核"
+                        assistEnabledForBatch -> "摘要复核"
+                        else -> "仅本地"
+                    })
+                    TextButton(onClick = {
+                        showReviewMode = false
+                        if (detailedReviewEnabled) onDetailedReviewChange(assistService, false)
+                        else onToggleAssistForBatch(false)
+                    }) { Text("仅本地") }
+                    TextButton(enabled = serviceKeyConfigured && !isSaving, onClick = {
+                        showReviewMode = false
+                        if (!assistEnabledForBatch || detailedReviewEnabled) {
+                            if (!assistNoticeAcknowledged) showAssistNotice = true
+                            else onToggleAssistForBatch(true)
+                        }
+                    }) { Text("摘要复核") }
+                    TextButton(enabled = serviceKeyConfigured && !isSaving, onClick = {
+                        showReviewMode = false
+                        if (!detailedReviewEnabled) showDetailedConsent = true
+                    }) { Text("详细复核") }
+                    if (!serviceKeyConfigured) Text("未配置 Key，请到服务设置添加", color = secondary, fontSize = 12.sp)
+                }
+            },
+            confirmButton = { TextButton(onClick = { showReviewMode = false }) { Text("关闭") } }
+        )
+
         persistentNoticeService?.let { provider ->
             AlertDialog(
                 onDismissRequest = { persistentNoticeService = null },
                 title = { Text("长期允许 ${provider.displayName}？") },
-                text = { Text("未来批次中，仅本地规则证据不足且符合条件的脱敏识别文字会发送给 ${provider.displayName} 复核，不会发送图片。快速凑一批可同时开启。") },
+                text = { Text("本批及未来批次会默认使用 ${provider.displayName} 复核。只发送需要复核的脱敏文字摘要，不发送图片。") },
                 confirmButton = { TextButton(onClick = {
                     if (provider == assistService) onPersistentAssistChange(provider, true)
                     persistentNoticeService = null
@@ -512,7 +535,7 @@ fun IntentBatchContent(
                         )
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            "这是实验性功能，默认关闭，且每次进入新批次都会恢复关闭。",
+                            "这次选择只用于本批。未来批次是否默认使用，在服务设置中管理。",
                             fontSize = 12.sp,
                             color = secondary
                         )
@@ -587,6 +610,27 @@ fun IntentBatchContent(
                         },
                         color = textColor, fontSize = 13.sp
                     )
+                    if (liveChecked + liveDeferred == totalCount && liveDeferred == 0) {
+                        Text("本地检查", color = secondary, fontSize = 12.sp)
+                    }
+                    Text(
+                        "本机 OCR 尝试 $localOcrCount 张 · 复用 $localReuseCount 张",
+                        color = secondary, fontSize = 12.sp
+                    )
+                    val reviewMode = when {
+                        detailedReviewEnabled -> "详细复核 · ${assistService.displayName}"
+                        assistEnabledForBatch -> "摘要复核 · ${assistService.displayName}"
+                        analysisProgress is IntentBatchProgress.ReviewingText -> "重试复核 · ${assistService.displayName}"
+                        else -> "仅本地"
+                    }
+                    Text(reviewMode, color = secondary, fontSize = 12.sp)
+                    if (providerCompletedCount > 0 || providerPendingCount > 0 || textReviewSummary != null) {
+                        val sent = textReviewSummary?.requests?.let { " · 本轮请求 $it 次" }.orEmpty()
+                        Text(
+                            "${assistService.displayName} 已复核 $providerCompletedCount 张 · 未完成 $providerPendingCount 张$sent",
+                            color = secondary, fontSize = 12.sp
+                        )
+                    }
                     if (remaining != null && remaining > 0) {
                         val scanNote = when {
                             analysisProgress == IntentBatchProgress.Stopped -> "已停止检查 · 剩余 $remaining 张"
@@ -1079,11 +1123,11 @@ private fun IntentCandidateRow(
             verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             Text(categoryLabel(verdict.category), color = accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-            Text(verdict.reason, color = textColor, fontSize = 14.sp)
+            Text(intentReviewReason(verdict), color = textColor, fontSize = 14.sp)
             val details = buildList {
-                if (verdict.recommendation == IntentRecommendation.LOWER_PRIORITY) add("低优先级")
+                if (verdict.recommendation == IntentRecommendation.LOWER_PRIORITY && !verdict.assistantUsed) add("低优先级")
                 if (verdict.recommendation == IntentRecommendation.UNCERTAIN) add("待定")
-                if (verdict.assistantUsed) add("文字辅助")
+                if (verdict.assistantUsed) add("文字复核")
             }
             if (details.isNotEmpty()) {
                 Text(details.joinToString(" · "), color = secondary, fontSize = 12.sp)
@@ -1418,4 +1462,18 @@ fun IntentNotice(text: String) {
         Spacer(Modifier.width(6.dp))
         Text(text, color = Color(0xFF8E8E93), fontSize = 11.sp)
     }
+}
+
+internal fun intentReviewReason(verdict: com.tabula.v3.data.intent.IntentVerdict): String {
+    if (!verdict.assistantUsed) return verdict.reason
+    val reason = when (verdict.reason) {
+        "文字辅助判断为低优先级", "文字辅助判断为应保留" -> ""
+        else -> verdict.reason
+    }
+    val advice = when (verdict.recommendation) {
+        IntentRecommendation.LOWER_PRIORITY -> "可以考虑清理"
+        IntentRecommendation.KEEP -> "建议保留"
+        else -> return verdict.reason
+    }
+    return if (reason.isBlank()) advice else "$advice · $reason"
 }

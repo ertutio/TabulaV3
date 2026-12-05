@@ -176,7 +176,7 @@ class IntentAssistHttpResponseParsingTest {
                   "index": 0,
                   "message": {
                     "role": "assistant",
-                    "content": "LOWER"
+                    "content": "LOWER ENDED_EVENT"
                   },
                   "finish_reason": "stop"
                 }

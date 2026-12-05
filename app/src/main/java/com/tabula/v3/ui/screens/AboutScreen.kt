@@ -819,7 +819,10 @@ private fun fetchLatestRelease(): UpdateFetchResult {
                 val asset = assets.optJSONObject(i) ?: continue
                 val name = asset.optString("name", "")
                 val urlString = asset.optString("browser_download_url", "")
-                if (name.endsWith(".apk", ignoreCase = true) && urlString.isNotBlank()) {
+                // Keep the in-app update compatible with every supported device.
+                if (name.endsWith(".apk", ignoreCase = true) && urlString.isNotBlank() &&
+                    !name.contains("-arm64-v8a", ignoreCase = true)
+                ) {
                     apkUrl = urlString
                     break
                 }
