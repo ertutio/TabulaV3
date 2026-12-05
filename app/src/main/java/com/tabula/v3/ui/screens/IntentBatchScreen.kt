@@ -1,5 +1,6 @@
 package com.tabula.v3.ui.screens
 
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -59,6 +60,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -162,6 +164,11 @@ fun IntentBatchContent(
     textReviewSummary: IntentBatchProgress.ReviewingText? = null,
     submitUnavailable: Boolean = false,
     onRetryTextReview: () -> Unit = onResumeAnalysis,
+    restoredUnfinishedReviews: Int = 0,
+    aggressiveRules: Boolean = false,
+    onAggressiveRulesChange: (Boolean) -> Unit = {},
+    detailedReviewEnabled: Boolean = false,
+    onDetailedReviewChange: (IntentAssistService, Boolean) -> Unit = { _, _ -> },
     resumeCardKey: String? = null,
     onCardKeyChanged: (String) -> Unit = {},
     recoveryStatusLine: String? = null,
@@ -206,17 +213,31 @@ fun IntentBatchContent(
     val cardCandidates = remember(checkedCards, published) {
         (checkedCards + published).filter { it.verdict.recommendation.isCleanable }.associateBy(::intentIdentity)
     }
+    var showAggressiveConsent by remember { mutableStateOf(false) }
+    var showDetailedConsent by remember(assistService) { mutableStateOf(false) }
+    var showRetryConsent by remember(assistService) { mutableStateOf(false) }
+    val priorityCandidates = cardCandidates.values.filter {
+        it.verdict.recommendation == IntentRecommendation.RECOMMEND ||
+            it.verdict.recommendation == IntentRecommendation.LOWER_PRIORITY
+    }.sortedBy { it.verdict.recommendation != IntentRecommendation.RECOMMEND }
+    val priorityPending = priorityCandidates.any {
+        it.verdict.recommendation != IntentRecommendation.UNCERTAIN &&
+            intentIdentity(it) !in selectedIdentityKeys
+    }
+    val eligibleKeys = cardCandidates.filterValues {
+        !priorityPending || it.verdict.recommendation != IntentRecommendation.UNCERTAIN
+    }.keys
     var resumeHandled by remember(resumeCardKey) { mutableStateOf(resumeCardKey == null) }
-    val currentOrder = remember(cardOrder, cardCandidates, published, batch, resumeCardKey, resumeHandled) {
+    val currentOrder = remember(cardOrder, eligibleKeys, published, priorityCandidates, batch, resumeCardKey, resumeHandled) {
         if (batch == null) cardOrder else {
-            val restored = resumeCardKey?.takeIf { !resumeHandled && it in cardCandidates }
+            val restored = resumeCardKey?.takeIf { !resumeHandled && it in eligibleKeys }
             val seed = if (restored != null && restored !in cardOrder.keys) {
                 cardOrder.copy(keys = cardOrder.keys + restored)
             } else cardOrder
             val updated = seed.update(
-                cardCandidates.keys,
-                published.map(::intentIdentity),
-                batch.ordered.map(::intentIdentity)
+                eligibleKeys,
+                published.map(::intentIdentity).filter { it in eligibleKeys },
+                priorityCandidates.map(::intentIdentity).filter { it in eligibleKeys }
             )
             if (restored != null) updated.copy(index = updated.keys.indexOf(restored)) else updated
         }
@@ -231,6 +252,36 @@ fun IntentBatchContent(
         !showList && !reviewingSelection && it in cardCandidates &&
             (resumeHandled || it == resumeCardKey || analysisProgress == null)
     }
+    if (showAggressiveConsent) AlertDialog(
+        onDismissRequest = { showAggressiveConsent = false },
+        title = { Text("扩大推荐范围？") },
+        text = { Text("有明确标题和价格记录的历史比价截图也会进入候选。请在提交前确认是否还需要。") },
+        confirmButton = { TextButton(onClick = {
+            showAggressiveConsent = false
+            onAggressiveRulesChange(true)
+        }) { Text("开启") } },
+        dismissButton = { TextButton(onClick = { showAggressiveConsent = false }) { Text("取消") } }
+    )
+    if (showDetailedConsent) AlertDialog(
+        onDismissRequest = { showDetailedConsent = false },
+        title = { Text("用 ${assistService.displayName} 详细复核？") },
+        text = { Text("本批仍需判断的照片可发送完整脱敏文字。图片、受保护项、检测到敏感字段的照片留在本机。自动脱敏可能漏掉个别信息。") },
+        confirmButton = { TextButton(onClick = {
+            showDetailedConsent = false
+            onDetailedReviewChange(assistService, true)
+        }) { Text("同意并复核") } },
+        dismissButton = { TextButton(onClick = { showDetailedConsent = false }) { Text("取消") } }
+    )
+    if (showRetryConsent) AlertDialog(
+        onDismissRequest = { showRetryConsent = false },
+        title = { Text("重试未完成的文字复核？") },
+        text = { Text("只把未完成项的脱敏文字摘要重新发给 ${assistService.displayName}。已完成项和未送审项不会发出。") },
+        confirmButton = { TextButton(onClick = {
+            showRetryConsent = false
+            onRetryTextReview()
+        }) { Text("同意并重试") } },
+        dismissButton = { TextButton(onClick = { showRetryConsent = false }) { Text("取消") } }
+    )
     val reportCardKey by rememberUpdatedState(onCardKeyChanged)
     LaunchedEffect(displayedCardKey) { displayedCardKey?.let(reportCardKey) }
     var preview by remember { mutableStateOf<ViewerState?>(null) }
@@ -275,7 +326,7 @@ fun IntentBatchContent(
                 Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回", tint = textColor)
             }
             Text(title, color = textColor, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-            if (swipeStyle != null || assistAvailable || fastScreeningSupported) {
+            if (swipeStyle != null || assistAvailable || fastScreeningSupported || batch != null) {
                 Box {
                     IconButton(onClick = { showOptions = true }) {
                         Icon(Icons.Outlined.MoreVert, contentDescription = "整理选项", tint = textColor)
@@ -295,6 +346,23 @@ fun IntentBatchContent(
                                 }
                             )
                         }
+                        DropdownMenuItem(
+                            text = { Text(if (aggressiveRules) "关闭扩大推荐范围" else "扩大推荐范围", color = textColor) },
+                            enabled = analysisProgress == null && !isSaving,
+                            onClick = {
+                                dismissOptions()
+                                if (aggressiveRules) onAggressiveRulesChange(false) else showAggressiveConsent = true
+                            }
+                        )
+                        if (assistAvailable) DropdownMenuItem(
+                            text = { Text(if (detailedReviewEnabled) "关闭本批详细复核" else "本批详细复核", color = textColor) },
+                            enabled = assistKeyConfigured && !isSaving,
+                            onClick = {
+                                dismissOptions()
+                                if (detailedReviewEnabled) onDetailedReviewChange(assistService, false)
+                                else showDetailedConsent = true
+                            }
+                        )
                         if (fastScreeningSupported) {
                             Row(
                                 modifier = Modifier.width(288.dp).padding(horizontal = 16.dp),
@@ -541,10 +609,14 @@ fun IntentBatchContent(
                 } else {
                     Column(horizontalAlignment = Alignment.End) {
                         val stopped = analysisProgress == IntentBatchProgress.Stopped
-                        if (stopped && remaining == 0 && assistEnabledForBatch && textReviewSummary != null) {
+                        if (stopped && remaining == 0 && assistEnabledForBatch && textReviewSummary != null &&
+                            (textReviewSummary.failed == 0 && restoredUnfinishedReviews == 0)) {
                             TextButton(onClick = onResumeAnalysis, enabled = !isSaving) { Text("继续复核") }
-                        } else if (!stopped && assistEnabledForBatch && (textReviewSummary?.failed ?: 0) > 0) {
-                            TextButton(onClick = onRetryTextReview, enabled = !isSaving) { Text("重试未完成项") }
+                        } else if (maxOf(textReviewSummary?.failed ?: 0, restoredUnfinishedReviews) > 0) {
+                            TextButton(
+                                onClick = { showRetryConsent = true },
+                                enabled = !isSaving && assistAvailable && assistKeyConfigured
+                            ) { Text("重试未完成项") }
                         } else if ((remaining ?: 0) > 0 && (stopped || !autoContinueLocal)) {
                             if (deferredCount == 0 && onContinueAll != null && !assistEnabledForBatch) {
                                 TextButton(onClick = onContinueAll, enabled = !isSaving) { Text("扫完剩余照片") }
@@ -629,9 +701,42 @@ fun IntentBatchContent(
                     onMark = onMarkImage,
                     onPreview = { preview = it }
                 )
-            } else LazyColumn(
+            } else {
+                val dragCandidates = (selectedOutsideResult + visibleBatch.ordered + visibleBatch.uncertain)
+                    .associateBy(::intentIdentity)
+                val latestCandidates by rememberUpdatedState(dragCandidates)
+                val latestSelected by rememberUpdatedState(selectedIdentityKeys)
+                val latestToggle by rememberUpdatedState(onToggleImage)
+                LazyColumn(
                 state = listState,
-                modifier = Modifier.weight(1f).fillMaxWidth(),
+                modifier = Modifier.weight(1f).fillMaxWidth().pointerInput(listState, isSaving) {
+                    if (!isSaving) {
+                        var select = true
+                        val visited = mutableSetOf<String>()
+                        fun hit(y: Float): String? = listState.layoutInfo.visibleItemsInfo
+                            .firstOrNull {
+                                val itemY = it.offset + listState.layoutInfo.beforeContentPadding
+                                y >= itemY && y < itemY + it.size
+                            }
+                            ?.key as? String
+                        fun applyAt(y: Float) {
+                            val key = hit(y) ?: return
+                            val candidate = latestCandidates[key] ?: return
+                            if (visited.add(key) && (key in latestSelected) != select) latestToggle(candidate)
+                        }
+                        detectDragGesturesAfterLongPress(
+                            onDragStart = { offset ->
+                                visited.clear()
+                                val key = hit(offset.y)
+                                select = key !in latestSelected
+                                applyAt(offset.y)
+                            },
+                            onDrag = { change, _ -> change.consume(); applyAt(change.position.y) },
+                            onDragEnd = { visited.clear() },
+                            onDragCancel = { visited.clear() }
+                        )
+                    }
+                },
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -752,6 +857,7 @@ fun IntentBatchContent(
                         }
                     }
                 }
+            }
             }
 
             batchUndo(Modifier)

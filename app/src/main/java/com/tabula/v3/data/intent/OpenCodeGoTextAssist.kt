@@ -129,7 +129,7 @@ class OpenCodeGoTextAssist(
             skipped.incrementAndGet()
             return EMPTY
         }
-        if (snippet.isEmpty) {
+        if (!snippet.sendable) {
             skipped.incrementAndGet()
             return EMPTY
         }
@@ -171,7 +171,7 @@ class OpenCodeGoTextAssist(
             lastFailure = "stale"
             return EMPTY.copy(stale = true)
         }
-        return parse(response)
+        return if (snippet.detailed) IntentAssistPrompt.parseDetailed(response) ?: EMPTY else parse(response)
     }
 
     /**
@@ -192,14 +192,15 @@ class OpenCodeGoTextAssist(
 
     /**
      * 请求体。**唯一**写入用户文字的地方，输入已过
-     * [IntentTextSanitizer.sanitizeForAssistant]（掩码过、丢过不确定行、截断过长度）。
+     * [IntentTextSanitizer] 脱敏，且符合所选模式的输入上限。
      *
      * 字段固定为 model / temperature / max_tokens / messages —— 与 DeepSeek 实现一致，
      * 不新增任何可能携带图像或路径的槽位。
      */
     private fun buildPayload(snippet: IntentTextSanitizer.SanitizedSnippet): String {
         val joined = snippet.lines.joinToString("\n")
-        val system = IntentAssistPrompt.escape(IntentAssistPrompt.SYSTEM_PROMPT)
+        val prompt = if (snippet.detailed) IntentAssistPrompt.DETAILED_SYSTEM_PROMPT else IntentAssistPrompt.SYSTEM_PROMPT
+        val system = IntentAssistPrompt.escape(prompt)
         val user = IntentAssistPrompt.escape(joined)
         return """{"model":"$model","temperature":0,"max_tokens":80,"messages":[""" +
             """{"role":"system","content":"$system"},""" +

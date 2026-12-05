@@ -3,6 +3,7 @@ package com.tabula.v3.data.intent
 import java.io.File
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -52,6 +53,7 @@ class IntentAssistResponseParsingTest {
     /** 固定返回一段给定响应的传输层；记录请求次数。 */
     private class FixedTransport(private val response: String) : AssistTransport {
         var calls = 0
+        lateinit var payload: String
         override fun post(
             url: String,
             body: String,
@@ -60,6 +62,7 @@ class IntentAssistResponseParsingTest {
             headers: Map<String, String>
         ): String {
             calls++
+            payload = body
             return response
         }
     }
@@ -82,6 +85,55 @@ class IntentAssistResponseParsingTest {
     private fun snippet() = IntentTextSanitizer.sanitizeForAssistant(
         listOf("满199减30", "活动已于 2026-11-10 23:59 结束")
     )
+
+    @Test
+    fun detailedProtocolUsesSamePromptAndRetainsAllEligibleTextForBothProviders() = runBlocking {
+        val lines = List(14) { "已经保留的一行活动说明" } + "前段文字".repeat(15) + "最后才出现的票据说明"
+        val snippet = IntentTextSanitizer.sanitizeForDetailedAssistant(lines)
+
+        for (openCode in listOf(false, true)) {
+            val transport = FixedTransport("""{"choices":[{"message":{"content":"KEEP RECEIPT"}}]}""")
+            val client = if (openCode) OpenCodeGoTextAssist(keyStore, true, transport) else assist(transport)
+            val result = client.classify(snippet)
+            assertEquals(1, transport.calls)
+            val messages = org.json.JSONObject(transport.payload).getJSONArray("messages")
+            assertEquals(IntentAssistPrompt.DETAILED_SYSTEM_PROMPT, messages.getJSONObject(0).getString("content"))
+            assertEquals(lines.joinToString("\n"), messages.getJSONObject(1).getString("content"))
+            assertEquals(IntentRecommendation.KEEP, result.recommendation)
+            assertEquals("文字内容像订单、票据或凭证", result.reason)
+        }
+    }
+
+    @Test
+    fun detailedProtocolAcceptsOnlyKnownDecisionAndEvidencePairs() = runBlocking {
+        val snippet = IntentTextSanitizer.sanitizeForDetailedAssistant(listOf("活动相关提醒"))
+        for (content in listOf("KEEP", "KEEP ENDED_EVENT", "LOWER UNKNOWN", "KEEP RECEIPT 我的原文")) {
+            val transport = FixedTransport("""{"choices":[{"message":{"content":"$content"}}]}""")
+            assertEquals(DeepSeekTextAssist.EMPTY, assist(transport).classify(snippet))
+            assertEquals(OpenCodeGoTextAssist.EMPTY, OpenCodeGoTextAssist(keyStore, true, transport).classify(snippet))
+        }
+        val none = FixedTransport("""{"choices":[{"message":{"content":"NONE"}}]}""")
+        assertTrue(assist(none).classify(snippet).completed)
+        val lower = FixedTransport("""{"choices":[{"message":{"content":"LOWER ENDED_EVENT"}}]}""")
+        val result = OpenCodeGoTextAssist(keyStore, true, lower).classify(snippet)
+        assertEquals(IntentRecommendation.LOWER_PRIORITY, result.recommendation)
+        assertEquals("文字显示活动已结束", result.reason)
+    }
+
+    @Test
+    fun detailedProtocolSkipsTransportForSecretsAndOversizedInput() = runBlocking {
+        val snippets = listOf(
+            IntentTextSanitizer.sanitizeForDetailedAssistant(List(20) { "活动日期说明" } + "验证码：我的秘密"),
+            IntentTextSanitizer.sanitizeForDetailedAssistant(listOf("详细资料".repeat(2000)))
+        )
+        val transport = FixedTransport("""{"choices":[{"message":{"content":"KEEP RECEIPT"}}]}""")
+        for (snippet in snippets) {
+            assertFalse(snippet.sendable)
+            assertEquals(DeepSeekTextAssist.EMPTY, assist(transport).classify(snippet))
+            assertEquals(OpenCodeGoTextAssist.EMPTY, OpenCodeGoTextAssist(keyStore, true, transport).classify(snippet))
+        }
+        assertEquals(0, transport.calls)
+    }
 
     private fun classify(response: String): AssistSuggestion {
         val transport = FixedTransport(response)

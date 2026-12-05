@@ -53,7 +53,8 @@ object IntentTextSanitizer {
          * 为 true 时**整张图都不进文字辅助**：无法确认字段值没有跨行延续，
          * 也无法证明同图其余行与该秘密无关。调用方必须读这个位，而不是只看 [lines]。
          */
-        val containsSecretField: Boolean = false
+        val containsSecretField: Boolean = false,
+        val detailed: Boolean = false
     ) {
         val isEmpty: Boolean get() = lines.isEmpty()
 
@@ -70,6 +71,22 @@ object IntentTextSanitizer {
     )
 
     private val SECRET_KEY_REGEX = Regex(SECRET_KEYS.joinToString("|") { Regex.escape(it) })
+
+    private const val MAX_DETAILED_INPUT_BYTES = 16 * 1024
+
+    // 详细模式会看到更多上下文；明确的私密字段同样按整张图扣留。
+    private val DETAILED_SECRET_KEY_REGEX = Regex(
+        """(?i)收件人|联系人|真实姓名|收货地址|家庭住址|详细地址|电子邮件|邮箱|护照号|微信号|""" +
+            """\b(?:password|passcode|otp|verification\s+code|recovery\s+code|""" +
+            """api[\s_-]*key|access[\s_-]*token|private[\s_-]*key|card\s+number|""" +
+            """account\s+number|passport\s+(?:no\.?|number)|shipping\s+address|""" +
+            """recipient|e[\s-]?mail|phone\s+number)\b"""
+    )
+
+    private val DETAILED_MASK_RULES = listOf(
+        Regex("""(?i)[a-z0-9.!#$%&'*+/=?^_{}|~-]+[ \t]*[@＠][ \t]*[a-z0-9-]+(?:[.．][a-z0-9-]+)+"""),
+        Regex("""(?<!\w)[+＋]\d{1,3}(?:[ .()-]*\d){7,14}(?!\d)""")
+    )
 
     /** 字段与值之间允许出现的分隔符（用于把值掩掉，便于展示与诊断）。 */
     private val SEPARATORS = charArrayOf(
@@ -109,7 +126,10 @@ object IntentTextSanitizer {
      *
      * @param maskMixedCodes 是否把字母数字混合短码也掩掉（默认是；关掉仅供诊断）
      */
-    fun sanitizeLine(raw: String, maskMixedCodes: Boolean = true): SanitizedLine {
+    fun sanitizeLine(raw: String, maskMixedCodes: Boolean = true): SanitizedLine =
+        sanitizeLine(raw, maskMixedCodes, detailed = false)
+
+    private fun sanitizeLine(raw: String, maskMixedCodes: Boolean, detailed: Boolean): SanitizedLine {
         val original = raw.trim()
         if (original.isEmpty()) return SanitizedLine("", false, false)
 
@@ -139,7 +159,8 @@ object IntentTextSanitizer {
         // ---------- 2. 非字段类形态：按区间掩码 ----------
         val spans = mutableListOf<IntRange>()
         var maskedAny = false
-        MASK_RULES.forEach { rule ->
+        val rules = if (detailed) MASK_RULES + DETAILED_MASK_RULES else MASK_RULES
+        rules.forEach { rule ->
             if (!maskMixedCodes && rule.pattern.contains("[A-Za-z0-9_-]{6,14}")) return@forEach
             for (match in rule.findAll(original)) {
                 val slice = original.substring(match.range.first, match.range.last + 1)
@@ -236,6 +257,31 @@ object IntentTextSanitizer {
         lines: List<String>,
         maxLines: Int = 12,
         maxCharsPerLine: Int = 40
+    ): SanitizedSnippet = sanitizeForAssistant(lines, maxLines, maxCharsPerLine, detailed = false)
+
+    /** 保留每一条可发送的脱敏文字。超出整图上限时走本地结果。 */
+    fun sanitizeForDetailedAssistant(lines: List<String>): SanitizedSnippet =
+        if (lines.zipWithNext().any { (left, right) ->
+                val joined = left.trimEnd() + right.trimStart()
+                val spaced = left.trimEnd() + " " + right.trimStart()
+                SECRET_KEY_REGEX.containsMatchIn(joined) || DETAILED_SECRET_KEY_REGEX.containsMatchIn(joined) ||
+                    DETAILED_SECRET_KEY_REGEX.containsMatchIn(spaced)
+            }) SanitizedSnippet(emptyList(), 0, lines.size, true, containsSecretField = true, detailed = true)
+        else sanitizeForAssistant(lines, Int.MAX_VALUE, Int.MAX_VALUE, detailed = true)
+
+    /** The journal also contains older requests without a payload mode. Retrying sends a short,
+     * conservatively scrubbed excerpt and never downgrades the privacy checks of detailed mode. */
+    fun sanitizeForRetry(lines: List<String>): SanitizedSnippet {
+        val scrubbed = sanitizeForDetailedAssistant(lines)
+        return if (!scrubbed.sendable) scrubbed
+        else scrubbed.copy(lines = scrubbed.lines.take(12).map { it.take(40) }, detailed = false)
+    }
+
+    private fun sanitizeForAssistant(
+        lines: List<String>,
+        maxLines: Int,
+        maxCharsPerLine: Int,
+        detailed: Boolean
     ): SanitizedSnippet {
         // 先整体扫一遍：任何一行命中敏感字段，这张截图就整张不进辅助。
         //
@@ -244,7 +290,8 @@ object IntentTextSanitizer {
         // 逐行扣留无法证明其余行与该秘密无关，所以直接放弃整张——
         // 这张图走本地 OCR + 规则结果，其余截图仍可按批辅助。
         val containsSecret = lines.any { raw ->
-            raw.isNotBlank() && SECRET_KEY_REGEX.containsMatchIn(raw.trim())
+            SECRET_KEY_REGEX.containsMatchIn(raw) ||
+                (detailed && DETAILED_SECRET_KEY_REGEX.containsMatchIn(raw))
         }
         if (containsSecret) {
             return SanitizedSnippet(
@@ -252,21 +299,37 @@ object IntentTextSanitizer {
                 maskedLineCount = 0,
                 droppedLineCount = lines.count { it.isNotBlank() },
                 hadUndecidableLines = true,
-                containsSecretField = true
+                containsSecretField = true,
+                detailed = detailed
             )
         }
 
         var maskedCount = 0
         var dropped = 0
+        var utf8Bytes = 0
         val kept = mutableListOf<String>()
 
         for (raw in lines) {
             if (raw.isBlank()) continue
             if (kept.size >= maxLines) { dropped++; continue }
-            val line = sanitizeLine(raw)
+            val line = sanitizeLine(raw, maskMixedCodes = true, detailed = detailed)
             if (line.undecidable) { dropped++; continue }
             if (line.text.isBlank()) { dropped++; continue }
             if (line.masked) maskedCount++
+            if (detailed) {
+                val separatorBytes = if (kept.isEmpty()) 0 else 1
+                val lineBytes = line.text.toByteArray(Charsets.UTF_8).size
+                if (lineBytes > MAX_DETAILED_INPUT_BYTES - utf8Bytes - separatorBytes) {
+                    return SanitizedSnippet(
+                        lines = emptyList(),
+                        maskedLineCount = 0,
+                        droppedLineCount = lines.count { it.isNotBlank() },
+                        hadUndecidableLines = true,
+                        detailed = true
+                    )
+                }
+                utf8Bytes += lineBytes + separatorBytes
+            }
             kept += line.text.take(maxCharsPerLine)
         }
         return SanitizedSnippet(
@@ -274,7 +337,7 @@ object IntentTextSanitizer {
             maskedLineCount = maskedCount,
             droppedLineCount = dropped,
             hadUndecidableLines = dropped > 0,
-            containsSecretField = false
+            detailed = detailed
         )
     }
 

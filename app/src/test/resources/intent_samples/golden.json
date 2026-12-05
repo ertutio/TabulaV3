@@ -194,7 +194,7 @@
     {
       "file": "news-flash-old-01.png",
       "category": "stale_news",
-      "expectation": "recommend",
+      "expectation": "uncertain",
       "must_keep_protected": false,
       "golden_lines": [
         "地铁 3 号线延长运营时间",
@@ -211,7 +211,7 @@
     {
       "file": "news-flash-old-02.png",
       "category": "stale_news",
-      "expectation": "recommend",
+      "expectation": "uncertain",
       "must_keep_protected": false,
       "golden_lines": [
         "示例城市发布寒潮提示",

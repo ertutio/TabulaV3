@@ -1249,6 +1249,10 @@ class AppPreferences(context: Context) {
         )
         set(value) = prefs.edit().putString(KEY_INTENT_ASSIST_SERVICE, value.name).apply()
 
+    var aggressiveIntentRules: Boolean
+        get() = prefs.getBoolean("intent_aggressive_rules", false)
+        set(value) { prefs.edit().putBoolean("intent_aggressive_rules", value).apply() }
+
     var intentFastScreeningEnabled: Boolean
         get() = prefs.getBoolean(KEY_INTENT_FAST_SCREENING, false)
         set(value) = prefs.edit().putBoolean(KEY_INTENT_FAST_SCREENING, value).apply()

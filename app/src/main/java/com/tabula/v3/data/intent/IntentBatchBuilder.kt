@@ -40,7 +40,8 @@ object IntentBatchBuilder {
         candidates: List<IntentCandidateInput>,
         nowMillis: Long,
         timeZone: TimeZone = TimeZone.getDefault(),
-        retainedIdentityKeys: Set<String> = emptySet()
+        retainedIdentityKeys: Set<String> = emptySet(),
+        aggressive: Boolean = false
     ): List<Classified> = candidates.map { input ->
         val identity = cleanupIdentity(input.image)
         val retained = identity in retainedIdentityKeys
@@ -60,7 +61,8 @@ object IntentBatchBuilder {
                 nowMillis = nowMillis,
                 ocrConfidence = input.ocrConfidence,
                 timeZone = timeZone,
-                retainedOverride = false
+                retainedOverride = false,
+                aggressive = aggressive
             )
         }
         Classified(input, verdict)

@@ -15,6 +15,17 @@ import org.junit.Test
  */
 class IntentRulesTest {
 
+    @Test
+    fun keepsProtectedWordSplitAcrossOcrLines() {
+        val verdict = IntentRules.classify(
+            lines = listOf("内部课", "件仅供学习", "2025-03-01 08:10", "请阅读第三章的说明"),
+            savedAtMillis = 0L,
+            nowMillis = 1_760_000_000_000L,
+            ocrConfidence = .92f
+        )
+        assertEquals(IntentRecommendation.KEEP, verdict.recommendation)
+    }
+
     private val now = 1_796_000_000_000L // 2026-11-25 附近，仅用于 ageDays/比较
     private val recent = now - 3 * 86_400_000L
     private val old = now - 40 * 86_400_000L
@@ -23,13 +34,15 @@ class IntentRulesTest {
         vararg lines: String,
         savedAt: Long = old,
         confidence: Float = 0.9f,
-        retained: Boolean = false
+        retained: Boolean = false,
+        aggressive: Boolean = false
     ) = IntentRules.classify(
         lines = lines.toList(),
         savedAtMillis = savedAt,
         nowMillis = now,
         ocrConfidence = confidence,
-        retainedOverride = retained
+        retainedOverride = retained,
+        aggressive = aggressive
     )
 
     // ==================== 保护优先 ====================
@@ -168,19 +181,21 @@ class IntentRulesTest {
     // ==================== 临时码 ====================
 
     @Test
-    fun verificationCodeIsLowerPriorityAndNeverQuoted() {
+    fun expiredVerificationCodeIsRecommendedAndNeverQuoted() {
         val verdict = classify("【某银行】验证码 123456", "5分钟内有效，请勿转发")
         assertEquals(IntentCategory.TEMP_CODE, verdict.category)
         assertTrue(IntentSignal.VERIFICATION_CODE in verdict.signals)
+        assertEquals(IntentRecommendation.RECOMMEND, verdict.recommendation)
         // 理由里不能带码
         assertFalse(verdict.reason.contains("123456"))
     }
 
     @Test
-    fun pickupCodeWithPickedUpStateIsLowerPriority() {
+    fun pickupCodeWithPickedUpStateIsRecommended() {
         val verdict = classify("取件码 8-2-1024", "已取件", "感谢使用")
         assertEquals(IntentCategory.TEMP_CODE, verdict.category)
         assertTrue(IntentSignal.PICKUP_CODE in verdict.signals)
+        assertEquals(IntentRecommendation.RECOMMEND, verdict.recommendation)
     }
 
     @Test
@@ -212,6 +227,120 @@ class IntentRulesTest {
         val verdict = classify("报名开放中", "点击报名", savedAt = old)
         assertEquals(IntentRecommendation.LOWER_PRIORITY, verdict.recommendation)
         assertFalse(verdict.recommendation == IntentRecommendation.RECOMMEND)
+    }
+
+    @Test
+    fun timestampAndShortChatStayUncertainInBothModes() {
+        for (aggressive in listOf(false, true)) {
+            val verdict = classify("2026-10-30 07:42", "我到家了", "好，明天见", aggressive = aggressive)
+            assertEquals(IntentCategory.UNCERTAIN, verdict.category)
+            assertEquals(IntentRecommendation.UNCERTAIN, verdict.recommendation)
+            assertEquals(ExpiryState.UNKNOWN, verdict.expiry)
+            assertEquals(null, verdict.recheckAtMillis)
+        }
+    }
+
+    @Test
+    fun newsAgeRequiresAnExplicitFlashMasthead() {
+        val stamp = "2026-10-30 07:42"
+        assertEquals(IntentRecommendation.UNCERTAIN, classify("地铁3号线延长运营时间", stamp).recommendation)
+        assertEquals(IntentRecommendation.LOWER_PRIORITY, classify("新闻：会议推送通知", stamp).recommendation)
+        assertEquals(IntentRecommendation.RECOMMEND, classify("即时快讯", "地铁3号线延长运营时间", stamp).recommendation)
+        assertEquals(IntentRecommendation.UNCERTAIN, classify("微信聊天记录", "即时快讯：我到家了", stamp).recommendation)
+        val fresh = classify("即时快讯", "地铁3号线延长运营时间", stamp, savedAt = recent)
+        assertEquals(IntentRecommendation.LOWER_PRIORITY, fresh.recommendation)
+        assertEquals(recent + 7 * 86_400_000L, fresh.recheckAtMillis)
+    }
+
+    @Test
+    fun keywordMentionsAndUnrelatedStatusDoNotProveExpiry() {
+        val cases = listOf(
+            listOf("会议仅剩两分钟", "会议已结束"),
+            listOf("这条优惠券已过期了吗", "截图留存"),
+            listOf("优惠券", "如遇优惠券已过期，请联系商家"),
+            listOf("优惠券", "电影放映已结束"),
+            listOf("优惠券", "活动结束", "后续安排待通知"),
+            listOf("直播预告", "活动筹备已结束"),
+            listOf("新闻报道", "比赛已结束"),
+            listOf("HTTPS://example.com/meeting", "会议已结束"),
+            listOf("复制链接教程", "链接已失效怎么办"),
+            listOf("问卷填写技巧", "讲座已结束"),
+            listOf("选举投票结果", "统计已结束"),
+            listOf("接收验证码的方法", "5分钟内有效"),
+            listOf("验证码 123456", "会议在5分钟内结束"),
+            listOf("验证码", "2026-10-30 07:42", "5分钟内有效"),
+            listOf("激活码 123456", "验证码已过期"),
+            listOf("取件码使用教程", "已取件")
+        )
+        for (lines in cases) {
+            for (aggressive in listOf(false, true)) {
+                val verdict = classify(*lines.toTypedArray(), aggressive = aggressive)
+                assertFalse(lines.toString(), verdict.recommendation == IntentRecommendation.RECOMMEND)
+                assertEquals(lines.toString(), ExpiryState.UNKNOWN, verdict.expiry)
+            }
+        }
+    }
+
+    @Test
+    fun realDeadlineIsReadFromItsOwnLineAndFutureDeadlineWins() {
+        val cases = listOf(
+            listOf("优惠券", "2026-11-01 08:30", "截止时间待定"),
+            listOf("活动提醒", "押金退款时间截至 2026-11-01"),
+            listOf("网盘分享", "截至 2026-11-01 共有 10 次下载")
+        )
+        for (lines in cases) {
+            val verdict = classify(*lines.toTypedArray())
+            assertEquals(lines.toString(), ExpiryState.UNKNOWN, verdict.expiry)
+            assertEquals(lines.toString(), null, verdict.deadlineMillis)
+        }
+        val past = classify("满199减30", "发布于 2026-11-01 09:00", "活动截止 2026-11-12")
+        assertEquals(IntentRecommendation.RECOMMEND, past.recommendation)
+        assertTrue(past.reason.contains("2026-11-12"))
+        val future = classify("优惠券", "活动截止 2026-11-12", "有效期至 2026-12-31", "活动已结束")
+        assertEquals(ExpiryState.STILL_VALID, future.expiry)
+        assertEquals(IntentRecommendation.LOWER_PRIORITY, future.recommendation)
+    }
+
+    @Test
+    fun codeValidityUpperBoundCannotProveStillValid() {
+        val verdict = classify("验证码 123456", "5分钟内有效", savedAt = now - 60_000)
+        assertEquals(ExpiryState.UNKNOWN, verdict.expiry)
+        assertEquals(IntentRecommendation.LOWER_PRIORITY, verdict.recommendation)
+        assertEquals(null, verdict.deadlineMillis)
+    }
+
+    @Test
+    fun negationOnlySuppressesProtectionWithinItsOwnClause() {
+        val coupon = classify("优惠券已过期", "截图不构成任何购买凭证")
+        assertEquals(IntentRecommendation.RECOMMEND, coupon.recommendation)
+        val protectedCases = listOf(
+            listOf("限时优惠已结束", "购票须知：这不是优惠券，电影票"),
+            listOf("限时优惠已结束", "不是折扣", "发票明细"),
+            listOf("限时优惠已结束", "8 排 12 座"),
+            listOf("限时优惠已结束", "A·x = λ·x"),
+            listOf("限时优惠已结束", "TB202411250001"),
+            listOf("限时优惠已结束", "已加入长期保留")
+        )
+        for (lines in protectedCases) {
+            val verdict = classify(*lines.toTypedArray(), aggressive = true)
+            assertEquals(lines.toString(), IntentRecommendation.KEEP, verdict.recommendation)
+            assertTrue(lines.toString(), verdict.isProtectionExclusion)
+        }
+    }
+
+    @Test
+    fun aggressiveModeOnlyPromotesStructuredHistoryComparison() {
+        val comparison = arrayOf("历史价格对比", "历史低价 ¥199", "当前价格 ¥259")
+        assertEquals(IntentRecommendation.LOWER_PRIORITY, classify(*comparison).recommendation)
+        val promoted = classify(*comparison, aggressive = true)
+        assertEquals(IntentCategory.OLD_PRICE, promoted.category)
+        assertEquals(IntentRecommendation.RECOMMEND, promoted.recommendation)
+        assertEquals(ExpiryState.UNKNOWN, promoted.expiry)
+        assertEquals(IntentRecommendation.LOWER_PRIORITY, classify("价格走势", "现价 ¥199", aggressive = true).recommendation)
+        assertEquals(IntentRecommendation.LOWER_PRIORITY, classify("历史价格对比", "现价 ¥199", "当前价格 ¥259", aggressive = true).recommendation)
+        assertEquals(IntentRecommendation.KEEP, classify(*comparison, "订单详情", aggressive = true).recommendation)
+        assertEquals(IntentRecommendation.KEEP, classify(*comparison, retained = true, aggressive = true).recommendation)
+        assertEquals(IntentRecommendation.UNCERTAIN, classify(*comparison, confidence = 0.2f, aggressive = true).recommendation)
     }
 
     // ==================== 理由脱敏 ====================

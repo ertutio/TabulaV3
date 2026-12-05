@@ -827,6 +827,8 @@ private fun TabulaApp(
     // **只保留这一份状态**：界面与投递逻辑都读它。多存一份布尔量会在重建批次时
     // 出现「状态机已吊销、副本仍是 true」的窗口（第 3 轮页面测试抓到过）。
     val intentAssistAuth = remember { IntentAssistAuthorization() }
+    var detailedReviewProvider by remember { mutableStateOf<IntentAssistService?>(null) }
+    var aggressiveRules by remember { mutableStateOf(preferences.aggressiveIntentRules) }
     // 仅用于触发重组：状态机内部是普通字段，Compose 不会自动观察到它的变化。
     var intentAssistRevision by remember { mutableIntStateOf(0) }
     var showIntentAssistKeyDialog by remember { mutableStateOf(false) }
@@ -1301,6 +1303,7 @@ private fun TabulaApp(
     }
 
     fun beginIntentAssistBatch() {
+        detailedReviewProvider = null
         intentAssistAuth.onRebuild()
         if (preferences.hasPersistentIntentAssistPermission(intentAssistService) &&
             intentAssistKeyStores.getValue(intentAssistService).hasKey()
@@ -1344,6 +1347,7 @@ private fun TabulaApp(
     }
 
     fun invalidateIntentBatch() {
+        detailedReviewProvider = null
         cancelIntentAnalysis()
         intentScan = null
         // 离开页面 = 这次授权结束
@@ -1379,15 +1383,17 @@ private fun TabulaApp(
         val checked = localIntentChecks.values.toList()
         val cursor = intentCardKey
         val engineId = IntentTesseractFactory.get(context).engineId
+        val aggressiveAtCheckpoint = aggressiveRules
         scope.launch(NonCancellable, start = CoroutineStart.UNDISPATCHED) {
             intentReviewPersistence.withLock {
-                intentReviewSession.save(sources, checked, selected, cursor, engineId)
+                intentReviewSession.save(sources, checked, selected, cursor, engineId, aggressive = aggressiveAtCheckpoint)
             }
         }
     }
 
     val checkpointBeforeBackground by rememberUpdatedState {
         if (currentScreen == AppScreen.INTENT_BATCH) persistIntentReview()
+        detailedReviewProvider = null
         intentBatchJob?.cancel()
     }
     DisposableEffect(activityLifecycle) {
@@ -1514,12 +1520,14 @@ private fun TabulaApp(
         val assistService = intentAssistService
         val assistKeyStore = intentAssistKeyStores.getValue(assistService)
         val reviewProvider = assistService.reviewCachePrefix()
+        val detailed = detailedReviewProvider == assistService
+        val aggressive = aggressiveRules
         val changedMedia = changedIntentMediaKeys
 
         // 文字辅助：默认关闭；只有用户在本批次主动打开且 Key 存在时才创建，
         // 并且创建即绑定当前代际，换批/关开关时作废。
         // 读状态机（`effective`），而不是任何界面副本
-        val allowAssist = intentAssistAuth.effective && assistKeyStore.hasKey()
+        val allowAssist = (intentAssistAuth.effective || detailed || retryInterruptedReview) && assistKeyStore.hasKey()
         val assistant = if (allowAssist) {
             assistService.createAssistant(context, intentBatchGeneration)
         } else null
@@ -1654,6 +1662,8 @@ private fun TabulaApp(
                             publishAfterOcrAttempts = INTENT_FIRST_PUBLICATION_OCR_ATTEMPTS.takeIf { earlyPublication && segmentStart.checked.isEmpty() },
                             publishLocalBeforeAssist = INTENT_FIRST_PUBLICATION_OCR_ATTEMPTS.takeIf { allowAssist },
                             retryInterruptedReview = retryInterruptedReview,
+                            detailedReview = detailed,
+                            aggressive = aggressive,
                             reviewSession = intentReviewSession,
                             reviewSource = reviewSource,
                             changedMediaKeys = changedMedia,
@@ -1731,6 +1741,34 @@ private fun TabulaApp(
                     if (!analysis.engineAvailable) return@launch
                 } while (scanAll && scan.processedCount < scan.images.size &&
                     intentBatchGeneration.get() == generationAtStart && intentMediaReady())
+                if (reviewSource != null && scan.processedCount == scan.images.size) {
+                    val uncertainImages = localIntentChecks.values.filter {
+                        it.verdict.recommendation == com.tabula.v3.data.intent.IntentRecommendation.UNCERTAIN
+                    }.map { it.image }
+                    val reviews = intentReviewSession.readReviews(
+                        reviewSource, uncertainImages, IntentTesseractFactory.get(context).engineId,
+                        reviewProvider, scan.nowMillis
+                    )
+                    if (intentBatchGeneration.get() == generationAtStart && intentMediaReady()) {
+                        recoveredReviewCounts = recoveredReviewCounts + (reviewProvider to
+                            IntentReviewSessionStore.ReviewCounts(
+                                completed = reviews.values.count { it.verdict != null },
+                                unfinished = reviews.values.count { it.interrupted }
+                            ))
+                        if (!allowAssist) {
+                            recoveredIntentVerdicts = reviews.mapNotNull { (key, review) ->
+                                review.verdict?.let { key to it }
+                            }.toMap()
+                            val visible = applyRecoveredIntentReviews(scan.checked, recoveredIntentVerdicts)
+                            val selectable = visible.filter { it.verdict.recommendation.isCleanable }
+                                .mapTo(mutableSetOf(), ::intentIdentityOf)
+                            intentBatchSelectedKeys = intentBatchSelectedKeys.intersect(selectable)
+                            intentScan = scan.copy(checked = visible)
+                            intentBatch = IntentBatchBuilder.assembleCandidates(visible, MAX_INTENT_BATCH)
+                            persistIntentReview()
+                        }
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1851,6 +1889,7 @@ private fun TabulaApp(
     }
 
     fun resumeLocalAfterChange(undoReceipt: Long? = null) {
+        detailedReviewProvider = null
         intentAssistAuth.onRebuild()
         intentAssistRevision++
         reanalyzeCurrentBatch(undoReceipt)
@@ -1877,6 +1916,7 @@ private fun TabulaApp(
      * 服务选择、当前批次授权以及各服务的长期授权分别管理。
      */
     fun selectIntentAssistService(service: IntentAssistService) {
+        if (service != intentAssistService) detailedReviewProvider = null
         val changed = IntentAssistServiceSwitch.revokeForServiceChange(
             current = intentAssistService,
             next = service,
@@ -1953,7 +1993,7 @@ private fun TabulaApp(
                 if (!intentReviewSession.activate(sources)) null
                 else intentReviewSession.restore(
                     sources, fresh, IntentTesseractFactory.get(context).engineId, now,
-                    activeProvider = intentAssistService.reviewCachePrefix()
+                    activeProvider = intentAssistService.reviewCachePrefix(), aggressive = aggressiveRules
                 )
             }
             if (intentBatchGeneration.get() != generation || !intentMediaReady() ||
@@ -2052,6 +2092,7 @@ private fun TabulaApp(
             intentMediaRefreshPending = true
             if (currentScreen == AppScreen.INTENT_BATCH) {
                 cancelIntentAnalysis()
+                detailedReviewProvider = null
                 intentAssistAuth.onRebuild()
                 intentAssistRevision++
                 intentBatchProgress = IntentBatchProgress.Preparing
@@ -3691,12 +3732,14 @@ private fun TabulaApp(
         val visibleKeys = intentBatch?.let { batch ->
             (batch.ordered + batch.uncertain).mapTo(mutableSetOf(), ::intentIdentityOf)
         }.orEmpty()
+        val restoredUnfinished = recoveredReviewCounts[intentAssistService.reviewCachePrefix()]?.unfinished ?: 0
         val publishedSelectionKeys = intentBatchSelectedKeys
         val reviewProgress = intentBatchProgress
         val waitingSelectedCount = when {
-            !intentAssistAuth.effective || reviewProgress == null || reviewProgress == IntentBatchProgress.Stopped -> 0
+            reviewProgress == null || reviewProgress == IntentBatchProgress.Stopped -> 0
             reviewProgress is IntentBatchProgress.ReviewingText ->
                 publishedSelectionKeys.count { it in reviewProgress.waitingIdentities }
+            !intentAssistAuth.effective && detailedReviewProvider != intentAssistService -> 0
             else -> intentScan?.checked.orEmpty().count {
                 it.verdict.recommendation == com.tabula.v3.data.intent.IntentRecommendation.UNCERTAIN &&
                     intentIdentityOf(it) in publishedSelectionKeys
@@ -3727,7 +3770,7 @@ private fun TabulaApp(
                     if (intentRecoveredCount > 0) add("已恢复 $intentRecoveredCount 张检查结果")
                     if (counts != null && intentReviewSummary == null) {
                         if (counts.completed > 0) add("${intentAssistService.displayName} 已复核 ${counts.completed} 张")
-                        if (counts.unfinished > 0) add("复核未完成 ${counts.unfinished} 张")
+                        if (counts.unfinished > 0) add("上次未完成 ${counts.unfinished} 张")
                     }
                 }.takeIf { it.isNotEmpty() }?.joinToString(" · ")
             } else null,
@@ -3783,6 +3826,7 @@ private fun TabulaApp(
                 ) return@IntentBatchContent
                 preferences.setPersistentIntentAssistPermission(provider, allowed)
                 if (allowed) intentAssistAuth.acknowledgeNotice()
+                detailedReviewProvider = null
                 intentAssistAuth.onUserToggle(allowed)
                 intentAssistRevision++
                 if (!allowed) cancelIntentAnalysis()
@@ -3803,6 +3847,7 @@ private fun TabulaApp(
             onToggleAssistForBatch = { enabled ->
                 if (intentBatchSaving || intentReviewSource == null || !intentMediaReady()) return@IntentBatchContent
                 // 用户自己的动作：授权随他设置，不当成换批
+                detailedReviewProvider = null
                 intentAssistAuth.onUserToggle(enabled)
                 intentAssistRevision++
                 if (enabled) {
@@ -4018,8 +4063,37 @@ private fun TabulaApp(
                     reanalyzeCurrentBatch()
                 }
             },
+            restoredUnfinishedReviews = restoredUnfinished,
+            aggressiveRules = aggressiveRules,
+            onAggressiveRulesChange = { enabled ->
+                if (!intentMediaReady() || intentReviewSource == null || intentBatchSaving ||
+                    intentBatchProgress != null || enabled == aggressiveRules
+                ) return@IntentBatchContent
+                aggressiveRules = enabled
+                preferences.aggressiveIntentRules = enabled
+                recoveredIntentVerdicts = emptyMap()
+                localIntentChecks.clear()
+                runIntentBatchAnalysis(revokeAssist = false, recheckSelections = true)
+            },
+            detailedReviewEnabled = detailedReviewProvider == intentAssistService,
+            onDetailedReviewChange = { provider, enabled ->
+                if (provider != intentAssistService || !intentMediaReady() || intentReviewSource == null ||
+                    intentBatchSaving || (enabled && !intentAssistKeyStores.getValue(provider).hasKey())
+                ) return@IntentBatchContent
+                detailedReviewProvider = provider.takeIf { enabled }
+                if (!enabled) {
+                    intentAssistAuth.onUserToggle(false)
+                    cancelIntentAnalysis()
+                }
+                intentAssistRevision++
+                reanalyzeCurrentBatch()
+            },
             onRetryTextReview = {
-                if (!intentBatchSaving) reanalyzeCurrentBatch(retryInterruptedReview = true)
+                if (intentBatchSaving || !intentMediaReady() || intentReviewSource == null ||
+                    !intentAssistKeyStores.getValue(intentAssistService).hasKey()
+                ) return@IntentBatchContent
+                detailedReviewProvider = null
+                reanalyzeCurrentBatch(retryInterruptedReview = true)
             },
             onStopAnalysis = {
                 if (!intentMediaReady() || intentBatchSaving) return@IntentBatchContent

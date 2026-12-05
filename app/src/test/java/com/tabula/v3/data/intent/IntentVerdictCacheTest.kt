@@ -725,13 +725,19 @@ class IntentVerdictCacheTest {
                     allowed.checkedCandidates.map { it.verdict.recommendation })
 
                 raw.clear()
-                val retried = analyzer.analyze(photos, 10, now, allowTextAssist = true,
-                    previouslyChecked = saved.checked, retryInterruptedReview = true,
+                val neverSent = photo(804L)
+                val neverSentCheck = IntentBatchAnalyzer(context, recognizer, cache, ocrCache = raw)
+                    .analyze(listOf(neverSent), 10, now).checkedCandidates.single()
+                val retried = analyzer.analyze(photos + neverSent, 10, now, allowTextAssist = true,
+                    previouslyChecked = saved.checked + neverSentCheck, retryInterruptedReview = true,
                     reviewSession = reopened, reviewSource = sourceKeys)
                 assertEquals(1, retried.ocrAttemptCount)
                 assertEquals(1, sends)
-                assertEquals(listOf(IntentRecommendation.KEEP, IntentRecommendation.KEEP, IntentRecommendation.UNCERTAIN),
-                    retried.checkedCandidates.map { it.verdict.recommendation })
+                assertEquals(listOf(
+                    IntentRecommendation.KEEP, IntentRecommendation.KEEP,
+                    IntentRecommendation.UNCERTAIN, IntentRecommendation.UNCERTAIN
+                ), retried.checkedCandidates.map { it.verdict.recommendation })
+                assertNull(reopened.readReview(sourceKeys, neverSent, recognizer.engineId, provider, now))
             } finally {
                 reopened.clear()
                 reopened.close()
