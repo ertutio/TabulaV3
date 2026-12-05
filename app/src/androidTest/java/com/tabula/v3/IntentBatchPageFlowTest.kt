@@ -2113,7 +2113,7 @@ class IntentBatchPageFlowTest {
             assertEquals("辅助结果须由一次请求产生", 1, calls.get())
             val name = images.keys.single { intentListThumbNodes(it).isNotEmpty() }
             assertTrue("辅助结果照片可勾选", tapIntentThumb(name, expectedSelected = 1))
-            // Clear verdicts so reauthorization must use raw OCR rather than a cached remote verdict.
+            // Remove the legacy cache to exercise reuse of the completed, durable provider review.
             cache.clear()
             backgroundAndResumeApp()
             waitForTextContaining("全部检查完成")
@@ -2129,9 +2129,9 @@ class IntentBatchPageFlowTest {
             assertTrue(tapByBounds("明白，本批次开启", timeout = 10000))
             waitForTextContaining("低优先级 · 文字辅助", timeout = 60000)
             assertTrue("复核期间及结束后仍保留原勾选", waitForSelectedCount(1))
-            assertEquals("重新授权只新增一次文字请求", 2, calls.get())
+            assertEquals("重新授权复用已经完成的同服务复核", 1, calls.get())
             assertEquals("重新授权不重做任何本地 OCR", 25, ocrCalls.get())
-            println("[intent-assist-resume] checked=25 ocrAfterReauthorize=0 transportBefore=1 transportAfter=2")
+            println("[intent-assist-resume] checked=25 ocrAfterReauthorize=0 transportBefore=1 transportAfter=1")
         } finally {
             com.tabula.v3.data.intent.DeepSeekTextAssist.overrideTransportForDebugTest(null)
             IntentTesseractFactory.override(null)
