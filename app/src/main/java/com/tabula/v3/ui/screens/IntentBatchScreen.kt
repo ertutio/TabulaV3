@@ -220,10 +220,7 @@ fun IntentBatchContent(
         it.verdict.recommendation == IntentRecommendation.RECOMMEND ||
             it.verdict.recommendation == IntentRecommendation.LOWER_PRIORITY
     }.sortedBy { it.verdict.recommendation != IntentRecommendation.RECOMMEND }
-    val priorityPending = priorityCandidates.any {
-        it.verdict.recommendation != IntentRecommendation.UNCERTAIN &&
-            intentIdentity(it) !in selectedIdentityKeys
-    }
+    val priorityPending = priorityCandidates.isNotEmpty()
     val eligibleKeys = cardCandidates.filterValues {
         !priorityPending || it.verdict.recommendation != IntentRecommendation.UNCERTAIN
     }.keys
