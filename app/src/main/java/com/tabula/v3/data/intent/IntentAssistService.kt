@@ -1,6 +1,7 @@
 package com.tabula.v3.data.intent
 
 import android.content.Context
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 文字辅助可选的**服务实现**（#95 之后新增的第二个可选服务：OpenCode Go）。
@@ -53,6 +54,26 @@ enum class IntentAssistService(
 
     /** 本服务独立的 Key 存储（同一服务的两次调用指向同一个文件）。 */
     fun keyStore(context: Context): IntentAssistKeyStore = IntentAssistKeyStore(context, this)
+
+    internal fun createAssistant(
+        context: Context,
+        generation: AtomicInteger,
+        transport: AssistTransport? = null
+    ): InvalidatableTextAssist {
+        val store = keyStore(context)
+        return when (this) {
+            DEEPSEEK -> if (transport == null) {
+                DeepSeekTextAssist(store, userEnabledForBatch = true, sharedGeneration = generation)
+            } else {
+                DeepSeekTextAssist(store, true, transport, sharedGeneration = generation)
+            }
+            OPENCODE_GO -> if (transport == null) {
+                OpenCodeGoTextAssist(store, userEnabledForBatch = true, sharedGeneration = generation)
+            } else {
+                OpenCodeGoTextAssist(store, true, transport, sharedGeneration = generation)
+            }
+        }
+    }
 
     companion object {
         /** 默认服务：保持 #95 的行为，不改变任何已有用户的现状。 */

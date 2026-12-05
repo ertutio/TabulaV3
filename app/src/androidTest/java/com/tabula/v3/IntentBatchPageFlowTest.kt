@@ -1997,8 +1997,16 @@ class IntentBatchPageFlowTest {
             backgroundAndResumeApp()
             waitForTextContaining("全部检查完成")
             assertEquals("第二次回前台不应再识别 A 或 B", 26, ocrCalls.get())
-            assertTrue("A 和 B 均须仍可勾选",
-                intentListThumbNodes(a).isNotEmpty() && intentListThumbNodes(b).isNotEmpty())
+            val visibilityDeadline = now() + 10000
+            while (now() < visibilityDeadline &&
+                (intentListThumbNodes(a).isEmpty() || intentListThumbNodes(b).isEmpty())
+            ) {
+                android.os.SystemClock.sleep(200)
+            }
+            val aVisible = intentListThumbNodes(a).isNotEmpty()
+            val bVisible = intentListThumbNodes(b).isNotEmpty()
+            assertTrue("A 和 B 均须仍可勾选，A=$aVisible B=$bVisible，屏幕：${screenTexts()}",
+                aVisible && bVisible)
             assertTrue("改写的 A 不得恢复勾选", waitForSelectedCount(1))
             assertTrue("改写后的 A 可以手动重新勾选", tapIntentThumb(a, expectedSelected = 2))
             assertTrue(tapIntentThumb(a, expectedSelected = 1))
@@ -2113,7 +2121,7 @@ class IntentBatchPageFlowTest {
             assertEquals("辅助结果须由一次请求产生", 1, calls.get())
             val name = images.keys.single { intentListThumbNodes(it).isNotEmpty() }
             assertTrue("辅助结果照片可勾选", tapIntentThumb(name, expectedSelected = 1))
-            // Clear verdicts so reauthorization must use raw OCR rather than a cached remote verdict.
+            // Remove the legacy cache to exercise reuse of the completed, durable provider review.
             cache.clear()
             backgroundAndResumeApp()
             waitForTextContaining("全部检查完成")
@@ -2129,9 +2137,9 @@ class IntentBatchPageFlowTest {
             assertTrue(tapByBounds("明白，本批次开启", timeout = 10000))
             waitForTextContaining("低优先级 · 文字辅助", timeout = 60000)
             assertTrue("复核期间及结束后仍保留原勾选", waitForSelectedCount(1))
-            assertEquals("重新授权只新增一次文字请求", 2, calls.get())
+            assertEquals("重新授权复用已经完成的同服务复核", 1, calls.get())
             assertEquals("重新授权不重做任何本地 OCR", 25, ocrCalls.get())
-            println("[intent-assist-resume] checked=25 ocrAfterReauthorize=0 transportBefore=1 transportAfter=2")
+            println("[intent-assist-resume] checked=25 ocrAfterReauthorize=0 transportBefore=1 transportAfter=1")
         } finally {
             com.tabula.v3.data.intent.DeepSeekTextAssist.overrideTransportForDebugTest(null)
             IntentTesseractFactory.override(null)

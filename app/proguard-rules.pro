@@ -23,3 +23,6 @@
     public static int d(...);
     public static int i(...);
 }
+
+# Optional ONNX Runtime Java bridge. JNI binds to the upstream classes by name.
+-keep class ai.onnxruntime.** { *; }

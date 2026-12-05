@@ -674,6 +674,203 @@ class IntentVerdictCacheTest {
         }
     }
 
+    @Test
+    fun reopenedSessionReusesCompletedReviewsAndRetriesOnlyInterruptedRequests() = runBlocking {
+        val photos = (801L..803L).map { photo(it) }
+        val sourceKeys = setOf("screenshots")
+        val provider = "assist-opencode-go"
+        val recognizer = TestRecognizer { OcrResult.Success(listOf("今天讨论界面布局"), 0.9f) }
+        IntentOcrCache(context).use { raw ->
+            val initial = IntentBatchAnalyzer(context, recognizer, cache, ocrCache = raw).analyze(photos, 10, now)
+            assertTrue(initial.checkedCandidates.all { it.verdict.recommendation == IntentRecommendation.UNCERTAIN })
+            val before = IntentReviewSessionStore(context)
+            before.clear()
+            assertTrue(before.activate(sourceKeys))
+            before.save(sourceKeys, initial.checkedCandidates, emptyMap(), null, recognizer.engineId)
+            val retained = initial.checkedCandidates.first().verdict.copy(
+                category = IntentCategory.PROTECTED,
+                recommendation = IntentRecommendation.KEEP,
+                assistantUsed = true
+            )
+            assertTrue(before.writeReview(sourceKeys, photos[0], recognizer.engineId, provider, retained) { true })
+            assertTrue(before.writeReview(sourceKeys, photos[1], recognizer.engineId, provider, null) { true })
+            assertTrue(before.writeReview(
+                sourceKeys, photos[2], recognizer.engineId, provider, retained.copy(recheckAtMillis = now)
+            ) { true })
+            before.close()
+
+            val reopened = IntentReviewSessionStore(context)
+            try {
+                val saved = requireNotNull(reopened.restore(sourceKeys, photos, recognizer.engineId, now))
+                var sends = 0
+                val remote = object : TextAssist {
+                    override val isEnabled = true
+                    override suspend fun classify(snippet: IntentTextSanitizer.SanitizedSnippet): AssistSuggestion {
+                        sends++
+                        return AssistSuggestion(IntentRecommendation.KEEP, "保护")
+                    }
+                }
+                val analyzer = IntentBatchAnalyzer(
+                    context, recognizer, cache, remote, assistCachePrefix = provider, ocrCache = raw
+                )
+                val off = analyzer.analyze(photos, 10, now, previouslyChecked = saved.checked,
+                    reviewSession = reopened, reviewSource = sourceKeys)
+                assertEquals(0, off.ocrAttemptCount)
+                assertEquals(0, sends)
+                val allowed = analyzer.analyze(photos, 10, now, allowTextAssist = true,
+                    previouslyChecked = saved.checked, reviewSession = reopened, reviewSource = sourceKeys)
+                assertEquals(0, allowed.ocrAttemptCount)
+                assertEquals(0, sends)
+                assertEquals(listOf(IntentRecommendation.KEEP, IntentRecommendation.UNCERTAIN, IntentRecommendation.UNCERTAIN),
+                    allowed.checkedCandidates.map { it.verdict.recommendation })
+
+                raw.clear()
+                val retried = analyzer.analyze(photos, 10, now, allowTextAssist = true,
+                    previouslyChecked = saved.checked, retryInterruptedReview = true,
+                    reviewSession = reopened, reviewSource = sourceKeys)
+                assertEquals(1, retried.ocrAttemptCount)
+                assertEquals(1, sends)
+                assertEquals(listOf(IntentRecommendation.KEEP, IntentRecommendation.KEEP, IntentRecommendation.UNCERTAIN),
+                    retried.checkedCandidates.map { it.verdict.recommendation })
+            } finally {
+                reopened.clear()
+                reopened.close()
+            }
+        }
+    }
+
+    @Test
+    fun changedSavedTimeBypassesLegacyVerdictAndDecodeFailureIsNotCheckpointed() = runBlocking {
+        val original = photo(901L)
+        val edited = original.copy(dateAdded = original.dateAdded + 86_400_000L)
+        val unreadable = photo(902L)
+        val recognizer = TestRecognizer { call ->
+            if (call == 1) OcrResult.Success(listOf("今天讨论界面布局"), 0.9f)
+            else OcrResult.Failed("transient")
+        }
+        cache.write(IntentBatchBuilder.cleanupIdentity(original), verdict, fingerprint(original), recognizer.engineId, "off")
+        val checked = mutableListOf<IntentCandidate>()
+        val result = IntentBatchAnalyzer(context, recognizer, cache).analyze(
+            listOf(edited, unreadable), 10, now,
+            changedMediaKeys = setOf(IntentBatchBuilder.cleanupIdentity(edited)),
+            onLocalChecked = { checked += it }
+        )
+        assertEquals(2, result.ocrAttemptCount)
+        assertEquals(listOf(edited), checked.map { it.image })
+        assertEquals(IntentRecommendation.UNCERTAIN, checked.single().verdict.recommendation)
+    }
+
+    @Test
+    fun fastScreeningDefersOnlyCacheMissesAndSupplementKeepsSelectedCandidates() = runBlocking {
+        val cached = photo(1501)
+        val deferred = photo(1502)
+        val longScreenshot = photo(1503).copy(height = 80)
+        val checked = photo(1504)
+        val retained = photo(1505)
+        val images = listOf(cached, deferred, longScreenshot, checked, retained)
+        val recognizer = TestRecognizer { expiredCoupon }
+        cache.write("external_primary|1501", verdict, fingerprint(cached), recognizer.engineId, "assist-off")
+        val analyzer = IntentBatchAnalyzer(context, recognizer, cache)
+        val screened = mutableListOf<Long>()
+        val first = analyzer.analyze(
+            images, 10, now, maxOcrAttempts = 1, retainedIdentityKeys = setOf("external_primary|1505"),
+            deferWithoutOcr = { image ->
+                screened += image.id
+                true
+            }
+        )
+        assertEquals(listOf(1502L), screened)
+        assertEquals(listOf(cached, longScreenshot), first.checkedCandidates.map { it.image })
+        assertEquals(setOf("external_primary|1502"), first.deferredImageKeys)
+        assertEquals(1, first.ocrAttemptCount)
+        val continued = analyzer.analyze(
+            images, 10, now, previouslyChecked = first.checkedCandidates,
+            previouslyDeferred = first.deferredImageKeys, retainedIdentityKeys = setOf("external_primary|1505"),
+            deferWithoutOcr = { false }
+        )
+        assertEquals(listOf(cached, longScreenshot, checked, retained), continued.checkedCandidates.map { it.image })
+        assertEquals(first.deferredImageKeys, continued.deferredImageKeys)
+        assertEquals(2, continued.ocrAttemptCount)
+        assertTrue(continued.checkedCandidates.last().verdict.recommendation == IntentRecommendation.KEEP)
+        val prefix = continued.checkedCandidates
+        val supplemental = analyzer.analyze(prefix.map { it.image } + deferred, 10, now, previouslyChecked = prefix)
+        assertEquals(1, supplemental.ocrAttemptCount)
+        assertTrue(supplemental.deferredImageKeys.isEmpty())
+        assertEquals(prefix, supplemental.checkedCandidates.dropLast(1))
+        assertEquals(deferred, supplemental.checkedCandidates.last().image)
+        assertEquals(4, recognizer.calls)
+    }
+
+    @Test
+    fun fastScreeningAndTextAssistShareABatchWithoutSendingDeferredOrProtectedPhotos() = runBlocking {
+        val first = photo(1511)
+        val unread = photo(1512)
+        val reviewable = photo(1513)
+        val protected = photo(1514)
+        val recognizer = TestRecognizer { index ->
+            when (index) {
+                1 -> expiredCoupon
+                2 -> OcrResult.Success(listOf("今天讨论界面布局"), 0.9f)
+                3 -> OcrResult.Success(listOf("我的订单", "已付款", "订单编号 2026110100000331"), 0.9f)
+                else -> OcrResult.Success(listOf("晚间直播讨论安排"), 0.9f)
+            }
+        }
+        val sent = mutableListOf<List<String>>()
+        val assistant = object : TextAssist {
+            override val isEnabled = true
+            override suspend fun classify(snippet: IntentTextSanitizer.SanitizedSnippet): AssistSuggestion {
+                sent += snippet.lines
+                return AssistSuggestion(IntentRecommendation.KEEP, "")
+            }
+        }
+        val localCache = IntentOcrCache(context)
+        try {
+            val analyzer = IntentBatchAnalyzer(context, recognizer, cache, assistant, ocrCache = localCache)
+            val screened = mutableListOf<Long>()
+            var publishedFirst = false
+            val scan = analyzer.analyze(
+                images = listOf(first, unread, reviewable, protected), batchLimit = 10, nowMillis = now,
+                allowTextAssist = true, publishLocalBeforeAssist = 1,
+                deferWithoutOcr = { image ->
+                    assertTrue("首张可选候选应早于任何预筛", publishedFirst)
+                    screened += image.id
+                    image == unread
+                },
+                onPartialResult = { partial, commit ->
+                    if (!publishedFirst) {
+                        assertEquals(listOf(first), partial.checkedCandidates.map { it.image })
+                        assertTrue(partial.checkedCandidates.single().verdict.recommendation.isCleanable)
+                    }
+                    commit { publishedFirst = true }
+                }
+            )
+            assertEquals(listOf(1512L, 1513L, 1514L), screened)
+            assertEquals(setOf("external_primary|1512"), scan.deferredImageKeys)
+            assertEquals(3, scan.ocrAttemptCount)
+            assertEquals(listOf(listOf("今天讨论界面布局")), sent)
+            assertEquals(IntentRecommendation.KEEP, scan.checkedCandidates.last().verdict.recommendation)
+
+            val resumed = analyzer.analyze(
+                images = listOf(first, unread, reviewable, protected), batchLimit = 10, nowMillis = now,
+                allowTextAssist = true, previouslyChecked = scan.checkedCandidates,
+                previouslyDeferred = scan.deferredImageKeys
+            )
+            assertEquals(0, resumed.ocrAttemptCount)
+            assertEquals(0, resumed.assistRequestCount)
+            assertEquals(scan.deferredImageKeys, resumed.deferredImageKeys)
+
+            val supplement = analyzer.analyze(
+                images = scan.checkedCandidates.map { it.image } + unread, batchLimit = 10, nowMillis = now,
+                allowTextAssist = true, previouslyChecked = scan.checkedCandidates
+            )
+            assertEquals(1, supplement.ocrAttemptCount)
+            assertTrue(supplement.deferredImageKeys.isEmpty())
+            assertEquals(listOf(listOf("今天讨论界面布局"), listOf("晚间直播讨论安排")), sent)
+        } finally {
+            localCache.close()
+        }
+    }
+
     private fun photo(id: Long, savedAtMillis: Long = now - 10L * 86_400_000L): ImageFile {
         val file = File(context.cacheDir, "intent-cache-$id.png")
         file.writeBytes(imageBytes)

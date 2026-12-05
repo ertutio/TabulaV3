@@ -29,11 +29,18 @@ import com.tabula.v3.ui.components.ViewerState
 import com.tabula.v3.ui.components.rememberGenieAnimationController
 
 internal data class IntentCardOrder(val keys: List<String> = emptyList(), val index: Int = 0) {
-    fun update(available: Set<String>, published: List<String>): IntentCardOrder {
-        val ordered = (keys.filter { it in available } + published).distinct()
+    fun update(
+        available: Set<String>,
+        published: List<String>,
+        preferred: List<String> = emptyList()
+    ): IntentCardOrder {
+        val seenAndCurrent = keys.take(index + 1).filter { it in available }
+        val ordered = (seenAndCurrent + preferred + keys.drop(index + 1).filter { it in available } + published)
+            .distinct()
         val current = keys.getOrNull(index)
         val retainedIndex = if (current == null) -1 else ordered.indexOf(current)
-        val nextIndex = if (retainedIndex >= 0) retainedIndex else index.coerceAtMost(ordered.lastIndex.coerceAtLeast(0))
+        val nextIndex = if (retainedIndex >= 0) retainedIndex
+            else seenAndCurrent.size.coerceAtMost(ordered.lastIndex.coerceAtLeast(0))
         return IntentCardOrder(ordered, nextIndex)
     }
 }

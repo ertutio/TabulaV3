@@ -1,3 +1,14 @@
+import java.io.InputStream
+import java.security.MessageDigest
+import java.util.jar.JarEntry
+import java.util.jar.JarInputStream
+import java.util.jar.JarOutputStream
+import java.util.zip.ZipFile
+import org.objectweb.asm.ClassReader
+import org.objectweb.asm.ClassVisitor
+import org.objectweb.asm.ClassWriter
+import org.objectweb.asm.MethodVisitor
+import org.objectweb.asm.Opcodes
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -42,9 +53,9 @@ android {
         applicationId = "com.tabula.v3"
         minSdk = 31
         targetSdk = 36
-        versionCode = 14
-        versionName = "4.0.7"
-        buildConfigField("String", "RELEASE_DATE", "\"2026.12.04\"")
+        versionCode = 15
+        versionName = "4.0.8"
+        buildConfigField("String", "RELEASE_DATE", "\"2026.12.05\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -129,7 +140,115 @@ android {
     }
 }
 
+
+// Use only the Java JNI bridge from this AAR. Its manifest and native libraries must never
+// be inputs to Android packaging. The same exact AAR is an optional runtime download.
+val fastScreeningOrtAar by configurations.creating {
+    isCanBeConsumed = false
+    isTransitive = false
+}
+
+val fastScreeningOrtBridge = layout.buildDirectory.file("generated/fastScreening/onnxruntime-bridge.jar")
+val prepareFastScreeningOrtBridge by tasks.registering(PrepareFastScreeningOrtBridge::class) {
+    runtimeAar.from(fastScreeningOrtAar)
+    licenseFile.set(layout.projectDirectory.file("src/main/java/com/tabula/v3/data/intent/fast/onnxruntime-license.txt"))
+    bridgeJar.set(fastScreeningOrtBridge)
+}
+
+abstract class PrepareFastScreeningOrtBridge : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val runtimeAar: ConfigurableFileCollection
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val licenseFile: RegularFileProperty
+
+    @get:OutputFile
+    abstract val bridgeJar: RegularFileProperty
+
+    @TaskAction
+    fun prepare() {
+        val aar = runtimeAar.singleFile
+        val sha256 = MessageDigest.getInstance("SHA-256")
+        aar.inputStream().use { input: InputStream ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val size = input.read(buffer)
+                if (size == -1) break
+                sha256.update(buffer, 0, size)
+            }
+        }
+        check(sha256.digest().joinToString("") { "%02x".format(it) } ==
+            "f351a0638696f54b35184290dbc001d66daae17281ad0b548d2c70347d53b8a9") {
+            "Unexpected ONNX Runtime Android AAR"
+        }
+
+        // ORT 1.28's Android loader ignores native-path properties. Redirect its one
+        // System.loadLibrary(String) call to the app's verified, absolute-path loader.
+        var adaptedCalls = 0
+        val output = bridgeJar.get().asFile
+        output.parentFile.mkdirs()
+        ZipFile(aar).use { archive ->
+            JarInputStream(archive.getInputStream(archive.getEntry("classes.jar"))).use { classes ->
+                JarOutputStream(output.outputStream()).use { bridge ->
+                    bridge.putNextEntry(JarEntry("META-INF/onnxruntime-license.txt").apply { time = 0 })
+                    licenseFile.get().asFile.inputStream().use { it.copyTo(bridge) }
+                    bridge.closeEntry()
+                    while (true) {
+                        val entry = classes.nextJarEntry ?: break
+                        if (entry.isDirectory) continue
+                        bridge.putNextEntry(JarEntry(entry.name).apply { time = 0 })
+                        if (entry.name == "ai/onnxruntime/OnnxRuntime.class") {
+                            val reader = ClassReader(classes.readBytes())
+                            val writer = ClassWriter(reader, 0)
+                            reader.accept(object : ClassVisitor(Opcodes.ASM9, writer) {
+                                override fun visitMethod(
+                                    access: Int,
+                                    name: String,
+                                    descriptor: String,
+                                    signature: String?,
+                                    exceptions: Array<out String>?
+                                ): MethodVisitor {
+                                    val method = super.visitMethod(access, name, descriptor, signature, exceptions)
+                                    if (name != "load" || descriptor != "(Ljava/lang/String;)V") return method
+                                    return object : MethodVisitor(Opcodes.ASM9, method) {
+                                        override fun visitMethodInsn(
+                                            opcode: Int,
+                                            owner: String,
+                                            name: String,
+                                            descriptor: String,
+                                            isInterface: Boolean
+                                        ) {
+                                            val useVerifiedLoader = opcode == Opcodes.INVOKESTATIC &&
+                                                owner == "java/lang/System" && name == "loadLibrary" &&
+                                                descriptor == "(Ljava/lang/String;)V"
+                                            // Only the first call is on the Android path.
+                                            val target = if (useVerifiedLoader && adaptedCalls == 0) {
+                                                adaptedCalls++
+                                                "com/tabula/v3/data/intent/fast/FastScreeningNativeLoader"
+                                            } else owner
+                                            super.visitMethodInsn(opcode, target, name, descriptor, isInterface)
+                                        }
+                                    }
+                                }
+                            }, 0)
+                            bridge.write(writer.toByteArray())
+                        } else {
+                            classes.copyTo(bridge)
+                        }
+                        bridge.closeEntry()
+                    }
+                }
+            }
+        }
+        check(adaptedCalls == 1) { "ONNX Runtime Android load entry point changed" }
+    }
+}
+
 dependencies {
+    add(fastScreeningOrtAar.name, "com.microsoft.onnxruntime:onnxruntime-android:1.28.0@aar")
+    implementation(files(fastScreeningOrtBridge).builtBy(prepareFastScreeningOrtBridge))
     // AndroidX Core
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
