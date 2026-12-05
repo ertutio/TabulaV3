@@ -1997,8 +1997,16 @@ class IntentBatchPageFlowTest {
             backgroundAndResumeApp()
             waitForTextContaining("全部检查完成")
             assertEquals("第二次回前台不应再识别 A 或 B", 26, ocrCalls.get())
-            assertTrue("A 和 B 均须仍可勾选",
-                intentListThumbNodes(a).isNotEmpty() && intentListThumbNodes(b).isNotEmpty())
+            val visibilityDeadline = now() + 10000
+            while (now() < visibilityDeadline &&
+                (intentListThumbNodes(a).isEmpty() || intentListThumbNodes(b).isEmpty())
+            ) {
+                android.os.SystemClock.sleep(200)
+            }
+            val aVisible = intentListThumbNodes(a).isNotEmpty()
+            val bVisible = intentListThumbNodes(b).isNotEmpty()
+            assertTrue("A 和 B 均须仍可勾选，A=$aVisible B=$bVisible，屏幕：${screenTexts()}",
+                aVisible && bVisible)
             assertTrue("改写的 A 不得恢复勾选", waitForSelectedCount(1))
             assertTrue("改写后的 A 可以手动重新勾选", tapIntentThumb(a, expectedSelected = 2))
             assertTrue(tapIntentThumb(a, expectedSelected = 1))

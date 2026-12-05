@@ -427,7 +427,6 @@ jobs:
             cat device-results/instrumentation-recovery-page.txt
             adb logcat -d -s System.out > device-results/stdout-recovery-page.txt
             grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-recovery-page.txt > device-results/summary-recovery-page.txt
-            grep -Fx 'OK (4 tests)' device-results/instrumentation-recovery-page.txt
             if [[ "${{ inputs.run_fast_screening }}" == true ]]; then
               native_exit=0
               timeout 300s adb shell am instrument -w -r -e class com.tabula.v3.FastTextScreeningDeviceTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-fast-screening.txt 2>&1 || native_exit=$?
@@ -436,6 +435,7 @@ jobs:
               test "$native_exit" -eq 0
               grep -Fx 'OK (1 test)' device-results/instrumentation-fast-screening.txt
             fi
+            grep -Fx 'OK (4 tests)' device-results/instrumentation-recovery-page.txt
       - name: Verify large-batch results
         if: ${{ always() && env.RUN_LARGE_BATCH == 'true' }}
         run: |
