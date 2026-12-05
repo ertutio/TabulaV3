@@ -102,7 +102,7 @@ class DeepSeekTextAssist(
             skipped.incrementAndGet()
             return EMPTY
         }
-        if (snippet.isEmpty) {
+        if (!snippet.sendable) {
             skipped.incrementAndGet()
             return EMPTY
         }
@@ -140,17 +140,17 @@ class DeepSeekTextAssist(
             lastFailure = "stale"
             return EMPTY.copy(stale = true)
         }
-        return parse(response)
+        return if (snippet.detailed) IntentAssistPrompt.parseDetailed(response) ?: EMPTY else parse(response)
     }
 
     /**
      * 请求体。**唯一**写入用户文字的地方，并且输入的 [snippet] 已经过
-     * [IntentTextSanitizer.sanitizeForAssistant]：掩码过、丢过不确定行、截断过长度。
+     * [IntentTextSanitizer] 脱敏，且符合所选模式的输入上限。
      */
     private fun buildPayload(snippet: IntentTextSanitizer.SanitizedSnippet): String {
         val joined = snippet.lines.joinToString("\n")
         // 手工拼 JSON：只有两个字段会被插入，且都做过转义，避免引入序列化库
-        val system = escape(SYSTEM_PROMPT)
+        val system = escape(if (snippet.detailed) IntentAssistPrompt.DETAILED_SYSTEM_PROMPT else SYSTEM_PROMPT)
         val user = escape(joined)
         return """{"model":"$model","temperature":0,"max_tokens":80,"messages":[""" +
             """{"role":"system","content":"$system"},""" +

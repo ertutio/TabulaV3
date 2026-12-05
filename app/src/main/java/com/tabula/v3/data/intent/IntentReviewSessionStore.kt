@@ -90,6 +90,7 @@ class IntentReviewSessionStore internal constructor(context: Context) {
         selections: Map<String, ImageFile>,
         cursor: String?,
         engineId: String,
+        aggressive: Boolean = false,
         isCurrent: () -> Boolean = { true }
     ) {
         onDisk(false) { db ->
@@ -117,7 +118,7 @@ class IntentReviewSessionStore internal constructor(context: Context) {
             db.update("session", ContentValues().apply {
                 put("cursor_key", cursor?.takeIf { it in savedKeys })
                 put("engine", engineId)
-                put("rules", IntentRules.RULES_VERSION)
+                put("rules", localRulesVersion(aggressive))
             }, null, null)
             isCurrent()
         }
@@ -135,14 +136,15 @@ class IntentReviewSessionStore internal constructor(context: Context) {
         images: List<ImageFile>,
         engineId: String,
         nowMillis: Long,
-        activeProvider: String? = null
+        activeProvider: String? = null,
+        aggressive: Boolean = false
     ): Saved? = onDisk(null) { db ->
         val session = db.rawQuery(
             "SELECT cursor_key, engine, rules FROM session WHERE source = ?",
             arrayOf(sourceFingerprint(sourceKeys))
         ).use { row ->
             if (!row.moveToFirst()) return@onDisk null
-            row.getString(0) to (row.getString(1) == engineId && row.getInt(2) == IntentRules.RULES_VERSION)
+            row.getString(0) to (row.getString(1) == engineId && row.getInt(2) == localRulesVersion(aggressive))
         }
         val accessible = accessibleImages(images)
         val checked = mutableListOf<IntentCandidate>()
@@ -260,7 +262,7 @@ class IntentReviewSessionStore internal constructor(context: Context) {
         db.insertWithOnConflict("review", null, imageValues(image).apply {
             put("provider", provider)
             put("engine", engineId)
-            put("rules", IntentRules.RULES_VERSION)
+            put("rules", REVIEW_POLICY_VERSION)
             put("verdict", verdict?.let(::encodeVerdict))
         }, SQLiteDatabase.CONFLICT_REPLACE) != -1L && isCurrent()
     } && isCurrent()
@@ -297,12 +299,18 @@ class IntentReviewSessionStore internal constructor(context: Context) {
     private fun accessibleImages(images: List<ImageFile>) =
         images.asSequence().filter { it.deletedAt == 0L }.associateBy(::cleanupIdentityKey)
 
+    // A local rule change still rechecks eligibility before any saved review is shown.
+    private val REVIEW_POLICY_VERSION = 1
+
+    private fun localRulesVersion(aggressive: Boolean) =
+        if (aggressive) -IntentRules.RULES_VERSION else IntentRules.RULES_VERSION
+
     private fun Cursor.matches(image: ImageFile) =
         getString(1) == mediaFingerprint(image) && getLong(2) == image.dateAdded
 
     private fun Cursor.review(image: ImageFile, engineId: String, nowMillis: Long): Review? {
         if (!matches(image)) return null
-        val verdict = if (getString(4) == engineId && getInt(5) == IntentRules.RULES_VERSION) {
+        val verdict = if (getString(4) == engineId && getInt(5) == REVIEW_POLICY_VERSION) {
             decodeVerdict(getString(6))?.takeIf { it.isFresh(nowMillis) }
         } else {
             null

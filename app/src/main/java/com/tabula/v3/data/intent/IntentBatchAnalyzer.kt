@@ -123,11 +123,13 @@ class IntentBatchAnalyzer(
         changedMediaKeys: Set<String> = emptySet(),
         previouslyDeferred: Set<String> = emptySet(),
         deferWithoutOcr: (suspend (ImageFile) -> Boolean)? = null,
+        aggressive: Boolean = false,
+        detailedReview: Boolean = false,
         onProgress: (suspend (IntentBatchProgress) -> Unit)? = null
     ): Analysis = withContext(Dispatchers.Default) {
         val startedAt = System.currentTimeMillis()
         val assistEnabled = allowTextAssist && textAssist?.isEnabled == true
-        val localTag = "$assistCachePrefix-off"
+        val localTag = if (aggressive) "$assistCachePrefix-off-aggressive" else "$assistCachePrefix-off"
         val assistedTag = "$assistCachePrefix-on"
         val pendingTag = "$assistCachePrefix-pending"
 
@@ -154,7 +156,8 @@ class IntentBatchAnalyzer(
             candidates = inputs.subList(fromIndex, inputs.size),
             nowMillis = nowMillis,
             timeZone = timeZone,
-            retainedIdentityKeys = retainedIdentityKeys
+            retainedIdentityKeys = retainedIdentityKeys,
+            aggressive = aggressive
         )
 
         fun result(
@@ -430,12 +433,14 @@ class IntentBatchAnalyzer(
                     failed++
                     return@forEachIndexed
                 }
+                if (retryInterruptedReview && !interrupted) return@forEachIndexed
                 val fromInput = classified.getOrNull(index - previouslyChecked.size)?.input?.ocrLines.orEmpty()
                 val lines = fromInput.ifEmpty {
                     var remembered = withContext(Dispatchers.IO) {
                         ocrCache?.read(recognizer.engineId, fingerprint)
                     }
-                    if (remembered == null && interrupted && retryInterruptedReview && reviewSession != null &&
+                    if (remembered == null && ((interrupted && retryInterruptedReview) || detailedReview) &&
+                        reviewSession != null &&
                         index < previouslyChecked.size && recognizer.isAvailable
                     ) {
                         val recognition = runCatching { recognizeOne(candidate.image, timings) }.getOrElse { error ->
@@ -456,7 +461,8 @@ class IntentBatchAnalyzer(
                                 )),
                                 nowMillis = nowMillis,
                                 timeZone = timeZone,
-                                retainedIdentityKeys = retainedIdentityKeys
+                                retainedIdentityKeys = retainedIdentityKeys,
+                                aggressive = aggressive
                             ).single().toCandidate()
                             reviewed[index] = refreshed
                             onLocalChecked?.invoke(refreshed)
@@ -468,7 +474,11 @@ class IntentBatchAnalyzer(
                     }
                     (remembered as? OcrResult.Success)?.lines.orEmpty()
                 }
-                val snippet = IntentTextSanitizer.sanitizeForAssistant(lines)
+                val snippet = when {
+                    detailedReview -> IntentTextSanitizer.sanitizeForDetailedAssistant(lines)
+                    retryInterruptedReview -> IntentTextSanitizer.sanitizeForRetry(lines)
+                    else -> IntentTextSanitizer.sanitizeForAssistant(lines)
+                }
                 if (snippet.sendable) {
                     pending[identity] = index to snippet
                 } else if (interrupted) {

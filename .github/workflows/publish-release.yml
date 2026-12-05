@@ -1,6 +1,16 @@
-name: Build signed stable candidate
+name: Build signed release candidate
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: Exact version name recorded in the selected source
+        type: string
+        required: true
+      version_code:
+        description: Exact Android version code recorded in the selected source
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -59,8 +69,10 @@ jobs:
           path: unsigned
       - name: Install signing tools
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0"'
-      - name: Sign verified stable package
+      - name: Sign verified release package
         env:
+          VERSION_NAME: ${{ inputs.version_name }}
+          VERSION_CODE: ${{ inputs.version_code }}
           TABULA_KEYSTORE_BASE64: ${{ secrets.TABULA_KEYSTORE_BASE64 }}
           TABULA_STORE_PASSWORD: ${{ secrets.TABULA_STORE_PASSWORD }}
           TABULA_KEY_ALIAS: ${{ secrets.TABULA_KEY_ALIAS }}
@@ -71,14 +83,16 @@ jobs:
           tools="$ANDROID_HOME/build-tools/35.0.0"
           apk=unsigned/app-release-unsigned.apk
           "$tools/aapt" dump badging "$apk" > badging.txt
-          grep -F "package: name='com.tabula.v3' versionCode='15' versionName='4.0.8'" badging.txt
+          [[ "$VERSION_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-preview)?$ ]]
+          [[ "$VERSION_CODE" =~ ^[1-9][0-9]*$ ]]
+          grep -F "package: name='com.tabula.v3' versionCode='$VERSION_CODE' versionName='$VERSION_NAME'" badging.txt
           if grep -q '^application-debuggable' badging.txt; then exit 1; fi
           keystore=$(mktemp "$RUNNER_TEMP/tabula.XXXXXX")
           trap 'rm -f "$keystore"' EXIT
           printf '%s' "$TABULA_KEYSTORE_BASE64" | base64 --decode > "$keystore"
           unset TABULA_KEYSTORE_BASE64
           mkdir signed
-          output=TabulaV3-4.0.8-code15-signed.apk
+          output="TabulaV3-$VERSION_NAME-code$VERSION_CODE-signed.apk"
           "$tools/apksigner" sign --ks "$keystore" --ks-key-alias "$TABULA_KEY_ALIAS" --ks-pass env:TABULA_STORE_PASSWORD --key-pass env:TABULA_KEY_PASSWORD --out "signed/$output" "$apk"
           cd signed
           "$tools/apksigner" verify --verbose --print-certs "$output" > signature.txt

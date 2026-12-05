@@ -15,7 +15,55 @@ import org.junit.Test
  */
 class IntentTextSanitizerTest {
 
+    @Test
+    fun explicitRetryStillMasksDetailedOnlyEmailAndBlocksSplitSecret() {
+        val retry = IntentTextSanitizer.sanitizeForRetry(listOf("阅读讨论材料时请联系 marina@campus.edu 获取说明"))
+        assertTrue(retry.sendable)
+        assertFalse(retry.detailed)
+        assertFalse(retry.lines.joinToString().contains("marina"))
+        val split = listOf("联系电", "话：13800138000", "这一页说明如何参与主题讨论")
+        assertFalse(IntentTextSanitizer.sanitizeForDetailedAssistant(split).sendable)
+        assertFalse(IntentTextSanitizer.sanitizeForRetry(split).sendable)
+        val splitEnglish = listOf("Your verification", "code: 4829", "Please review the next steps for joining the event")
+        assertFalse(IntentTextSanitizer.sanitizeForDetailedAssistant(splitEnglish).sendable)
+        assertFalse(IntentTextSanitizer.sanitizeForRetry(splitEnglish).sendable)
+    }
+
     private fun text(raw: String) = IntentTextSanitizer.sanitizeLine(raw).text
+
+    @Test
+    fun detailedModeMasksDirectIdentifiersAndKeepsOrdinaryText() {
+        val line = "联系 alice.smith＠example.com 或 ＋44 20 7946 0958，活动于 2026-12-05 结束"
+        val detailed = IntentTextSanitizer.sanitizeForDetailedAssistant(listOf(line))
+        assertTrue(detailed.detailed)
+        assertTrue(detailed.sendable)
+        assertEquals(listOf("联系 ＊＊＊ 或 ＊＊＊，活动于 2026-12-05 结束"), detailed.lines)
+        assertFalse(IntentTextSanitizer.sanitizeForAssistant(listOf(line)).detailed)
+    }
+
+    @Test
+    fun detailedModeHoldsEntireImageForSecretFieldsPastTheFirstTwelveLines() {
+        val prefix = List(20) { "活动说明" }
+        for (secret in listOf("验证码：", "收件人：", "Recovery code:")) {
+            val snippet = IntentTextSanitizer.sanitizeForDetailedAssistant(prefix + secret + "后续跨行值")
+            assertTrue(snippet.containsSecretField)
+            assertTrue(snippet.lines.isEmpty())
+            assertEquals(22, snippet.droppedLineCount)
+        }
+        assertTrue(IntentTextSanitizer.sanitizeForAssistant(prefix + "Recovery code:").sendable)
+    }
+
+    @Test
+    fun detailedModeCapsJoinedUtf8SizeWithoutSendingAPrefix() {
+        val prefix = List(16) { "中".repeat(300) }
+        val last = "中".repeat(656)
+        val atLimit = IntentTextSanitizer.sanitizeForDetailedAssistant(prefix + last)
+        assertEquals(prefix + last, atLimit.lines)
+        val overLimit = IntentTextSanitizer.sanitizeForDetailedAssistant(prefix + (last + "文"))
+        assertFalse(overLimit.sendable)
+        assertTrue(overLimit.lines.isEmpty())
+        assertEquals(17, overLimit.droppedLineCount)
+    }
 
     // ==================== 敏感字段的上下文优先 ====================
 

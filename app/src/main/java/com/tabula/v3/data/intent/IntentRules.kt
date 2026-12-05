@@ -24,7 +24,7 @@ import java.util.TimeZone
 object IntentRules {
 
     /** 规则版本：规则改动必须 +1，缓存据此失效（见 [IntentVerdictCache]）。 */
-    const val RULES_VERSION = 1
+    const val RULES_VERSION = 2
 
     /** 低于这个置信度按「读不清」处理，不进优先批次。 */
     const val MIN_OCR_CONFIDENCE = 0.45f
@@ -49,14 +49,14 @@ object IntentRules {
     private val PROTECTION_KEYWORDS: List<Pair<IntentSignal, List<String>>> = listOf(
         IntentSignal.ORDER to listOf(
             "订单详情", "订单号", "我的订单", "待收货", "待发货", "已签收", "退款",
-            "售后", "实付款", "实付", "支付成功", "交易成功", "购买须知", "已完成"
+            "售后", "实付款", "实付", "支付成功", "交易成功", "购买须知"
         ),
         IntentSignal.INVOICE to listOf(
             "发票", "开票", "电子发票", "报销", "凭证", "收据", "税号", "金额明细"
         ),
         IntentSignal.TICKET to listOf(
             "车票", "机票", "登机牌", "电影票", "演出票", "座位号", "检票", "乘车人",
-            "车厢", "取票号", "请勿删除", "入场码", "排 ", "座 "
+            "车厢", "取票号", "请勿删除", "入场码"
         ),
         IntentSignal.COURSEWARE to listOf(
             "课件", "讲义", "习题", "考点", "复习提纲", "读书笔记", "课程笔记"
@@ -122,31 +122,43 @@ object IntentRules {
         "价格", "原价", "现价", "到手价", "比价", "历史低价", "走势", "历史价格"
     )
 
-    /** 「已结束/已失效」的明确措辞。 */
-    private val EXPLICIT_END = listOf(
-        "已结束", "已过期", "已失效", "活动结束", "已截止", "已售罄", "已下架",
-        "已核销", "已取件", "已停止", "已关闭", "提取码已过期", "链接已失效"
+    // 类别词只决定“像什么”。推荐清理还需要状态行、截止行或独立的版面标记。
+    private val COUPON_MARKER = Regex("""优惠券|限时(?:优惠|秒杀|抢购)|满\d+减\d+|(?:立减|券后)\d+|[1-9](?:\.\d)?折""")
+    private val SHARE_MARKER = Regex("""网盘|提取码|文件中转|分享链接|链接已(?:过期|失效)""")
+    private val VERIFICATION_TOKEN = Regex("""(?:验证码|校验码|动态码)[:：]?[0-9]{4,8}(?!\d)""")
+    private val PICKUP_TOKEN = Regex("""取[件餐货]码[:：]?\d[\d-]{3,}(?![\d-])""")
+    private val INVITE_TOKEN = Regex("""(?:邀请码|临时码)[:：]?[a-zA-Z0-9-]{4,}""")
+    private val LIVE_MARKER = Regex("""^(?:直播预告|本场直播|回到直播间|直播已结束)""")
+    private val EVENT_MARKER = Regex("""抢票提醒|^活动提醒|(?:报名|预约|投票|问卷)(?:截止|提醒|已结束|已截止)|^群投票[:：]|^问卷[:：]|(?:\d{1,2}[:：]\d{2})开售$""")
+    private val FLASH_MASTHEAD = Regex("""(?:今日|最新|即时|财经|滚动|早间|晚间|新闻)?快讯(?:[:：].{2,48})?""")
+    private val CHAT_MARKER = Regex("""聊天记录|搜索聊天内容|与.{1,24}的聊天""")
+    private const val PRICE_VALUE = """[:：]?[¥￥]\d+(?:\.\d{1,2})?"""
+    private val HISTORICAL_PRICE = Regex("""(?:历史低价|历史价格|当时价格)$PRICE_VALUE""")
+    private val CURRENT_PRICE = Regex("""(?:当前价格|现价|到手价)$PRICE_VALUE""")
+    private val WHITESPACE = Regex("""\s+""")
+    private val CLAUSE_SEPARATOR = Regex("""[。！？!?；;，,]""")
+
+    private const val DATE_VALUE = """(?:20\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d{1,2}月\d{1,2}日)(?:\s*(?:[01]?\d|2[0-3])[:：][0-5]\d)?"""
+    private const val DEADLINE_LABEL = """(?:截止(?:时间)?|有效期(?:至|到)?|到期时间|结束时间)"""
+    private val DEADLINE_SUBJECT = mapOf(
+        IntentCategory.EXPIRED_COUPON to "活动|优惠券|优惠|秒杀",
+        IntentCategory.SHARE to "分享|链接|提取码|文件中转",
+        IntentCategory.TEMP_CODE to "验证码|校验码|动态码|取件码|取餐码|取货码|邀请码|临时码",
+        IntentCategory.EVENT_REMINDER to "报名|预约|活动|投票|问卷",
+        IntentCategory.STALE_NEWS to "直播|本场直播"
     )
-
-    /** 这些词出现在日期附近时，那个日期是**开始/发布时间**，不是截止时间。 */
-    private val START_TIME_HINTS = listOf("开售", "开播", "开始", "预告", "开抢", "开放报名", "发布", "更新于")
-
-    /**
-     * 只有日期附近出现这些词，才把日期当**截止时间**。
-     *
-     * 这条规则是「日期不确定就不要硬凑」的核心：截图里的时间戳绝大多数是
-     * 发布时间、拍摄时间、开售时间，把它们当截止时间会凭空造出「已过期」。
-     */
-    private val DEADLINE_CONTEXT = listOf("截止", "有效期", "到期", "结束", "过期", "失效", "截至", "至 ")
-
-    /** 即时快讯类：内容只在当天有用（属于路线图允许的「旧即时快讯」）。 */
-    private val EPHEMERAL_NEWS_HINTS = listOf("快讯", "即时", "推送", "紧急", "播报", "通知")
-
-    /** 只有这些类别受「已结束措辞」影响。 */
-    private val TIMED_CATEGORIES = setOf(
-        IntentCategory.EXPIRED_COUPON, IntentCategory.STALE_NEWS,
-        IntentCategory.SHARE, IntentCategory.TEMP_CODE, IntentCategory.EVENT_REMINDER
+    private val DEADLINE_LINES = DEADLINE_SUBJECT.mapValues { (_, subject) ->
+        Regex("""(?:(?:$subject)\s*)?$DEADLINE_LABEL\s*[:：]?\s*$DATE_VALUE|(?:$subject)\s*已?于\s*$DATE_VALUE\s*(?:结束|截止|失效|到期)""")
+    }
+    // 独立的系统状态行才作为证据。问句、将来时和叙述中的同一段字不命中。
+    private val ENDED_LINES = mapOf(
+        IntentCategory.EXPIRED_COUPON to Regex("""(?:(?:限时)?优惠券?|活动|秒杀)?已(?:结束|过期|失效|截止|核销)"""),
+        IntentCategory.SHARE to Regex("""(?:网盘分享|分享链接|分享|链接|提取码)已(?:过期|失效|关闭)"""),
+        IntentCategory.TEMP_CODE to Regex("""(?:(?:验证码|校验码|动态码|邀请码|临时码|取件码|取餐码|取货码)已(?:过期|失效)|已取件|已取餐)"""),
+        IntentCategory.EVENT_REMINDER to Regex("""(?:抢票|报名|预约|活动|投票|问卷)?已(?:结束|截止|停止|关闭|售罄)"""),
+        IntentCategory.STALE_NEWS to Regex("""(?:本场(?:直播)?|直播)已结束""")
     )
+    private val CODE_VALIDITY = Regex("""(?:有效期[:：]?\d{1,3}(?:分钟|小时|天)|\d{1,3}(?:分钟|小时|天)(?:内有效|后(?:过期|失效)))""")
 
     /**
      * 对一张图做判定。
@@ -156,6 +168,7 @@ object IntentRules {
      * @param nowMillis 当前时间，测试可注入
      * @param ocrConfidence 0~1；低于 [MIN_OCR_CONFIDENCE] 视为读不清
      * @param retainedOverride 调用方的长期保留标记，命中即保护
+     * @param aggressive 将有明确历史比价结构的低优先级项提前展示
      */
     fun classify(
         lines: List<String>,
@@ -163,10 +176,13 @@ object IntentRules {
         nowMillis: Long,
         ocrConfidence: Float,
         timeZone: TimeZone = TimeZone.getDefault(),
-        retainedOverride: Boolean = false
+        retainedOverride: Boolean = false,
+        aggressive: Boolean = false
     ): IntentVerdict {
         val text = lines.joinToString("\n")
-        val compact = text.replace(Regex("""\s+"""), "")
+        val compact = text.replace(WHITESPACE, "")
+        val evidenceLines = lines.map { it.replace(WHITESPACE, "").trimEnd('。', '！', '!') }
+        val protectionClauses = evidenceLines.flatMap { it.split(CLAUSE_SEPARATOR) }
         val matched = mutableSetOf<IntentSignal>()
 
         // ---------- 1. 保护优先 ----------
@@ -175,7 +191,17 @@ object IntentRules {
             return protectedVerdict("你已把这张设为长期保留", matched, ocrConfidence)
         }
         PROTECTION_KEYWORDS.forEach { (signal, words) ->
-            if (words.any { word -> protectedHit(compact, word) }) matched += signal
+            if (words.any { word ->
+                    protectionClauses.any { protectedHit(it, word) } ||
+                        evidenceLines.zipWithNext().any { (left, right) ->
+                            // Repair only a word split by OCR at a line break. Do not carry negation
+                            // from the previous line over to an unrelated word on the next line.
+                            (1 until word.length).any { split ->
+                                left.endsWith(word.substring(0, split)) &&
+                                    right.startsWith(word.substring(split)) && protectedHit(left + right, word)
+                            }
+                        }
+                }) matched += signal
         }
         PROTECTION_PATTERNS.forEach { (signal, regex) ->
             if (regex.containsMatchIn(text)) matched += signal
@@ -219,21 +245,30 @@ object IntentRules {
             if (OLD_PRICE_HINTS.any { compact.contains(it) }) category = IntentCategory.OLD_PRICE
         }
 
-        // 只有「时间戳 + 标题」两行的卡片：这是推送/快讯卡片，不是文章。
-        // 长文一定有正文行；把「只有时间戳和标题」认成旧即时快讯，
-        // 而不是把「任意带日期的新闻」都当过期。
-        if (category == IntentCategory.UNCERTAIN && looksLikeFeedCard(lines)) {
-            category = IntentCategory.STALE_NEWS
-        }
-
-        // 长文/资料/收藏型：认得出来，但不因日期旧就上榜（路线图第 8 项原文）。
-        if (category == IntentCategory.STALE_NEWS && EVERGREEN_HINTS.any { compact.contains(it) }) {
+        // 长文/资料/收藏型不因日期旧上榜。
+        if ((category == IntentCategory.STALE_NEWS && EVERGREEN_HINTS.any { compact.contains(it) }) ||
+            evidenceLines.any { it.startsWith("深度阅读") || it == "参考文献" }
+        ) {
             category = IntentCategory.EVERGREEN
+        } else if (evidenceLines.any { CHAT_MARKER.containsMatchIn(it) }) {
+            category = IntentCategory.UNCERTAIN
         }
 
         // ---------- 4. 过期 / 有效性 ----------
-        val endedWording = EXPLICIT_END.any { text.contains(it) }
-        if (endedWording) matched += IntentSignal.ENDED
+        val verification = evidenceLines.any { VERIFICATION_TOKEN.containsMatchIn(it) }
+        val pickup = evidenceLines.any { PICKUP_TOKEN.containsMatchIn(it) }
+        val specificEvidence = when (category) {
+            IntentCategory.EXPIRED_COUPON -> COUPON_MARKER.containsMatchIn(compact)
+            IntentCategory.STALE_NEWS -> evidenceLines.any { LIVE_MARKER.containsMatchIn(it) }
+            IntentCategory.SHARE -> SHARE_MARKER.containsMatchIn(compact)
+            IntentCategory.TEMP_CODE -> verification || pickup || evidenceLines.any { INVITE_TOKEN.containsMatchIn(it) }
+            IntentCategory.EVENT_REMINDER -> evidenceLines.any { EVENT_MARKER.containsMatchIn(it) }
+            else -> false
+        }
+        val endedWording = specificEvidence && evidenceLines.any {
+            ENDED_LINES[category]?.matches(it) == true &&
+                ((it != "已取件" && it != "已取餐") || pickup)
+        }
         if (text.contains("提取码")) matched += IntentSignal.EXTRACT_CODE
         if (text.contains("验证码")) matched += IntentSignal.VERIFICATION_CODE
         if (text.contains("取件码") || text.contains("取餐码")) matched += IntentSignal.PICKUP_CODE
@@ -250,22 +285,24 @@ object IntentRules {
         }
 
         val referenceYear = referenceYear(nowMillis, timeZone)
-        val absolute = IntentDateExtractor.findAbsoluteDate(text, referenceYear)
+        val deadlinePattern = DEADLINE_LINES[category]
+        val absolute = if (specificEvidence && deadlinePattern != null) {
+            // 只从有明确截止语义的同一行读日期，跳过其他发布时间和消息时间戳。
+            lines.asSequence()
+                .map { it.trim().trimEnd('。', '！', '!') }
+                .filter { deadlinePattern.matches(it) }
+                .mapNotNull { IntentDateExtractor.findAbsoluteDate(it, referenceYear) }
+                .maxByOrNull { IntentDateExtractor.toMillis(it, timeZone) }
+        } else {
+            null
+        }
         val relative = IntentDateExtractor.findRelativeDeadline(text)
+        val shortLived = relative != null && relativeSpanMillis(relative) <= SHORT_LIVED_WINDOW_MS
 
         var deadlineMillis: Long? = null
         var expiry = ExpiryState.UNKNOWN
         var dateNote: String? = null
-
-        // 日期到底是「截止时间」还是「开售/发布时间」：比谁离这个日期更近，
-        // 不能「只要附近有开抢就一律当开始时间」——那会把真正写过截止的活动漏掉。
-        val deadlineDistance = absolute?.let { nearestDistance(text, DEADLINE_CONTEXT, it.source) }
-        val startDistance = absolute?.let { nearestDistance(text, START_TIME_HINTS, it.source) }
-        val dateIsDeadline = absolute != null &&
-            deadlineDistance != null && deadlineDistance <= NEAR_WINDOW &&
-            (startDistance == null || deadlineDistance <= startDistance)
-
-        if (absolute != null && dateIsDeadline) {
+        if (absolute != null) {
             deadlineMillis = IntentDateExtractor.toMillis(absolute, timeZone)
             expiry = if (deadlineMillis <= nowMillis) ExpiryState.EXPIRED else ExpiryState.STILL_VALID
             matched += IntentSignal.EXPIRY_DATE
@@ -276,57 +313,37 @@ object IntentRules {
             }
         } else if (relative != null) {
             matched += IntentSignal.DEADLINE_RELATIVE
-            // 相对有效期缺可靠起算点 → 默认 UNKNOWN。
-            //
-            // 唯一的例外是**短期临时码**（图上有效期 ≤ 24 小时，验证码/一次性链接）：
-            // 这类文案由系统生成，起算点是短信/推送到达时刻，而**截图不可能早于它**。
-            // 于是「截图存入时间」是该起算点的**上界**，能推出
-            //   截止时间 ≤ 存入时间 + 有效期
-            // 一旦 now > 存入时间 + 有效期，就必然已过期——这是一条方向安全的推理
-            // （只用它证明「一定已过」，绝不用它证明「一定没过」）。
-            // 促销倒计时（「仅剩2天」）不走这条路：那是营销文案，不是硬性有效期。
-            val shortLivedWindow = relativeSpanMillis(relative) <= SHORT_LIVED_WINDOW_MS
-            val basis = if (category == IntentCategory.TEMP_CODE && shortLivedWindow &&
-                savedAtMillis > 0 && savedAtMillis <= nowMillis
-            ) savedAtMillis else null
-            val resolution = IntentDateExtractor.resolveRelative(relative, basisMillis = basis)
-            when (resolution) {
-                is IntentDateExtractor.RelativeResolution.Resolved -> {
-                    deadlineMillis = resolution.deadlineMillis
-                    expiry = if (resolution.deadlineMillis <= nowMillis) {
-                        ExpiryState.EXPIRED
-                    } else {
-                        ExpiryState.STILL_VALID
-                    }
-                    if (expiry == ExpiryState.EXPIRED) {
-                        dateNote = "临时码只在 ${relative.amount}${unitLabel(relative.unit)}内有效，" +
-                            "截图存入已超过这个时限"
-                    } else {
-                        dateNote = "临时码还在有效期内"
-                    }
-                }
-                is IntentDateExtractor.RelativeResolution.Unresolved -> {
-                    dateNote = resolution.reason
-                }
+            // 只有带数值的验证码/取件码和明确的短时有效期，才可用存入时间作上界。
+            val validity = evidenceLines.flatMap { it.split(CLAUSE_SEPARATOR) }.firstOrNull {
+                CODE_VALIDITY.matches(it)
+            }
+            val codeSpan = validity?.let { IntentDateExtractor.findRelativeDeadline(it) }
+                ?.let { relativeSpanMillis(it) }
+            if (category == IntentCategory.TEMP_CODE && (verification || pickup) &&
+                codeSpan != null && codeSpan <= SHORT_LIVED_WINDOW_MS &&
+                savedAtMillis in 1..nowMillis && nowMillis - savedAtMillis >= codeSpan
+            ) {
+                deadlineMillis = savedAtMillis + codeSpan
+                expiry = ExpiryState.EXPIRED
+                dateNote = "截图存入已超过图中临时码的有效时限"
             }
         }
 
-        // 「短期」= 图上写的有效期窗口不超过 24 小时（验证码/取件码/一次性链接）。
-        val shortLived = relative != null && relativeSpanMillis(relative) <= SHORT_LIVED_WINDOW_MS
-
-        if (endedWording && expiry != ExpiryState.EXPIRED && category in TIMED_CATEGORIES) {
-            // 「已结束」是明确的状态证据；但截止时间仍以可核对的日期为准（没有就留空）
+        if (endedWording && expiry == ExpiryState.UNKNOWN) {
+            matched += IntentSignal.ENDED
             expiry = ExpiryState.EXPIRED
-            dateNote = dateNote ?: "图上明确写着已结束/已失效"
+            dateNote = "图上明确写着已结束或已失效"
         }
 
-        // ---------- 5. 推荐档位 ----------
-        // 即时快讯的判定有两条互相独立的证据：
-        // 1. 图上直接写着「快讯/推送/紧急」；
-        // 2. 整张图只有「纯时间戳 + 几行短标题」——即推送卡片本身。
-        val ephemeral = EPHEMERAL_NEWS_HINTS.any { compact.contains(it) } || looksLikeFeedCard(lines)
+        // 纯时间戳加短文字没有新闻来源；任意行中的“通知/推送”也不足以证明。
+        val ephemeral = evidenceLines.any { FLASH_MASTHEAD.matches(it) }
+        val structuredHistory = aggressive && category == IntentCategory.OLD_PRICE &&
+            evidenceLines.any { it == "历史价格对比" || it == "历史比价" } &&
+            evidenceLines.any { HISTORICAL_PRICE.matches(it) } &&
+            evidenceLines.any { CURRENT_PRICE.matches(it) }
         val (recommendation, reason) = decide(
-            category, expiry, matched, dateNote, savedAtMillis, nowMillis, shortLived, ephemeral
+            category, expiry, matched, dateNote, savedAtMillis, nowMillis, shortLived, ephemeral,
+            structuredHistory
         )
         val recheckAtMillis = if (category == IntentCategory.STALE_NEWS && ephemeral &&
             recommendation == IntentRecommendation.LOWER_PRIORITY && savedAtMillis in 1..nowMillis
@@ -388,7 +405,8 @@ object IntentRules {
         savedAtMillis: Long,
         nowMillis: Long,
         shortLived: Boolean,
-        ephemeral: Boolean
+        ephemeral: Boolean,
+        structuredHistory: Boolean
     ): Pair<IntentRecommendation, String> {
         val ageDays = if (savedAtMillis > 0) ((nowMillis - savedAtMillis) / MILLIS_PER_DAY).toInt() else -1
         return when (category) {
@@ -400,21 +418,24 @@ object IntentRules {
                 ExpiryState.UNKNOWN -> IntentRecommendation.LOWER_PRIORITY to
                     "优惠截图，但没写可核对的截止时间"
             }
-            IntentCategory.OLD_PRICE -> IntentRecommendation.LOWER_PRIORITY to
-                "旧比价截图，没有截止时间"
+            IntentCategory.OLD_PRICE -> if (structuredHistory) {
+                IntentRecommendation.RECOMMEND to "历史比价记录，可优先检查"
+            } else {
+                IntentRecommendation.LOWER_PRIORITY to "旧比价截图，没有截止时间"
+            }
             IntentCategory.STALE_NEWS -> when {
                 expiry == ExpiryState.EXPIRED -> IntentRecommendation.RECOMMEND to
                     (dateNote ?: "已结束的时效内容")
                 // 「旧即时快讯」是路线图明确允许的候选：它本身就是一次性推送，
                 // 内容只在当天有用。这里说的是「快讯类已过期」，
                 // **不是**把任意新闻的日期当失效时间。
-                ephemeral && ageDays >= EPHEMERAL_NEWS_STALE_DAYS ->
+                ephemeral && expiry == ExpiryState.UNKNOWN && ageDays >= EPHEMERAL_NEWS_STALE_DAYS ->
                     IntentRecommendation.RECOMMEND to "即时快讯类，只在当天有用（截图已存 $ageDays 天）"
                 else -> IntentRecommendation.LOWER_PRIORITY to
                     "新闻/资讯类，日期旧不等于失效"
             }
             IntentCategory.SHARE -> when {
-                expiry == ExpiryState.EXPIRED || matchedEnded(signals) ->
+                expiry == ExpiryState.EXPIRED ->
                     IntentRecommendation.RECOMMEND to (dateNote ?: "分享已失效")
                 else -> IntentRecommendation.UNCERTAIN to "只有分享页，没有失效证据"
             }
@@ -434,7 +455,7 @@ object IntentRules {
             IntentCategory.EVENT_REMINDER -> when {
                 expiry == ExpiryState.EXPIRED -> IntentRecommendation.RECOMMEND to
                     (dateNote ?: "活动提醒已结束")
-                ageDays >= 14 -> IntentRecommendation.LOWER_PRIORITY to "活动提醒，但没写明确截止时间"
+                expiry == ExpiryState.UNKNOWN && ageDays >= 14 -> IntentRecommendation.LOWER_PRIORITY to "活动提醒，但没写明确截止时间"
                 else -> IntentRecommendation.UNCERTAIN to "活动提醒，还没有可靠时间依据"
             }
             IntentCategory.EVERGREEN ->
@@ -444,68 +465,12 @@ object IntentRules {
         }
     }
 
-    private fun matchedEnded(signals: Set<IntentSignal>) = IntentSignal.ENDED in signals
-
-    private fun unitLabel(unit: IntentDateExtractor.RelativeDeadline.Unit): String = when (unit) {
-        IntentDateExtractor.RelativeDeadline.Unit.MINUTE -> "分钟"
-        IntentDateExtractor.RelativeDeadline.Unit.HOUR -> "小时"
-        IntentDateExtractor.RelativeDeadline.Unit.DAY -> "天"
-    }
-
     private fun relativeSpanMillis(relative: IntentDateExtractor.RelativeDeadline): Long =
         when (relative.unit) {
             IntentDateExtractor.RelativeDeadline.Unit.MINUTE -> relative.amount * 60_000L
             IntentDateExtractor.RelativeDeadline.Unit.HOUR -> relative.amount * 3_600_000L
             IntentDateExtractor.RelativeDeadline.Unit.DAY -> relative.amount * 86_400_000L
         }
-
-    /**
-     * 是否是「时间戳 + 标题」的推送/快讯卡片。
-     *
-     * 判据刻意窄：**必有一行是纯时间戳**（`2026-10-30 07:42`），
-     * 且除它之外只剩很少几行短文本（不超过 [FEED_CARD_MAX_OTHER_LINES] 行、每行不超过 28 字）。
-     * 这样不会把长文（有正文段落）或报价单（多行明细）误认成快讯。
-     */
-    private fun looksLikeFeedCard(lines: List<String>): Boolean {
-        val cleaned = lines.map { it.trim() }.filter { it.isNotEmpty() }
-        if (cleaned.size < MIN_TEXT_LINES) return false
-        val stamp = cleaned.any { BARE_TIMESTAMP.matches(it) }
-        if (!stamp) return false
-        val others = cleaned.filterNot { BARE_TIMESTAMP.matches(it) }
-        return others.isNotEmpty() &&
-            others.size <= FEED_CARD_MAX_OTHER_LINES &&
-            others.all { it.length <= 28 }
-    }
-
-    /**
-     * 一组提示词里离日期**片段**最近的那一个的距离；都没有则 null。
-     *
-     * 距离按「提示词到日期片段的最近端点」算，而不是到片段起点：
-     * `活动已于 2026-11-10 23:59 结束` 里的「结束」紧贴在日期后面，
-     * 如果按起点算就会被判成 17 个字符开外，从而漏掉真正的截止语义。
-     */
-    private fun nearestDistance(text: String, hints: List<String>, dateSource: String): Int? {
-        val dateAt = text.indexOf(dateSource)
-        if (dateAt < 0) return null
-        val dateEnd = dateAt + dateSource.length
-        var best: Int? = null
-        hints.forEach { hint ->
-            var from = 0
-            while (true) {
-                val at = text.indexOf(hint, from)
-                if (at < 0) break
-                val hintEnd = at + hint.length
-                val distance = when {
-                    hintEnd <= dateAt -> dateAt - hintEnd
-                    at >= dateEnd -> at - dateEnd
-                    else -> 0
-                }
-                if (best == null || distance < best!!) best = distance
-                from = at + hint.length
-            }
-        }
-        return best
-    }
 
     /** 否定语境：出现在保护词之前，就认为这次命中不算。 */
     private val NEGATION_WORDS = listOf("不构成", "不视为", "不作为", "不是", "并非", "不作为凭证")
@@ -533,15 +498,6 @@ object IntentRules {
             from = at + word.length
         }
     }
-
-    /** 提示词与日期片段视为「在一起」的最大字符距离。 */
-    private const val NEAR_WINDOW = 12
-
-    /** 推送卡片里除时间戳外最多几行（超过就是长文，不是卡片）。 */
-    private const val FEED_CARD_MAX_OTHER_LINES = 3
-
-    /** 纯时间戳行：`2026-10-30 07:42`（可选秒）。 */
-    private val BARE_TIMESTAMP = Regex("""^20\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}日?\s+\d{1,2}[:：]\d{2}(?::\d{2})?$""")
 
     private val PROTECTION_SIGNALS = setOf(
         IntentSignal.ORDER, IntentSignal.INVOICE, IntentSignal.TICKET,
