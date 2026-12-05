@@ -1,128 +1,47 @@
 <p align="center">
-  <img src="app\src\main\res\mipmap-xxxhdpi\ic_launcher.webp" width="120" alt="Tabula Logo">
+  <img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher.webp" width="96" alt="Tabula 图标">
 </p>
 
-<h1 align="center">Tabula V3 | 重拾 · 秩序</h1>
+# Tabula V3 · ertutio 维护分支
 
-> 本仓库是 [Doryoku1223/TabulaV3](https://github.com/Doryoku1223/TabulaV3) 的 fork。下文的收款码、支持者名单、作者邮箱、QQ 交流群和宣传致谢均保留自原项目，相关赞助与联系方式属于原开源作者 **Doryoku1223**。
+Tabula 是一款 **Android 12（API 31）及以上**的相册整理工具。可以用卡片滑动处理照片、比较连拍，也可以从指定来源挑出一批截图，按整理目的逐张确认。整理和 OCR 默认在设备上运行。开启可选的文字复核后，符合条件的脱敏 OCR 文字会发送给你选择的服务。
 
-<p align="center">
-  <strong>相册整理工具 / Minimalist Photo Cleaner</strong>
-</p>
+本仓库由 [ertutio](https://github.com/ertutio) 维护，源自 **Doryoku1223** 的 [Tabula V3](https://github.com/Doryoku1223/TabulaV3)。感谢原作者持续维护原项目，并在[上游 README 的「推荐分支」](https://github.com/Doryoku1223/TabulaV3#推荐分支)推荐本分支。
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Platform-Android-green?style=flat-square" alt="Platform">
-  <img src="https://img.shields.io/badge/Version-3.4-blue?style=flat-square" alt="Version">
-  <img src="https://img.shields.io/badge/API-34%2B-orange?style=flat-square" alt="Min SDK">
-</p>
+## 下载和反馈
 
-<p align="center">
-  Tabula 帮你重新发现与整理你的回忆。<br>
-  没有繁杂的干扰，只有纯粹的整理体验与极致的指尖触感。
-</p>
+- **正式版**适合日常使用，从[最新正式发布](https://github.com/ertutio/TabulaV3/releases/latest)下载安装 APK。
+- **预发布版**用于试用新功能和反馈问题，在[全部发布](https://github.com/ertutio/TabulaV3/releases)中查找标记为 **Pre-release** 的版本。签名、升级要求和已知限制见对应发布说明。
+- **报告问题或提出建议**请到[本分支 Issues](https://github.com/ertutio/TabulaV3/issues)。报告问题时，请附应用版本、手机型号、Android 版本、复现步骤和预期结果。截图和日志请先移除个人信息、OCR 原文和 API Key。
 
-<div align="center">
+## 可以做什么
 
-### :inbox_tray: [下载本 fork 的最新正式版 APK](https://github.com/ertutio/TabulaV3/releases/latest)
+- **卡片整理和归档**：浏览照片，按相册或月份整理，将照片归入系统相册。可从相近照片中比较连拍，再决定保留哪些。
+- **暂存清理和回收站**：限定整理来源，确认后把选中的照片移入回收站。回收站支持恢复，永久删除需另行操作。
+- **按整理目的凑一批**：从「设置 → 暂存清理」进入。本地 OCR 和规则会给出候选及理由。你可以在扫描期间开始检查候选，重开同一来源时可恢复仍有效的进度和选择。可选的「快速凑一批」首次启用需下载约 47 MB 的模型与运行组件，下载后在设备上初筛，暂缓的图片可以补扫。
+- **系统分享与分享待清**：可以从 Tabula 分享照片，也可以从系统分享面板选 Tabula 中转，转发后回到「分享待清」核对标记。
 
-[下载原作者发布的 APK (Original Project APK)](https://github.com/Doryoku1223/TabulaV3/releases/latest)
+## 本地处理与联网
 
-</div>
+| 场景 | 数据如何处理 |
+| --- | --- |
+| 日常整理、本地 OCR、快速初筛 | 整理、识别与初筛在设备上完成。启用快速初筛时会联网下载组件。 |
+| 可选文字复核 | 默认关闭。配置 DeepSeek 或 OpenCode Go 后，可以授权本批复核，也可对选定服务开启长期授权并随时关闭。仅仍待判断、通过本地保护及脱敏检查的条目会向该服务发送符合条件的 OCR 文字。常规复核发送摘要，复核请求不包含原图。 |
+| 预发布的详细复核 | 须为当前批次单独授权。服务会收到单张图片中符合外发条件的完整脱敏 OCR 文字。识别到敏感字段或命中本地保护规则的照片留在设备上。重试只发送已登记未完成项的脱敏摘要。 |
+| 主动分享与版本检查 | 主动分享时，你选择的接收应用可读取选中的图片。本应用从 GitHub 查询版本，和文字复核授权各自独立。 |
 
----
+## 开发
 
-## 软件简介 (Introduction)
+项目使用 Kotlin、Jetpack Compose 和仓库自带的 Gradle Wrapper。配置 Android SDK 后，可运行 Debug 构建和单元测试。Windows 使用同名的 Gradle 批处理脚本。
 
-相册里照片越来越多，想要整理却无从下手？每次打开相册都感到焦虑和混乱？
+```sh
+./gradlew :app:assembleDebug :app:testDebugUnitTest
+```
 
-**Tabula V3** 正是为解决这个问题而生。它采用独特的卡片式交互设计，让整理照片变得像刷短视频一样简单有趣。左右滑动保留喜欢的照片，上滑删除不需要的，下滑归类到自定义图集——一切操作都可以单手完成，利用碎片时间就能轻松搞定相册整理。
+[开发路线图](docs/development-roadmap.md) · [OCR 与文字复核设计](docs/intent-batch-review-plan.md)
 
-项目名 **Tabula** 源自拉丁语"Tabula Rasa"（白板），寓意着重新开始、回归纯净。就像给你的相册重新梳理一遍，让回忆更加清晰有序。
+## 原项目与许可
 
-这是一款完全免费、100% 本地处理的相册整理工具，没有广告，照片整理在本地进行，应用不会自行上传照片；主动分享时，由你选择接收应用。所有代码开源，欢迎个人学习使用。开发 Tabula 的初衷很简单：让每个人都能轻松管理自己的照片回忆，重拾生活的秩序感。
+本仓库保留了 Doryoku1223 的原项目署名及[自定义许可证](LICENSE)。许可证限个人学习和研究等用途，并限制商业使用。原版下载、赞助方式及原作者联系方式见[上游项目](https://github.com/Doryoku1223/TabulaV3)。
 
----
-
-本 fork 的后续功能与开发顺序见[开发路线图](docs/development-roadmap.md)。
-
-## 功能介绍 (Features)
-
-* **系统分享**：在卡片页或大图预览点击分享按钮，使用 Android 系统分享面板分享当前照片，返回后继续整理
-* **卡片式整理**：Tinder 风格的卡片交互，左右滑动保留、上滑删除、下滑归类，单手即可轻松操作
-* **批次管理**：每次推送 5/10/15/20/30 张照片，利用碎片时间轻松整理，拒绝焦虑
-* **智能回收站**：删除照片先进入本地回收站，支持批量恢复，给你后悔的机会
-* **自定义图集**：创建专属图集，自定义名称，可以拖拽排序
-* **同步系统相册**：一键将图集同步到系统相册
-* **专清模式**：支持图集专清跟月份专清，两种模式
-* **随机漫步**：真正随机抽取照片，带冷却期机制避免重复
-* **相似推荐**：基于时间、尺寸、大小等特征，优先推荐相似照片帮你清理连拍
-* **本地整理**：整理数据保存在本地；仅在你主动分享并选择接收应用时，交付选中的照片
-
----
-
-## 支持原开源作者 (Support the Original Author)
-
-> 以下收款码来自原项目，用于支持原开源作者 **Doryoku1223**。如果原项目对你有所帮助，可以通过这些渠道支持原作者。
-
-<table align="center" style="border:none;">
-  <tr>
-    <td align="center" width="50%">
-      <img src="app/src/main/res/drawable/qr_wechat.jpg" width="200" alt="原作者微信收款码">
-      <br>
-      <b>原作者微信收款码</b>
-    </td>
-    <td align="center" width="50%">
-      <img src="app/src/main/res/drawable/qr_alipay.jpg" width="200" alt="原作者支付宝收款码">
-      <br>
-      <b>原作者支付宝收款码</b>
-    </td>
-  </tr>
-</table>
-
-### 🌟 原项目支持者（原作者鸣谢名单）
-
-以下名单保留自原项目 README，是原作者对支持原项目的朋友的鸣谢（不按时间排序）：
-
-[@Summer_233](https://github.com/tanbq-code) | @WIdei | @柴郡 | @k | @辰小筱 | @Orion | @**豪 | @**藩
-
----
-
-## 原项目联系方式与交流群 (Original Project Contact)
-
-以下邮箱和 QQ 交流群来自原项目，供联系原开源作者 **Doryoku1223**、参与原项目交流使用：
-
-📧 原作者邮箱：2922147939@qq.com
-
-💬 原项目 QQ 交流群：1082340405
-
-
----
-
-## 开源协议 (License)
-
-本项目采用自定义开源协议，具体条款如下：
-
-✅ **允许：**
-- 个人学习和研究使用
-- Fork 和查看源代码
-- 提出问题和改进建议
-
-⚠️ **限制：**
-- 二次创作和修改版本必须在显著位置标明原项目来源
-- 禁止将本项目或其二次创作用于任何商业用途
-- 禁止对本项目的修改版本进行收费或盈利行为
-
-如需与原项目进行商业合作，请通过原作者邮箱 2922147939@qq.com 联系原开源作者 Doryoku1223。
-
----
-
-## 🙏 原项目致谢 (Original Project Acknowledgments)
-
-以下致谢保留自原项目：原作者感谢 [果核剥壳 - 互联网的净土](https://www.ghxi.com/) 对原项目的宣传。
-
-
-关于原项目的问题或建议，可在 [原项目 Issues](https://github.com/Doryoku1223/TabulaV3/issues) 中反馈。
-
----
-
-<p align="center"> 欢迎了解原项目并支持原开源作者 </p>
+现有许可证第 6 条写有「100% 本地处理」。本分支目前提供上述默认关闭、经授权的外部文字复核，关于这项差异的许可说明仍待与原作者确认。
