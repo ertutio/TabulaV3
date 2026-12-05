@@ -16,6 +16,10 @@ on:
         description: 'Run only the three background recovery page tests'
         type: boolean
         default: false
+      run_fast_screening:
+        description: 'Verify the optional model download and real Android inference in recovery-only mode'
+        type: boolean
+        default: false
       run_large_batch:
         description: 'Run #105 large-batch OCR measurements (96 + 410 fixtures); default off'
         required: false
@@ -53,7 +57,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: intent-batch-${{ github.ref }}-${{ github.event.inputs.run_large_batch == 'true' && 'large' || 'regular' }}-paired-${{ github.event.inputs.run_paired_96 || 'false' }}-partial-${{ github.event.inputs.run_partial_ocr || 'false' }}-recovery-${{ github.event.inputs.run_recovery_only || 'false' }}-scan-all-${{ inputs.run_scan_all_96 || 'false' }}-submit-undo-${{ inputs.submit_undo_mode || 'off' }}-${{ inputs.submit_undo_size || 'all' }}
+  group: intent-batch-${{ github.ref }}-${{ github.event.inputs.run_large_batch == 'true' && 'large' || 'regular' }}-paired-${{ github.event.inputs.run_paired_96 || 'false' }}-partial-${{ github.event.inputs.run_partial_ocr || 'false' }}-recovery-${{ github.event.inputs.run_recovery_only || 'false' }}-fast-screening-${{ inputs.run_fast_screening || 'false' }}-scan-all-${{ inputs.run_scan_all_96 || 'false' }}-submit-undo-${{ inputs.submit_undo_mode || 'off' }}-${{ inputs.submit_undo_size || 'all' }}
   cancel-in-progress: true
 
 jobs:
@@ -424,6 +428,14 @@ jobs:
             adb logcat -d -s System.out > device-results/stdout-recovery-page.txt
             grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-recovery-page.txt > device-results/summary-recovery-page.txt
             grep -Fx 'OK (4 tests)' device-results/instrumentation-recovery-page.txt
+            if [[ "${{ inputs.run_fast_screening }}" == true ]]; then
+              native_exit=0
+              timeout 300s adb shell am instrument -w -r -e class com.tabula.v3.FastTextScreeningDeviceTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-fast-screening.txt 2>&1 || native_exit=$?
+              cat device-results/instrumentation-fast-screening.txt
+              adb logcat -d -s PaddleTextPresence > device-results/fast-screening-logcat.txt
+              test "$native_exit" -eq 0
+              grep -Fx 'OK (1 test)' device-results/instrumentation-fast-screening.txt
+            fi
       - name: Verify large-batch results
         if: ${{ always() && env.RUN_LARGE_BATCH == 'true' }}
         run: |

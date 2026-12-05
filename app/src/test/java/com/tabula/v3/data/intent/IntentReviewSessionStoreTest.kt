@@ -1,0 +1,205 @@
+package com.tabula.v3.data.intent
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
+import com.tabula.v3.data.cleanup.cleanupIdentityKey
+import com.tabula.v3.data.model.ImageFile
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], manifest = Config.NONE)
+class IntentReviewSessionStoreTest {
+    private val context: Context = RuntimeEnvironment.getApplication()
+    private val source = setOf("screenshots", "downloads")
+    private val engine = "local-v1"
+    private val now = 15_000L
+    private val local = IntentVerdict(
+        IntentCategory.UNCERTAIN,
+        IntentRecommendation.UNCERTAIN,
+        ExpiryState.UNKNOWN,
+        "文字太少或太模糊"
+    )
+    private val completed = local.copy(
+        recommendation = IntentRecommendation.LOWER_PRIORITY,
+        reason = "文字辅助判断为低优先级",
+        assistantUsed = true
+    )
+
+    @Test
+    fun reopensFull1964PhotoScanWithFreshSelectionsAndCursor() = runBlocking {
+        val images = (1L..1964L).map(::image)
+        val selected = images.filter { it.id % 3L == 0L }.associateBy(::cleanupIdentityKey)
+        val last = cleanupIdentityKey(images.last())
+        val store = IntentReviewSessionStore(context)
+        assertTrue(store.activate(source))
+        store.save(source, images.map { candidate(it) }, selected, last, engine)
+        store.close()
+
+        val fresh = images.map { it.copy(displayName = "Updated display name", relativePath = "Fresh/path/") }
+        val reopened = IntentReviewSessionStore(context)
+        val saved = requireNotNull(reopened.restore(source.reversed().toSet(), fresh, engine, now))
+        assertEquals(fresh, saved.checked.map { it.image })
+        assertEquals(fresh.filter { it.id % 3L == 0L }.associateBy(::cleanupIdentityKey), saved.selections)
+        assertEquals(last, saved.cursor)
+        val recognizer = object : TextRecognizer {
+            override val isAvailable = true
+            override val engineId = engine
+            override suspend fun recognize(bitmap: Bitmap): OcrResult = error("Restored photos must not be recognized")
+            override fun close() = Unit
+        }
+        val cache = IntentVerdictCache(context.getSharedPreferences("reopen-empty-cache", Context.MODE_PRIVATE))
+        val resumed = IntentBatchAnalyzer(context, recognizer, cache).analyze(
+            fresh, 10, now, previouslyChecked = saved.checked, reviewSession = reopened, reviewSource = source
+        )
+        assertEquals(fresh, resumed.checkedCandidates.map { it.image })
+        assertEquals(0, resumed.ocrAttemptCount)
+        assertEquals(0, resumed.assistRequestCount)
+        reopened.close()
+    }
+
+    @Test
+    fun rejectsChangedMissingAndProtectedImagesAndKeepsSelectionsForRecheck() = runBlocking {
+        val images = (1L..7L).map(::image)
+        val store = IntentReviewSessionStore(context)
+        assertTrue(store.activate(source))
+        val checks = listOf(
+            candidate(images[0], local.copy(expiry = ExpiryState.STILL_VALID, deadlineMillis = now)),
+            candidate(images[1], local.copy(recheckAtMillis = now)),
+            candidate(images[2]),
+            candidate(images[3]),
+            candidate(images[4]),
+            candidate(images[5], local.copy(category = IntentCategory.PROTECTED, recommendation = IntentRecommendation.KEEP)),
+            candidate(images[6])
+        )
+        store.save(source, checks, images.associateBy(::cleanupIdentityKey), cleanupIdentityKey(images[5]), engine)
+        val current = listOf(
+            images[0],
+            images[1],
+            images[2].copy(size = 999L),
+            images[3].copy(dateAdded = 999L),
+            images[5],
+            images[6].copy(deletedAt = now)
+        )
+        val saved = requireNotNull(store.restore(source, current, engine, now))
+        assertEquals(listOf(6L), saved.checked.map { it.image.id })
+        assertEquals(setOf(1L, 2L), saved.selections.values.map { it.id }.toSet())
+        assertNull(saved.cursor)
+        assertEquals(setOf(cleanupIdentityKey(images[2]), cleanupIdentityKey(images[3])), saved.changedMediaKeys)
+
+        val changedEngine = requireNotNull(store.restore(source, current, "local-v2", now - 1))
+        assertTrue(changedEngine.checked.isEmpty())
+        assertEquals(saved.selections, changedEngine.selections)
+        store.close()
+    }
+
+    @Test
+    fun pendingAndCompletedReopenWithSeparateProviderAndExactMediaIdentity() = runBlocking {
+        val first = image(1)
+        val second = image(2)
+        val other = image(3)
+        val store = IntentReviewSessionStore(context)
+        assertTrue(store.activate(source))
+        store.save(source, listOf(first, second, other).map { candidate(it) }, emptyMap(), null, engine)
+        assertTrue(store.writeReview(source, first, engine, "one", null) { true })
+        assertFalse(store.writeReview(source, first, engine, "one", null) { true })
+        assertTrue(store.writeReview(source, first, engine, "one", null, retryPending = true) { true })
+        assertTrue(store.writeReview(source, second, engine, "one", null) { true })
+        assertTrue(store.writeReview(source, second, engine, "one", completed) { true })
+        assertFalse(store.writeReview(source, second, engine, "one", null) { true })
+        assertTrue(store.writeReview(source, second, engine, "two", null) { true })
+        assertFalse(store.writeReview(source, first, engine, "one", completed) { false })
+        store.close()
+
+        val reopened = IntentReviewSessionStore(context)
+        assertEquals(IntentReviewSessionStore.Review(null), reopened.readReview(source, first, engine, "one", now))
+        assertEquals(completed, reopened.readReview(source, second, engine, "one", now)?.verdict)
+        assertNull(reopened.readReview(source, other, engine, "one", now))
+        assertNull(reopened.readReview(source, first.copy(dateAdded = 999L), engine, "one", now))
+        val engineMismatch = reopened.readReview(source, second, "local-v2", "one", now)
+        assertNotNull(engineMismatch)
+        assertNull(engineMismatch?.verdict)
+        assertEquals(false, engineMismatch?.interrupted)
+        assertEquals(
+            mapOf(cleanupIdentityKey(second) to IntentReviewSessionStore.Review(null)),
+            reopened.readReviews(source, listOf(first, second), engine, "two", now)
+        )
+        assertEquals(
+            mapOf("one" to IntentReviewSessionStore.ReviewCounts(1, 1), "two" to IntentReviewSessionStore.ReviewCounts(0, 1)),
+            reopened.restore(source, listOf(first, second, other), engine, now)?.reviewCounts
+        )
+        reopened.close()
+    }
+
+    @Test
+    fun onlyTheActiveProviderMayRemoveASelectionOrCursorOnRestore() = runBlocking {
+        val photo = image(1)
+        val key = cleanupIdentityKey(photo)
+        val store = IntentReviewSessionStore(context)
+        assertTrue(store.activate(source))
+        store.save(source, listOf(candidate(photo)), mapOf(key to photo), key, engine)
+        assertTrue(store.writeReview(source, photo, engine, "one", null) { true })
+        assertTrue(store.writeReview(
+            source, photo, engine, "one", completed.copy(recommendation = IntentRecommendation.KEEP)
+        ) { true })
+        assertTrue(store.writeReview(source, photo, engine, "two", null) { true })
+        assertTrue(store.writeReview(source, photo, engine, "two", completed) { true })
+
+        val second = requireNotNull(store.restore(source, listOf(photo), engine, now, activeProvider = "two"))
+        assertEquals(mapOf(key to photo), second.selections)
+        assertEquals(key, second.cursor)
+        val first = requireNotNull(store.restore(source, listOf(photo), engine, now, activeProvider = "one"))
+        assertTrue(first.selections.isEmpty())
+        assertNull(first.cursor)
+        store.close()
+    }
+
+    @Test
+    fun switchingSourceAndClearingRejectLateWritesAndRetirePreviousState() = runBlocking {
+        val photo = image(1)
+        val store = IntentReviewSessionStore(context)
+        assertTrue(store.activate(source))
+        store.save(source, listOf(candidate(photo)), emptyMap(), null, engine)
+        assertTrue(store.writeReview(source, photo, engine, "one", completed) { true })
+        assertTrue(store.activate(setOf("other source")))
+        store.save(source, listOf(candidate(photo)), emptyMap(), null, engine)
+        assertFalse(store.writeReview(source, photo, engine, "one", completed) { true })
+        assertNull(store.restore(source, listOf(photo), engine, now))
+
+        assertTrue(store.activate(source))
+        assertTrue(requireNotNull(store.restore(source, listOf(photo), engine, now)).checked.isEmpty())
+        assertNull(store.readReview(source, photo, engine, "one", now))
+        store.clear()
+        store.save(source, listOf(candidate(photo)), emptyMap(), null, engine)
+        assertFalse(store.writeReview(source, photo, engine, "one", null) { true })
+        assertNull(store.restore(source, listOf(photo), engine, now))
+        store.close()
+    }
+
+    private fun image(id: Long) = ImageFile(
+        id = id,
+        uri = Uri.parse("content://media/external_primary/images/media/$id"),
+        displayName = "Private filename $id",
+        dateModified = 20L,
+        size = 5L,
+        width = 120,
+        height = 240,
+        bucketDisplayName = "Private album",
+        volumeName = "external_primary",
+        relativePath = "Private/path/",
+        dateAdded = 10L
+    )
+
+    private fun candidate(photo: ImageFile, verdict: IntentVerdict = local) =
+        IntentCandidate(photo, verdict, photo.dateAdded)
+}

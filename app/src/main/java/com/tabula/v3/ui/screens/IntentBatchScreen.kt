@@ -42,6 +42,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -54,6 +55,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -159,7 +161,22 @@ fun IntentBatchContent(
     autoContinueLocal: Boolean = false,
     textReviewSummary: IntentBatchProgress.ReviewingText? = null,
     submitUnavailable: Boolean = false,
-    onRetryTextReview: () -> Unit = onResumeAnalysis
+    onRetryTextReview: () -> Unit = onResumeAnalysis,
+    resumeCardKey: String? = null,
+    onCardKeyChanged: (String) -> Unit = {},
+    recoveryStatusLine: String? = null,
+    fastScreeningSupported: Boolean = false,
+    fastScreeningEnabled: Boolean = false,
+    fastScreeningInstalled: Boolean = false,
+    fastScreeningDownloadBytes: Long = 0L,
+    fastScreeningDownloadReceived: Long? = null,
+    fastScreeningDownloadFailed: Boolean = false,
+    deferredCount: Int = 0,
+    onFastScreeningChange: (Boolean) -> Unit = {},
+    onCancelFastScreeningDownload: () -> Unit = {},
+    onScanDeferred: () -> Unit = {},
+    persistentAssistAuthorized: Boolean = false,
+    onPersistentAssistChange: (IntentAssistService, Boolean) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     val isDark = LocalIsDarkTheme.current
@@ -175,6 +192,7 @@ fun IntentBatchContent(
     val listState = rememberLazyListState()
     var showList by remember { mutableStateOf(swipeStyle == null) }
     var localReviewSelected by remember { mutableStateOf(false) }
+    var showAllUncertain by remember { mutableStateOf(false) }
     val reviewingSelection = reviewSelected ?: localReviewSelected
     fun setReviewSelected(value: Boolean) {
         localReviewSelected = value
@@ -188,12 +206,33 @@ fun IntentBatchContent(
     val cardCandidates = remember(checkedCards, published) {
         (checkedCards + published).filter { it.verdict.recommendation.isCleanable }.associateBy(::intentIdentity)
     }
-    val currentOrder = remember(cardOrder, cardCandidates, published, batch) {
-        if (batch == null) cardOrder else cardOrder.update(cardCandidates.keys, published.map(::intentIdentity))
+    var resumeHandled by remember(resumeCardKey) { mutableStateOf(resumeCardKey == null) }
+    val currentOrder = remember(cardOrder, cardCandidates, published, batch, resumeCardKey, resumeHandled) {
+        if (batch == null) cardOrder else {
+            val restored = resumeCardKey?.takeIf { !resumeHandled && it in cardCandidates }
+            val seed = if (restored != null && restored !in cardOrder.keys) {
+                cardOrder.copy(keys = cardOrder.keys + restored)
+            } else cardOrder
+            val updated = seed.update(
+                cardCandidates.keys,
+                published.map(::intentIdentity),
+                batch.ordered.map(::intentIdentity)
+            )
+            if (restored != null) updated.copy(index = updated.keys.indexOf(restored)) else updated
+        }
     }
     SideEffect {
         if (cardOrder != currentOrder) cardOrder = currentOrder
+        if (currentOrder.keys.getOrNull(currentOrder.index) == resumeCardKey && resumeCardKey != null) {
+            resumeHandled = true
+        }
     }
+    val displayedCardKey = currentOrder.keys.getOrNull(currentOrder.index)?.takeIf {
+        !showList && !reviewingSelection && it in cardCandidates &&
+            (resumeHandled || it == resumeCardKey || analysisProgress == null)
+    }
+    val reportCardKey by rememberUpdatedState(onCardKeyChanged)
+    LaunchedEffect(displayedCardKey) { displayedCardKey?.let(reportCardKey) }
     var preview by remember { mutableStateOf<ViewerState?>(null) }
     val openPreview: (IntentCandidate) -> Unit = { preview = ViewerState(it.image, SourceRect()) }
     val visiblePreview = preview?.takeIf { state ->
@@ -207,6 +246,8 @@ fun IntentBatchContent(
             ViewerOverlay(viewerState = state, onDismiss = { preview = null }, allowShare = false)
         }
     }
+    var persistentNoticeService by remember { mutableStateOf<IntentAssistService?>(null) }
+    var showFastScreeningNotice by remember { mutableStateOf(false) }
     var showAssistNotice by remember { mutableStateOf(false) }
     var showOptions by remember { mutableStateOf(false) }
     var showAssistOptions by remember { mutableStateOf(false) }
@@ -234,7 +275,7 @@ fun IntentBatchContent(
                 Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回", tint = textColor)
             }
             Text(title, color = textColor, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-            if (swipeStyle != null || assistAvailable) {
+            if (swipeStyle != null || assistAvailable || fastScreeningSupported) {
                 Box {
                     IconButton(onClick = { showOptions = true }) {
                         Icon(Icons.Outlined.MoreVert, contentDescription = "整理选项", tint = textColor)
@@ -253,6 +294,33 @@ fun IntentBatchContent(
                                     dismissOptions()
                                 }
                             )
+                        }
+                        if (fastScreeningSupported) {
+                            Row(
+                                modifier = Modifier.width(288.dp).padding(horizontal = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("快速凑一批", color = textColor, fontSize = 13.sp)
+                                    val fastStatus = when {
+                                        !fastScreeningEnabled -> "已关闭"
+                                        !fastScreeningInstalled -> "运行组件未就绪"
+                                        else -> "已开启"
+                                    }
+                                    Text(fastStatus, color = secondary, fontSize = 12.sp)
+                                }
+                                Switch(
+                                    checked = fastScreeningEnabled,
+                                    enabled = !isSaving && fastScreeningDownloadReceived == null,
+                                    onCheckedChange = { enabled ->
+                                        if (enabled && !fastScreeningInstalled) {
+                                            dismissOptions()
+                                            showFastScreeningNotice = true
+                                        } else onFastScreeningChange(enabled)
+                                    },
+                                    modifier = Modifier.semantics { contentDescription = "快速凑一批" }
+                                )
+                            }
                         }
                         if (assistAvailable) {
                             DropdownMenuItem(
@@ -281,6 +349,7 @@ fun IntentBatchContent(
                                             when {
                                                 !serviceKeyConfigured -> "未配置 Key"
                                                 assistEnabledForBatch -> "本批次已启用"
+                                                persistentAssistAuthorized -> "本批次关闭 · 已长期授权"
                                                 else -> "默认关闭"
                                             },
                                             color = secondary,
@@ -317,11 +386,46 @@ fun IntentBatchContent(
                                         }
                                     )
                                 }
+                                DropdownMenuItem(
+                                    text = { Text(if (persistentAssistAuthorized) "关闭长期授权" else "长期允许 ${assistService.displayName}", color = textColor) },
+                                    enabled = !isSaving && (persistentAssistAuthorized || serviceKeyConfigured),
+                                    onClick = {
+                                        if (persistentAssistAuthorized) onPersistentAssistChange(assistService, false)
+                                        else persistentNoticeService = assistService
+                                        dismissOptions()
+                                    }
+                                )
                             }
                         }
                     }
                 }
             }
+        }
+
+        persistentNoticeService?.let { provider ->
+            AlertDialog(
+                onDismissRequest = { persistentNoticeService = null },
+                title = { Text("长期允许 ${provider.displayName}？") },
+                text = { Text("未来批次中，仅本地规则证据不足且符合条件的脱敏识别文字会发送给 ${provider.displayName} 复核，不会发送图片。快速凑一批可同时开启。") },
+                confirmButton = { TextButton(onClick = {
+                    if (provider == assistService) onPersistentAssistChange(provider, true)
+                    persistentNoticeService = null
+                }, enabled = !isSaving && provider == assistService) { Text("长期允许") } },
+                dismissButton = { TextButton(onClick = { persistentNoticeService = null }) { Text("取消") } }
+            )
+        }
+
+        if (showFastScreeningNotice) {
+            AlertDialog(
+                onDismissRequest = { showFastScreeningNotice = false },
+                title = { Text("下载并开启快速凑一批？") },
+                text = { Text("需要下载模型和运行组件（约 ${android.text.format.Formatter.formatFileSize(context, fastScreeningDownloadBytes)}）。图片在本机处理，不会上传。快速筛选可能漏掉部分文字，图片仍在主界面，可随时补扫。") },
+                confirmButton = { TextButton(onClick = {
+                    showFastScreeningNotice = false
+                    onFastScreeningChange(true)
+                }, enabled = !isSaving) { Text("下载并开启") } },
+                dismissButton = { TextButton(onClick = { showFastScreeningNotice = false }) { Text("取消") } }
+            )
         }
 
         if (showAssistNotice) {
@@ -368,9 +472,20 @@ fun IntentBatchContent(
         // 切换时会看到文字上下跳。现在统一走同一个占位块：同样的居中方式、
         // 同样的 32dp 边距、同样的文字层级（标题 14sp / 说明 12sp / 可选操作按钮）。
         // 照片列表是页面主体，只在真正有候选时才换成列表。
-        val remaining = totalCount?.minus(checkedCount)
+        val remaining = totalCount?.minus(checkedCount + deferredCount)?.coerceAtLeast(0)
         val hasPublishedResult = totalCount != null && batch != null
         val checking = analysisProgress != null && analysisProgress != IntentBatchProgress.Stopped
+        if (fastScreeningSupported && fastScreeningDownloadReceived != null) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("正在下载 ${android.text.format.Formatter.formatFileSize(context, fastScreeningDownloadReceived)} / ${android.text.format.Formatter.formatFileSize(context, fastScreeningDownloadBytes)}", modifier = Modifier.weight(1f), color = secondary, fontSize = 12.sp)
+                TextButton(onClick = onCancelFastScreeningDownload, enabled = !isSaving) { Text("取消下载") }
+            }
+        } else if (fastScreeningSupported && fastScreeningDownloadFailed) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("下载失败", modifier = Modifier.weight(1f), color = secondary, fontSize = 12.sp)
+                TextButton(onClick = { showFastScreeningNotice = true }, enabled = !isSaving) { Text("重试") }
+            }
+        }
         if (selectionNotice != null) {
             Text(
                 selectionNotice, color = secondary, fontSize = 12.sp,
@@ -382,6 +497,11 @@ fun IntentBatchContent(
                 is IntentBatchProgress.Checking -> analysisProgress.checked
                 is IntentBatchProgress.OrganizingChecked -> analysisProgress.checked
                 else -> checkedCount
+            }
+            val liveDeferred = when (analysisProgress) {
+                is IntentBatchProgress.Checking -> analysisProgress.deferred
+                is IntentBatchProgress.OrganizingChecked -> analysisProgress.deferred
+                else -> deferredCount
             }
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
@@ -396,8 +516,9 @@ fun IntentBatchContent(
                                 "已暂停 · ${textReviewSummary.label()}"
                             assistEnabledForBatch && analysisProgress is IntentBatchProgress.OrganizingChecked ->
                                 "正在准备文字复核"
-                            liveChecked == totalCount -> "全部检查完成"
-                            else -> "已检查 $liveChecked / $totalCount 张"
+                            liveChecked + liveDeferred == totalCount && liveDeferred == 0 -> "全部检查完成"
+                            liveChecked + liveDeferred == totalCount -> "已检查 $liveChecked 张 · 待补扫 $liveDeferred 张"
+                            else -> if (liveDeferred > 0) "已检查 $liveChecked / $totalCount 张 · 待补扫 $liveDeferred 张" else "已检查 $liveChecked / $totalCount 张"
                         },
                         color = textColor, fontSize = 13.sp
                     )
@@ -417,20 +538,40 @@ fun IntentBatchContent(
                 }
                 if (checking) {
                     TextButton(onClick = onStopAnalysis, enabled = !isSaving) { Text("停止") }
-                } else if (analysisProgress == IntentBatchProgress.Stopped && remaining == 0 && assistEnabledForBatch) {
-                    TextButton(onClick = onResumeAnalysis, enabled = !isSaving) { Text("继续复核") }
-                } else if (analysisProgress == null && assistEnabledForBatch && (textReviewSummary?.failed ?: 0) > 0) {
-                    TextButton(onClick = onRetryTextReview, enabled = !isSaving) { Text("重试未完成项") }
-                } else if (remaining != null && remaining > 0 && (analysisProgress == IntentBatchProgress.Stopped || !autoContinueLocal)) {
+                } else {
                     Column(horizontalAlignment = Alignment.End) {
-                        if (onContinueAll != null && !assistEnabledForBatch) {
-                            TextButton(onClick = onContinueAll, enabled = !isSaving) { Text("扫完剩余照片") }
-                        }
                         val stopped = analysisProgress == IntentBatchProgress.Stopped
-                        TextButton(onClick = if (stopped) onResumeAnalysis else onContinue, enabled = !isSaving) {
-                            Text(if (stopped) "继续检查" else "扫描下一段")
+                        if (stopped && remaining == 0 && assistEnabledForBatch && textReviewSummary != null) {
+                            TextButton(onClick = onResumeAnalysis, enabled = !isSaving) { Text("继续复核") }
+                        } else if (!stopped && assistEnabledForBatch && (textReviewSummary?.failed ?: 0) > 0) {
+                            TextButton(onClick = onRetryTextReview, enabled = !isSaving) { Text("重试未完成项") }
+                        } else if ((remaining ?: 0) > 0 && (stopped || !autoContinueLocal)) {
+                            if (deferredCount == 0 && onContinueAll != null && !assistEnabledForBatch) {
+                                TextButton(onClick = onContinueAll, enabled = !isSaving) { Text("扫完剩余照片") }
+                            }
+                            TextButton(onClick = if (stopped) onResumeAnalysis else onContinue, enabled = !isSaving) {
+                                Text(if (stopped) "继续检查" else "扫描下一段")
+                            }
+                        }
+                        if (deferredCount > 0 && !reviewingSelection) {
+                            TextButton(onClick = onScanDeferred, enabled = !isSaving) {
+                                Text(if ((remaining ?: 0) > 0) "完整扫描剩余图片" else "补扫 $deferredCount 张")
+                            }
                         }
                     }
+                }
+            }
+            if (checking) {
+                val progress = (analysisProgress as? IntentBatchProgress.ReviewingText)?.let {
+                    it.completed to it.total
+                } ?: (liveChecked + liveDeferred to requireNotNull(totalCount))
+                if (progress.second > 0) {
+                    LinearProgressIndicator(
+                        progress = { (progress.first.toFloat() / progress.second).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        color = accent,
+                        trackColor = accent.copy(alpha = 0.16f)
+                    )
                 }
             }
         }
@@ -443,6 +584,10 @@ fun IntentBatchContent(
             else -> null
         }
 
+        if (!recoveryStatusLine.isNullOrBlank() && recoveryStatusLine != statusLine && recoveryStatusLine != statusLine.substringBefore("，用时")) {
+            Text(recoveryStatusLine, color = secondary, fontSize = 12.sp,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp))
+        }
         if (settleState != null) {
             if (statusLine.isNotBlank()) {
                 Text(
@@ -476,7 +621,10 @@ fun IntentBatchContent(
                     backgroundColor = backgroundColor,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     onNavigate = { index ->
-                        if (index in currentOrder.keys.indices) cardOrder = currentOrder.copy(index = index)
+                        if (index in currentOrder.keys.indices && index != currentOrder.index) {
+                            resumeHandled = true
+                            cardOrder = currentOrder.copy(index = index)
+                        }
                     },
                     onMark = onMarkImage,
                     onPreview = { preview = it }
@@ -543,15 +691,27 @@ fun IntentBatchContent(
                 }
                 val uncertain = visibleBatch.uncertain.filter { !reviewingSelection || intentIdentity(it) in selectedIdentityKeys }
                 if (uncertain.isNotEmpty()) {
+                    val collapsible = !reviewingSelection && visibleBatch.ordered.isNotEmpty() && uncertain.size > 4
+                    val visibleUncertain = if (!collapsible || showAllUncertain) uncertain
+                        else uncertain.filter { intentIdentity(it) in selectedIdentityKeys }
                     item(key = "uncertain_header") {
-                        Text(
-                            "待定 · 需自行确认",
-                            color = secondary,
-                            fontSize = 12.sp,
-                            modifier = Modifier.padding(top = 8.dp)
-                        )
+                        if (collapsible) {
+                            TextButton(
+                                onClick = { showAllUncertain = !showAllUncertain },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) {
+                                Text(if (showAllUncertain) "收起待确认照片" else "查看待确认照片（${uncertain.size} 张）")
+                            }
+                        } else {
+                            Text(
+                                "待定 · 需自行确认",
+                                color = secondary,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(top = 8.dp)
+                            )
+                        }
                     }
-                    items(uncertain, key = { intentIdentity(it) }) { candidate ->
+                    items(visibleUncertain, key = { intentIdentity(it) }) { candidate ->
                         IntentCandidateRow(
                             candidate = candidate,
                             checked = intentIdentity(candidate) in selectedIdentityKeys,

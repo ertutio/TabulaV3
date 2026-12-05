@@ -1241,14 +1241,24 @@ class AppPreferences(context: Context) {
      * 默认 [IntentAssistService.DEEPSEEK] —— 与 #95 完全一致，老用户升级后行为不变
      * （也保证他们已有的 `intent-assist.key` 继续被读到）。
      *
-     * 服务选择**跨批次保留**（那是「我信任哪家」的决定），而**授权**不保留
-     * （那是「这一批我同意外发」的决定）——两者刻意分开，见 [IntentAssistAuthorization]。
+     * 服务选择与授权分别保存。只有明确确认长期授权时才记录该服务的授权。
      */
     var intentAssistService: IntentAssistService
         get() = IntentAssistService.fromStoredName(
             prefs.getString(KEY_INTENT_ASSIST_SERVICE, null)
         )
         set(value) = prefs.edit().putString(KEY_INTENT_ASSIST_SERVICE, value.name).apply()
+
+    var intentFastScreeningEnabled: Boolean
+        get() = prefs.getBoolean(KEY_INTENT_FAST_SCREENING, false)
+        set(value) = prefs.edit().putBoolean(KEY_INTENT_FAST_SCREENING, value).apply()
+
+    fun hasPersistentIntentAssistPermission(service: IntentAssistService): Boolean =
+        prefs.getBoolean(KEY_INTENT_ASSIST_CONSENT_V1 + service.name, false)
+
+    fun setPersistentIntentAssistPermission(service: IntentAssistService, allowed: Boolean) {
+        prefs.edit().putBoolean(KEY_INTENT_ASSIST_CONSENT_V1 + service.name, allowed).apply()
+    }
 
     companion object {
         private const val PREFS_NAME = "tabula_prefs"
@@ -1308,6 +1318,8 @@ class AppPreferences(context: Context) {
 
         /** 文字辅助选用的服务（枚举 name；缺省即 DeepSeek，与 #95 一致）。 */
         private const val KEY_INTENT_ASSIST_SERVICE = "intent_assist_service"
+        private const val KEY_INTENT_FAST_SCREENING = "intent_fast_screening_enabled"
+        private const val KEY_INTENT_ASSIST_CONSENT_V1 = "intent_assist_persistent_consent_v1_"
 
         // 收纳阈值常量
         /** 系统图集总数超过此值时启用收纳 */

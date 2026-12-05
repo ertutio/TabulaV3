@@ -3,6 +3,8 @@ package com.tabula.v3.data.intent
 import android.content.Context
 import com.tabula.v3.data.preferences.AppPreferences
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -40,6 +42,62 @@ class IntentAssistServicePreferenceTest {
 
         prefs.intentAssistService = IntentAssistService.DEEPSEEK
         assertEquals(IntentAssistService.DEEPSEEK, AppPreferences(context).intentAssistService)
+    }
+
+    @Test
+    fun optionalPreferencesPersistIndependentlyAndOnlyForTheAuthorizedProvider() {
+        val prefs = AppPreferences(context)
+        assertFalse(prefs.intentFastScreeningEnabled)
+        assertFalse(prefs.hasPersistentIntentAssistPermission(IntentAssistService.DEEPSEEK))
+        assertFalse(prefs.hasPersistentIntentAssistPermission(IntentAssistService.OPENCODE_GO))
+
+        prefs.intentFastScreeningEnabled = true
+        prefs.setPersistentIntentAssistPermission(IntentAssistService.OPENCODE_GO, true)
+        prefs.intentAssistService = IntentAssistService.DEEPSEEK
+        val reopened = AppPreferences(context)
+        assertTrue(reopened.intentFastScreeningEnabled)
+        assertFalse(reopened.hasPersistentIntentAssistPermission(reopened.intentAssistService))
+        assertTrue(reopened.hasPersistentIntentAssistPermission(IntentAssistService.OPENCODE_GO))
+
+        reopened.setPersistentIntentAssistPermission(IntentAssistService.OPENCODE_GO, false)
+        assertFalse(AppPreferences(context).hasPersistentIntentAssistPermission(IntentAssistService.OPENCODE_GO))
+        assertTrue(AppPreferences(context).intentFastScreeningEnabled)
+    }
+
+    @Test
+    fun switchedProviderCreatesRequestsWithItsOwnCredential() = runBlocking {
+        val deepSeek = IntentAssistService.DEEPSEEK
+        val openCode = IntentAssistService.OPENCODE_GO
+        assertTrue(deepSeek.keyStore(context).write("sk-first-provider"))
+        assertTrue(openCode.keyStore(context).write("oc_sk-second-provider"))
+        val captured = mutableListOf<Pair<String, String>>()
+        val transport = object : AssistTransport {
+            override fun post(
+                url: String,
+                body: String,
+                authHeader: String,
+                timeoutMillis: Int,
+                headers: Map<String, String>
+            ): String {
+                captured += Pair(url, authHeader)
+                return """{"choices":[{"message":{"content":"KEEP"}}]}"""
+            }
+        }
+        val generation = AtomicInteger()
+        val snippet = IntentTextSanitizer.sanitizeForAssistant(listOf("需要人工判断的合成测试文字"))
+        try {
+            deepSeek.createAssistant(context, generation, transport).classify(snippet)
+            generation.incrementAndGet()
+            openCode.createAssistant(context, generation, transport).classify(snippet)
+            assertEquals(2, captured.size)
+            assertTrue(captured[0].first.startsWith("https://api.deepseek.com/"))
+            assertEquals("Bearer sk-first-provider", captured[0].second)
+            assertTrue(captured[1].first.startsWith("https://opencode.ai/"))
+            assertEquals("Bearer oc_sk-second-provider", captured[1].second)
+        } finally {
+            deepSeek.keyStore(context).delete()
+            openCode.keyStore(context).delete()
+        }
     }
 
     @Test
