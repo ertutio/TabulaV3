@@ -1367,7 +1367,7 @@ private fun TabulaApp(
     suspend fun refreshIntentReviewCounts(
         source: Set<String>,
         provider: String,
-        generation: Long,
+        generation: Int,
         nowMillis: Long
     ): Map<String, IntentReviewSessionStore.Review>? {
         val uncertainImages = localIntentChecks.values.filter {
