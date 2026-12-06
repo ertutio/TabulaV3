@@ -125,7 +125,9 @@ class OpenCodeGoTextAssist(
     override suspend fun classify(
         snippet: IntentTextSanitizer.SanitizedSnippet
     ): AssistSuggestion {
+        val diagnostic = IntentReviewDiagnostic.current.get()
         if (!isEnabled) {
+            diagnostic?.result = "disabled"
             skipped.incrementAndGet()
             return EMPTY
         }
@@ -134,6 +136,7 @@ class OpenCodeGoTextAssist(
             return EMPTY
         }
         val key = keyStore.read() ?: run {
+            diagnostic?.result = "missing_key"
             skipped.incrementAndGet()
             return EMPTY
         }
@@ -155,23 +158,42 @@ class OpenCodeGoTextAssist(
                 )
             }
         } catch (e: CancellationException) {
+            diagnostic?.result = "cancelled"
             lastFailure = "cancelled"
             throw e
         } catch (e: IOException) {
             // 断网、超时、401/403/400（含 MissingSessionID）都走这里：失败即回退
+            diagnostic?.result = when {
+                e is java.net.SocketTimeoutException -> "timeout"
+                (diagnostic?.httpStatus ?: 0) in 300..599 -> "http_error"
+                e is java.net.UnknownHostException -> "dns_error"
+                e is javax.net.ssl.SSLException -> "tls_error"
+                else -> "io_error"
+            }
             lastFailure = "network"
             return EMPTY
         } catch (e: Throwable) {
+            diagnostic?.result = "unexpected"
             lastFailure = "unexpected"
             return EMPTY
         }
 
         // 请求飞出去这段时间里，用户可能关掉了开关、离开了页面、换了批或换了服务。
         if (generation.get() != startedAt || cancelled.get() || !isEnabled) {
+            diagnostic?.result = "invalidated"
             lastFailure = "stale"
             return EMPTY.copy(stale = true)
         }
-        return if (snippet.detailed) IntentAssistPrompt.parseDetailed(response) ?: EMPTY else IntentAssistPrompt.parseDetailed(response) ?: parse(response)
+        val suggestion = if (snippet.detailed) IntentAssistPrompt.parseDetailed(response) ?: EMPTY
+        else IntentAssistPrompt.parseDetailed(response) ?: parse(response)
+        diagnostic?.result = when {
+            !suggestion.completed && IntentAssistPrompt.extractContent(response) == null -> "missing_answer"
+            !suggestion.completed -> "unrecognized_answer"
+            suggestion.recommendation == IntentRecommendation.UNCERTAIN -> "no_advice"
+            suggestion.recommendation == IntentRecommendation.KEEP -> "keep"
+            else -> "cleanup_advice"
+        }
+        return suggestion
     }
 
     /**

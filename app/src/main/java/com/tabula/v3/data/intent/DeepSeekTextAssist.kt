@@ -257,6 +257,7 @@ class HttpAssistTransport : AssistTransport {
         try {
             OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { it.write(body) }
             val code = connection.responseCode
+            IntentReviewDiagnostic.current.get()?.httpStatus = code
             if (code !in 200..299) throw IOException("http $code")
             return BufferedReader(InputStreamReader(connection.inputStream, Charsets.UTF_8)).use {
                 it.readText()
