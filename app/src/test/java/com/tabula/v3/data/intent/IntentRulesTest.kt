@@ -26,6 +26,24 @@ class IntentRulesTest {
         assertEquals(IntentRecommendation.KEEP, verdict.recommendation)
     }
 
+    @Test
+    fun requiresYearAndMatchingStatusSubject() {
+        assertEquals(ExpiryState.UNKNOWN, classify("跨年优惠券", "截止时间：1月5日").expiry)
+        assertEquals(ExpiryState.UNKNOWN, classify("取件码 8822", "验证码已失效", "请凭取件码取货").expiry)
+        assertEquals(ExpiryState.UNKNOWN, classify("取餐码 6621", "已取件").expiry)
+        assertEquals(ExpiryState.UNKNOWN, classify("取件码 8822", "验证码截止时间：2026-01-05").expiry)
+        assertEquals(ExpiryState.EXPIRED, classify("取件码 8822", "已取件").expiry)
+    }
+
+    @Test
+    fun preservesExplicitProofAndRecognizesStandaloneEndStatus() {
+        assertEquals(IntentRecommendation.KEEP, classify("优惠券已过期", "如果不是本人操作请保留凭证").recommendation)
+        assertEquals(IntentRecommendation.RECOMMEND, classify("优惠券已过期", "截图不构成任何购买凭证").recommendation)
+        assertEquals(ExpiryState.EXPIRED, classify("分享已失效", "请联系分享者").expiry)
+        assertEquals(ExpiryState.EXPIRED, classify("直播已结束", "感谢观看").expiry)
+        assertEquals(ExpiryState.UNKNOWN, classify("直播已结束？", "感谢观看").expiry)
+    }
+
     private val now = 1_796_000_000_000L // 2026-11-25 附近，仅用于 ageDays/比较
     private val recent = now - 3 * 86_400_000L
     private val old = now - 40 * 86_400_000L
