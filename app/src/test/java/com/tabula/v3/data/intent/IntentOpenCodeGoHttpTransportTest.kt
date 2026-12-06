@@ -313,9 +313,10 @@ class IntentOpenCodeGoHttpTransportTest {
         val keys = json.keys().asSequence().toSet()
         assertEquals(
             "请求体字段必须只有这几个：$keys",
-            setOf("model", "temperature", "max_tokens", "messages"), keys
+            setOf("model", "temperature", "max_tokens", "thinking", "messages"), keys
         )
         assertEquals("deepseek-v4.1-flash", json.getString("model"))
+        assertEquals("disabled", json.getJSONObject("thinking").getString("type"))
 
         // 结构上不得出现任何图像 / 路径 / Key 痕迹
         listOf(

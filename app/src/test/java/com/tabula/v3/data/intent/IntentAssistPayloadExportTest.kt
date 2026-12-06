@@ -165,11 +165,13 @@ class IntentAssistPayloadExportTest {
         }
 
         val parsed = JSONObject(payload)
-        val allowed = setOf("model", "temperature", "max_tokens", "messages")
+        val allowed = setOf("model", "temperature", "max_tokens", "thinking", "messages")
         parsed.keys().forEach { key ->
             assertTrue("请求体出现了非预期字段 $key", key in allowed)
         }
-        assertEquals("deepseek-chat", parsed.getString("model"))
+        assertEquals("deepseek-flash", parsed.getString("model"))
+        assertEquals(80, parsed.getInt("max_tokens"))
+        assertEquals("disabled", parsed.getJSONObject("thinking").getString("type"))
     }
 
     // ==================== 导出给在线试点 ====================
@@ -244,5 +246,21 @@ class IntentAssistPayloadExportTest {
             return (0 until array.length()).map { array.getString(it) }
         }
         return emptyList()
+    }
+
+    @Test
+    fun detailedLongOcrDisablesThinkingOnOfficialFlash() = kotlinx.coroutines.runBlocking {
+        val transport = RecordingTransport()
+        val assist = DeepSeekTextAssist(keyStore(withKey = true), true, transport)
+        val lines = List(130) { "页面介绍：轻便收纳盒有多个尺寸，供浏览使用。" }
+        val snippet = IntentTextSanitizer.sanitizeForDetailedAssistant(lines)
+        assertTrue(snippet.sendable)
+        assist.classify(snippet)
+
+        val body = JSONObject(transport.payloads.single())
+        assertEquals("deepseek-flash", body.getString("model"))
+        assertEquals(80, body.getInt("max_tokens"))
+        assertEquals("disabled", body.getJSONObject("thinking").getString("type"))
+        assertEquals(snippet.lines.joinToString("\n"), body.getJSONArray("messages").getJSONObject(1).getString("content"))
     }
 }

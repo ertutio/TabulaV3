@@ -16,7 +16,7 @@ import kotlinx.coroutines.withContext
  * | 项目 | DeepSeek | OpenCode Go |
  * | --- | --- | --- |
  * | Base URL | `https://api.deepseek.com` | `https://opencode.ai/inference/go/openai/v1` |
- * | 模型 | `deepseek-chat` | `deepseek-v4.1-flash` / `deepseek-v4-pro` |
+ * | 模型 | `deepseek-flash` | `deepseek-v4.1-flash` / `deepseek-v4-pro` |
  * | 额外头 | 无 | **`x-opencode-session: ses_…`（缺了直接 400）** |
  * | User-Agent | 默认 | **必须自有标识**（官方明确不接受通用 SDK/HTTP 库名） |
  *
@@ -216,7 +216,7 @@ class OpenCodeGoTextAssist(
      * 请求体。**唯一**写入用户文字的地方，输入已过
      * [IntentTextSanitizer] 脱敏，且符合所选模式的输入上限。
      *
-     * 字段固定为 model / temperature / max_tokens / messages —— 与 DeepSeek 实现一致，
+     * 字段仅含模型参数和文字消息，
      * 不新增任何可能携带图像或路径的槽位。
      */
     private fun buildPayload(snippet: IntentTextSanitizer.SanitizedSnippet): String {
@@ -224,7 +224,9 @@ class OpenCodeGoTextAssist(
         val prompt = if (snippet.detailed) IntentAssistPrompt.DETAILED_SYSTEM_PROMPT else IntentAssistPrompt.SYSTEM_PROMPT
         val system = IntentAssistPrompt.escape(prompt)
         val user = IntentAssistPrompt.escape(joined)
-        return """{"model":"$model","temperature":0,"max_tokens":80,"messages":[""" +
+        // Flash can spend all 80 output tokens thinking and return no final code for long OCR.
+        val thinking = if (model == DEFAULT_MODEL) """"thinking":{"type":"disabled"},""" else ""
+        return """{"model":"$model","temperature":0,"max_tokens":80,$thinking"messages":[""" +
             """{"role":"system","content":"$system"},""" +
             """{"role":"user","content":"$user"}]}"""
     }

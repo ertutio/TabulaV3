@@ -152,7 +152,7 @@ class DeepSeekTextAssist(
         // 手工拼 JSON：只有两个字段会被插入，且都做过转义，避免引入序列化库
         val system = escape(if (snippet.detailed) IntentAssistPrompt.DETAILED_SYSTEM_PROMPT else SYSTEM_PROMPT)
         val user = escape(joined)
-        return """{"model":"$model","temperature":0,"max_tokens":80,"messages":[""" +
+        return """{"model":"$model","temperature":0,"max_tokens":80,"thinking":{"type":"disabled"},"messages":[""" +
             """{"role":"system","content":"$system"},""" +
             """{"role":"user","content":"$user"}]}"""
     }
@@ -189,7 +189,7 @@ class DeepSeekTextAssist(
         }
 
         const val DEFAULT_BASE_URL = "https://api.deepseek.com"
-        const val DEFAULT_MODEL = "deepseek-chat"
+        const val DEFAULT_MODEL = "deepseek-flash"
         const val DEFAULT_TIMEOUT_MILLIS = 8_000
 
         /**

@@ -21,14 +21,12 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
@@ -178,26 +176,8 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val isDarkTheme = LocalIsDarkTheme.current
-    val isLiquidGlass = LocalLiquidGlassEnabled.current
-    
-    val colors = MaterialTheme.colorScheme
-    val backgroundColor = when {
-        isLiquidGlass -> colors.background
-        isDarkTheme -> Color.Black
-        else -> Color(0xFFF2F2F7) // iOS 风格背景灰
-    }
-    val cardColor = when {
-        isLiquidGlass -> colors.surface
-        isDarkTheme -> Color(0xFF1C1C1E)
-        else -> Color.White
-    }
-    val textColor = when {
-        isLiquidGlass -> colors.onSurface
-        isDarkTheme -> Color.White
-        else -> Color.Black
-    }
-    val secondaryTextColor = if (isLiquidGlass) colors.onSurfaceVariant else Color(0xFF8E8E93)
-    
+    val (backgroundColor, cardColor, textColor, secondaryTextColor) = settingsColors()
+
     // 品牌强调色
     val accentColor = TabulaColors.EyeGold
     
@@ -309,10 +289,8 @@ fun SettingsScreen(
 
             Spacer(modifier = Modifier.height(28.dp))
 
-            // ========== 浏览体验 ==========
-            SectionHeader("浏览体验", textColor)
-            
-            SettingsGroup(cardColor) {
+            SectionHeader("整理", textColor)
+            Column {
                 SettingsItem(
                     icon = Icons.Outlined.CleaningServices,
                     iconTint = Color(0xFFFF9500), // Orange
@@ -341,8 +319,11 @@ fun SettingsScreen(
                     }
                 )
 
-                Divider(isDarkTheme)
+            }
 
+            Spacer(modifier = Modifier.height(28.dp))
+            SectionHeader("浏览体验", textColor)
+            Column {
                 SettingsItem(
                     icon = Icons.Outlined.Widgets,
                     iconTint = Color(0xFF0A84FF), // Blue
@@ -732,10 +713,6 @@ fun SettingsScreen(
 
 @Composable
 fun VibrationSoundScreen(
-    backgroundColor: Color,
-    cardColor: Color,
-    textColor: Color,
-    secondaryTextColor: Color,
     accentColor: Color,
     showMotionBadges: Boolean,
     playMotionSound: Boolean,
@@ -750,157 +727,117 @@ fun VibrationSoundScreen(
     onSwipeHapticsEnabledChange: (Boolean) -> Unit,
     onNavigateBack: () -> Unit
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(backgroundColor)
-            .statusBarsPadding()
-            // navigationBarsPadding 移到滚动内容底部，实现沉浸式效果
+    val context = LocalContext.current
+    val isDarkTheme = LocalIsDarkTheme.current
+    val (backgroundColor, cardColor, textColor, secondaryTextColor) = settingsColors()
+    val scrollState = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) }
+    SettingsPageLayout(
+        background = backgroundColor,
+        scrollState = scrollState,
+        header = { SettingsSubpageHeader("振动与声音", textColor, onNavigateBack) }
     ) {
-        val context = LocalContext.current
-        val isDarkTheme = LocalIsDarkTheme.current
-        // 顶部栏
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp)
-        ) {
-            IconButton(
-                onClick = {
-                    HapticFeedback.lightTap(context)
-                    onNavigateBack()
-                },
-                modifier = Modifier.align(Alignment.CenterStart)
+        Spacer(modifier = Modifier.height(12.dp))
+
+        // 声音区域
+        SectionHeader("声音", textColor)
+
+        SettingsGroup(cardColor) {
+            Column(
+                modifier = Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
-                    contentDescription = "返回",
-                    tint = textColor,
-                    modifier = Modifier.size(24.dp)
+                // Live 声音开关
+                BeautifulSwitchItem(
+                    icon = Icons.Outlined.Movie,
+                    iconTint = Color(0xFF30D158),
+                    title = "Live 声音",
+                    subtitle = "播放动态照片时发出声音",
+                    textColor = textColor,
+                    secondaryTextColor = secondaryTextColor,
+                    checked = playMotionSound,
+                    onCheckedChange = onPlayMotionSoundChange,
+                    enabled = showMotionBadges
+                )
+
+                Divider(isDarkTheme)
+
+                // 音量滑块
+                BeautifulSliderItem(
+                    icon = Icons.AutoMirrored.Outlined.VolumeUp,
+                    iconTint = Color(0xFF64D2FF),
+                    title = "Live 音量",
+                    value = motionSoundVolume,
+                    textColor = textColor,
+                    secondaryTextColor = secondaryTextColor,
+                    enabled = showMotionBadges && playMotionSound,
+                    accentColor = Color(0xFF64D2FF),
+                    onValueChange = onMotionSoundVolumeChange
                 )
             }
-            Text(
-                text = "振动与声音",
-                style = MaterialTheme.typography.titleLarge.copy(
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 20.sp
-                ),
-                color = textColor,
-                modifier = Modifier.align(Alignment.Center)
-            )
         }
 
-        // 使用 rememberSaveable 保存滚动位置
-        val scrollState = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) }
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(scrollState)
-                .padding(horizontal = 20.dp)
-        ) {
-            Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(28.dp))
 
-            // 声音区域
-            SectionHeader("声音", textColor)
-            
-            SettingsGroup(cardColor) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    // Live 声音开关
-                    BeautifulSwitchItem(
-                        icon = Icons.Outlined.Movie,
-                        iconTint = Color(0xFF30D158),
-                        title = "Live 声音",
-                        subtitle = "播放动态照片时发出声音",
-                        textColor = textColor,
-                        secondaryTextColor = secondaryTextColor,
-                        checked = playMotionSound,
-                        onCheckedChange = onPlayMotionSoundChange,
-                        enabled = showMotionBadges
-                    )
+        // 振动区域
+        SectionHeader("振动", textColor)
 
-                    Divider(isDarkTheme)
+        SettingsGroup(cardColor) {
+            Column(
+                modifier = Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                // 启用振动开关
+                BeautifulSwitchItem(
+                    icon = Icons.Outlined.Vibration,
+                    iconTint = Color(0xFFFF9F0A),
+                    title = "启用振动",
+                    subtitle = "触觉反馈让操作更有感觉",
+                    textColor = textColor,
+                    secondaryTextColor = secondaryTextColor,
+                    checked = hapticEnabled,
+                    onCheckedChange = onHapticEnabledChange
+                )
 
-                    // 音量滑块
-                    BeautifulSliderItem(
-                        icon = Icons.AutoMirrored.Outlined.VolumeUp,
-                        iconTint = Color(0xFF64D2FF),
-                        title = "Live 音量",
-                        value = motionSoundVolume,
-                        textColor = textColor,
-                        secondaryTextColor = secondaryTextColor,
-                        enabled = showMotionBadges && playMotionSound,
-                        accentColor = Color(0xFF64D2FF),
-                        onValueChange = onMotionSoundVolumeChange
-                    )
-                }
+                Divider(isDarkTheme)
+
+                // 振动强度滑块
+                BeautifulSliderItem(
+                    icon = Icons.Outlined.Speed,
+                    iconTint = Color(0xFFFF9F0A),
+                    title = "振动强度",
+                    value = hapticStrength,
+                    textColor = textColor,
+                    secondaryTextColor = secondaryTextColor,
+                    enabled = hapticEnabled,
+                    accentColor = Color(0xFFFF9F0A),
+                    onValueChange = onHapticStrengthChange,
+                    previewHaptics = true,
+                    previewStep = 5,
+                    onPreviewHaptic = { strength ->
+                        // 使用专门的强度预览方法，带节流和最小强度保证
+                        HapticFeedback.strengthPreview(context, strength)
+                    }
+                )
+
+                Divider(isDarkTheme)
+
+                // 滑动卡片振动开关
+                BeautifulSwitchItem(
+                    icon = Icons.Outlined.SwipeRight,
+                    iconTint = Color(0xFFFF6B35),
+                    title = "滑动卡片振动",
+                    subtitle = "滑动卡片时产生振动反馈",
+                    textColor = textColor,
+                    secondaryTextColor = secondaryTextColor,
+                    checked = swipeHapticsEnabled,
+                    onCheckedChange = onSwipeHapticsEnabledChange,
+                    enabled = hapticEnabled
+                )
             }
-
-            Spacer(modifier = Modifier.height(28.dp))
-
-            // 振动区域
-            SectionHeader("振动", textColor)
-            
-            SettingsGroup(cardColor) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    // 启用振动开关
-                    BeautifulSwitchItem(
-                        icon = Icons.Outlined.Vibration,
-                        iconTint = Color(0xFFFF9F0A),
-                        title = "启用振动",
-                        subtitle = "触觉反馈让操作更有感觉",
-                        textColor = textColor,
-                        secondaryTextColor = secondaryTextColor,
-                        checked = hapticEnabled,
-                        onCheckedChange = onHapticEnabledChange
-                    )
-
-                    Divider(isDarkTheme)
-
-                    // 振动强度滑块
-                    BeautifulSliderItem(
-                        icon = Icons.Outlined.Speed,
-                        iconTint = Color(0xFFFF9F0A),
-                        title = "振动强度",
-                        value = hapticStrength,
-                        textColor = textColor,
-                        secondaryTextColor = secondaryTextColor,
-                        enabled = hapticEnabled,
-                        accentColor = Color(0xFFFF9F0A),
-                        onValueChange = onHapticStrengthChange,
-                        previewHaptics = true,
-                        previewStep = 5,
-                        onPreviewHaptic = { strength -> 
-                            // 使用专门的强度预览方法，带节流和最小强度保证
-                            HapticFeedback.strengthPreview(context, strength)
-                        }
-                    )
-
-                    Divider(isDarkTheme)
-
-                    // 滑动卡片振动开关
-                    BeautifulSwitchItem(
-                        icon = Icons.Outlined.SwipeRight,
-                        iconTint = Color(0xFFFF6B35),
-                        title = "滑动卡片振动",
-                        subtitle = "滑动卡片时产生振动反馈",
-                        textColor = textColor,
-                        secondaryTextColor = secondaryTextColor,
-                        checked = swipeHapticsEnabled,
-                        onCheckedChange = onSwipeHapticsEnabledChange,
-                        enabled = hapticEnabled
-                    )
-                }
-            }
-
-            // 底部留出导航栏空间，实现沉浸式效果
-            Spacer(modifier = Modifier.height(28.dp).navigationBarsPadding())
         }
+
+        // 底部留出导航栏空间，实现沉浸式效果
+        Spacer(modifier = Modifier.height(28.dp).navigationBarsPadding())
     }
 }
 
@@ -909,10 +846,6 @@ fun VibrationSoundScreen(
  */
 @Composable
 fun DisplaySettingsScreen(
-    backgroundColor: Color,
-    cardColor: Color,
-    textColor: Color,
-    secondaryTextColor: Color,
     accentColor: Color,
     // 每组数量
     batchSize: Int,
@@ -938,232 +871,193 @@ fun DisplaySettingsScreen(
     // 每组数量选择底栏
     var showBatchSizeSheet by remember { mutableStateOf(false) }
     
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(backgroundColor)
-            .statusBarsPadding()
+    val (backgroundColor, cardColor, textColor, secondaryTextColor) = settingsColors()
+    val scrollState = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) }
+    SettingsPageLayout(
+        background = backgroundColor,
+        scrollState = scrollState,
+        header = { SettingsSubpageHeader("显示设置", textColor, onNavigateBack) }
     ) {
-        // 顶部栏
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp)
-        ) {
-            IconButton(
+        Spacer(modifier = Modifier.height(12.dp))
+
+        // ========== 每组数量 ==========
+        SectionHeader("每组数量", textColor)
+        SettingsGroup(cardColor) {
+            SettingsItem(
+                icon = Icons.Outlined.Numbers,
+                iconTint = Color(0xFF30D158), // Green
+                title = "每组显示数量",
+                value = "$batchSize 张",
+                textColor = textColor,
+                secondaryTextColor = secondaryTextColor,
                 onClick = {
                     HapticFeedback.lightTap(context)
-                    onNavigateBack()
-                },
-                modifier = Modifier.align(Alignment.CenterStart)
+                    showBatchSizeSheet = true
+                }
+            )
+
+            // 说明
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 12.dp)
             ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
-                    contentDescription = "返回",
-                    tint = textColor,
-                    modifier = Modifier.size(24.dp)
+                Text(
+                    text = "每次加载的照片数量，数量越多浏览越连贯，但加载时间可能更长",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = secondaryTextColor.settingsDescriptionColor()
                 )
             }
-            Text(
-                text = "显示设置",
-                style = MaterialTheme.typography.titleLarge.copy(
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 20.sp
-                ),
-                color = textColor,
-                modifier = Modifier.align(Alignment.Center)
+        }
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        // ========== 卡片样式 ==========
+        SectionHeader("卡片样式", textColor)
+        SettingsGroup(cardColor) {
+            CardStyleOptionItem(
+                title = "固定样式",
+                description = "所有卡片统一 3:4 比例",
+                isSelected = cardStyleMode == CardStyleMode.FIXED,
+                textColor = textColor,
+                secondaryTextColor = secondaryTextColor,
+                onClick = {
+                    HapticFeedback.lightTap(context)
+                    onCardStyleModeChange(CardStyleMode.FIXED)
+                }
+            )
+
+            Divider(isDarkTheme)
+
+            CardStyleOptionItem(
+                title = "自适应样式",
+                description = "根据图片比例动态调整卡片大小",
+                isSelected = cardStyleMode == CardStyleMode.ADAPTIVE,
+                textColor = textColor,
+                secondaryTextColor = secondaryTextColor,
+                onClick = {
+                    HapticFeedback.lightTap(context)
+                    onCardStyleModeChange(CardStyleMode.ADAPTIVE)
+                }
             )
         }
 
-        // 使用 rememberSaveable 保存滚动位置
-        val scrollState = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) }
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(scrollState)
-                .padding(horizontal = 20.dp)
-        ) {
-            Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(24.dp))
 
-            // ========== 每组数量 ==========
-            SectionHeader("每组数量", textColor)
-            SettingsGroup(cardColor) {
-                SettingsItem(
-                    icon = Icons.Outlined.Numbers,
-                    iconTint = Color(0xFF30D158), // Green
-                    title = "每组显示数量",
-                    value = "$batchSize 张",
-                    textColor = textColor,
-                    secondaryTextColor = secondaryTextColor,
-                    onClick = {
-                        HapticFeedback.lightTap(context)
-                        showBatchSizeSheet = true
-                    }
-                )
-                
-                // 说明
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = 12.dp)
-                ) {
-                    Text(
-                        text = "每次加载的照片数量，数量越多浏览越连贯，但加载时间可能更长",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = secondaryTextColor.copy(alpha = 0.7f)
-                    )
+        // ========== 切换样式 ==========
+        SectionHeader("切换样式", textColor)
+        SettingsGroup(cardColor) {
+            CardStyleOptionItem(
+                title = "流转模式",
+                description = "左右滑动循环切换，卡片插入底部",
+                isSelected = swipeStyle == SwipeStyle.SHUFFLE,
+                textColor = textColor,
+                secondaryTextColor = secondaryTextColor,
+                onClick = {
+                    HapticFeedback.lightTap(context)
+                    onSwipeStyleChange(SwipeStyle.SHUFFLE)
                 }
-            }
+            )
 
-            Spacer(modifier = Modifier.height(24.dp))
+            Divider(isDarkTheme)
 
-            // ========== 卡片样式 ==========
-            SectionHeader("卡片样式", textColor)
-            SettingsGroup(cardColor) {
-                CardStyleOptionItem(
-                    title = "固定样式",
-                    description = "所有卡片统一 3:4 比例",
-                    isSelected = cardStyleMode == CardStyleMode.FIXED,
-                    textColor = textColor,
-                    secondaryTextColor = secondaryTextColor,
-                    onClick = {
-                        HapticFeedback.lightTap(context)
-                        onCardStyleModeChange(CardStyleMode.FIXED)
-                    }
-                )
-                
-                Divider(isDarkTheme)
-                
-                CardStyleOptionItem(
-                    title = "自适应样式",
-                    description = "根据图片比例动态调整卡片大小",
-                    isSelected = cardStyleMode == CardStyleMode.ADAPTIVE,
-                    textColor = textColor,
-                    secondaryTextColor = secondaryTextColor,
-                    onClick = {
-                        HapticFeedback.lightTap(context)
-                        onCardStyleModeChange(CardStyleMode.ADAPTIVE)
-                    }
-                )
-            }
-
-            Spacer(modifier = Modifier.height(24.dp))
-
-            // ========== 切换样式 ==========
-            SectionHeader("切换样式", textColor)
-            SettingsGroup(cardColor) {
-                CardStyleOptionItem(
-                    title = "流转模式",
-                    description = "左右滑动循环切换，卡片插入底部",
-                    isSelected = swipeStyle == SwipeStyle.SHUFFLE,
-                    textColor = textColor,
-                    secondaryTextColor = secondaryTextColor,
-                    onClick = {
-                        HapticFeedback.lightTap(context)
-                        onSwipeStyleChange(SwipeStyle.SHUFFLE)
-                    }
-                )
-                
-                Divider(isDarkTheme)
-                
-                CardStyleOptionItem(
-                    title = "轻掠模式",
-                    description = "右滑发牌飞出，左滑收牌飞回",
-                    isSelected = swipeStyle == SwipeStyle.DRAW,
-                    textColor = textColor,
-                    secondaryTextColor = secondaryTextColor,
-                    onClick = {
-                        HapticFeedback.lightTap(context)
-                        onSwipeStyleChange(SwipeStyle.DRAW)
-                    }
-                )
-            }
-
-            Spacer(modifier = Modifier.height(24.dp))
-
-            // ========== 标识显示 ==========
-            SectionHeader("标识显示", textColor)
-            SettingsGroup(cardColor) {
-                SettingsSwitchItem(
-                    icon = Icons.Outlined.Image,
-                    iconTint = Color(0xFF0A84FF), // Blue
-                    title = "显示 HDR 标识",
-                    textColor = textColor,
-                    checked = showHdrBadges,
-                    onCheckedChange = {
-                        HapticFeedback.lightTap(context)
-                        onShowHdrBadgesChange(it)
-                    }
-                )
-
-                Divider(isDarkTheme)
-
-                SettingsSwitchItem(
-                    icon = Icons.Outlined.Movie,
-                    iconTint = Color(0xFF30D158), // Green
-                    title = "显示 Live 照片",
-                    textColor = textColor,
-                    checked = showMotionBadges,
-                    onCheckedChange = {
-                        HapticFeedback.lightTap(context)
-                        onShowMotionBadgesChange(it)
-                    }
-                )
-            }
-
-            Spacer(modifier = Modifier.height(24.dp))
-
-            // ========== 快捷操作按钮 ==========
-            SectionHeader("快捷操作", textColor)
-            SettingsGroup(cardColor) {
-                SettingsSwitchItem(
-                    icon = Icons.Outlined.TouchApp,
-                    iconTint = Color(0xFF30D158), // Green
-                    title = "快捷操作按钮",
-                    textColor = textColor,
-                    checked = quickActionEnabled,
-                    onCheckedChange = onQuickActionEnabledChange
-                )
-                
-                // 说明
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = 12.dp)
-                ) {
-                    Text(
-                        text = "在浏览照片时显示快捷按钮，点击左侧上一张，右侧下一张。长按可拖动调整位置。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = secondaryTextColor.copy(alpha = 0.7f)
-                    )
+            CardStyleOptionItem(
+                title = "轻掠模式",
+                description = "右滑发牌飞出，左滑收牌飞回",
+                isSelected = swipeStyle == SwipeStyle.DRAW,
+                textColor = textColor,
+                secondaryTextColor = secondaryTextColor,
+                onClick = {
+                    HapticFeedback.lightTap(context)
+                    onSwipeStyleChange(SwipeStyle.DRAW)
                 }
-                
-                if (quickActionEnabled) {
-                    Divider(isDarkTheme)
-                    
-                    SettingsItem(
-                        icon = Icons.Outlined.Refresh,
-                        iconTint = Color(0xFFFF9F0A), // Orange
-                        title = "重置按钮位置",
-                        value = "",
-                        textColor = textColor,
-                        secondaryTextColor = secondaryTextColor,
-                        onClick = {
-                            HapticFeedback.lightTap(context)
-                            onResetButtonPosition()
-                            Toast.makeText(context, "按钮位置已重置", Toast.LENGTH_SHORT).show()
-                        }
-                    )
-                }
-            }
-
-            // 底部留出导航栏空间，实现沉浸式效果
-            Spacer(modifier = Modifier.height(28.dp).navigationBarsPadding())
+            )
         }
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        // ========== 标识显示 ==========
+        SectionHeader("标识显示", textColor)
+        SettingsGroup(cardColor) {
+            SettingsSwitchItem(
+                icon = Icons.Outlined.Image,
+                iconTint = Color(0xFF0A84FF), // Blue
+                title = "显示 HDR 标识",
+                textColor = textColor,
+                checked = showHdrBadges,
+                onCheckedChange = {
+                    HapticFeedback.lightTap(context)
+                    onShowHdrBadgesChange(it)
+                }
+            )
+
+            Divider(isDarkTheme)
+
+            SettingsSwitchItem(
+                icon = Icons.Outlined.Movie,
+                iconTint = Color(0xFF30D158), // Green
+                title = "显示 Live 照片",
+                textColor = textColor,
+                checked = showMotionBadges,
+                onCheckedChange = {
+                    HapticFeedback.lightTap(context)
+                    onShowMotionBadgesChange(it)
+                }
+            )
+        }
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        // ========== 快捷操作按钮 ==========
+        SectionHeader("快捷操作", textColor)
+        SettingsGroup(cardColor) {
+            SettingsSwitchItem(
+                icon = Icons.Outlined.TouchApp,
+                iconTint = Color(0xFF30D158), // Green
+                title = "快捷操作按钮",
+                textColor = textColor,
+                checked = quickActionEnabled,
+                onCheckedChange = onQuickActionEnabledChange
+            )
+
+            // 说明
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 12.dp)
+            ) {
+                Text(
+                    text = "在浏览照片时显示快捷按钮，点击左侧上一张，右侧下一张。长按可拖动调整位置。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = secondaryTextColor.settingsDescriptionColor()
+                )
+            }
+
+            if (quickActionEnabled) {
+                Divider(isDarkTheme)
+                
+                SettingsItem(
+                    icon = Icons.Outlined.Refresh,
+                    iconTint = Color(0xFFFF9F0A), // Orange
+                    title = "重置按钮位置",
+                    value = "",
+                    textColor = textColor,
+                    secondaryTextColor = secondaryTextColor,
+                    onClick = {
+                        HapticFeedback.lightTap(context)
+                        onResetButtonPosition()
+                        Toast.makeText(context, "按钮位置已重置", Toast.LENGTH_SHORT).show()
+                    }
+                )
+            }
+        }
+
+        // 底部留出导航栏空间，实现沉浸式效果
+        Spacer(modifier = Modifier.height(28.dp).navigationBarsPadding())
     }
-    
+
     // 每组数量选择底栏
     if (showBatchSizeSheet) {
         CustomBottomSheet(
@@ -1230,10 +1124,6 @@ private fun CardStyleOptionItem(
 
 @Composable
 fun LabScreen(
-    backgroundColor: Color,
-    cardColor: Color,
-    textColor: Color,
-    secondaryTextColor: Color,
     fluidCloudEnabled: Boolean,
     onFluidCloudEnabledChange: (Boolean) -> Unit,
     liquidGlassLabEnabled: Boolean = false,
@@ -1257,255 +1147,215 @@ fun LabScreen(
     // 检测是否为 Android 15+ (API 35+)
     val isAndroid15OrAbove = Build.VERSION.SDK_INT >= 35
     
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(backgroundColor)
-            .statusBarsPadding()
-            // navigationBarsPadding 移到滚动内容底部，实现沉浸式效果
+    val (backgroundColor, cardColor, textColor, secondaryTextColor) = settingsColors()
+    val scrollState = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) }
+    SettingsPageLayout(
+        background = backgroundColor,
+        scrollState = scrollState,
+        header = { SettingsSubpageHeader("实验室", textColor, onNavigateBack) }
     ) {
-        // 顶部栏
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp)
-        ) {
-            IconButton(
+        Spacer(modifier = Modifier.height(12.dp))
+
+        // 实验室说明
+        Text(
+            text = "这里是一些实验性功能，可能不稳定或在未来版本中更改。",
+            style = MaterialTheme.typography.bodySmall,
+            color = secondaryTextColor.settingsDescriptionColor(),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+        )
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        // ========== 液态玻璃主题 (Android 15+) ==========
+        SectionHeader("液态玻璃", textColor)
+        SettingsGroup(cardColor) {
+            SettingsSwitchItem(
+                icon = Icons.Outlined.DarkMode,
+                iconTint = Color(0xFF667EEA), // 靛蓝紫
+                title = "液态玻璃主题",
+                textColor = textColor,
+                checked = isAndroid15OrAbove && liquidGlassLabEnabled,
+                onCheckedChange = { enabled ->
+                    HapticFeedback.lightTap(context)
+                    onLiquidGlassLabEnabledChange(enabled)
+                },
+                enabled = isAndroid15OrAbove
+            )
+
+            // 液态玻璃说明
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 12.dp)
+            ) {
+                Text(
+                    text = if (isAndroid15OrAbove) {
+                        "实验性效果，默认关闭，可随时切换。"
+                    } else {
+                        "液态玻璃需要 Android 15 或更高版本，当前使用普通样式。"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = secondaryTextColor.settingsDescriptionColor()
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(28.dp))
+
+        SectionHeader("模拟流体云", textColor)
+        SettingsGroup(cardColor) {
+            SettingsSwitchItem(
+                icon = Icons.Outlined.Cloud,
+                iconTint = Color(0xFF5E5CE6), // Indigo
+                title = "启用模拟流体云",
+                textColor = textColor,
+                checked = fluidCloudEnabled,
+                onCheckedChange = onFluidCloudEnabledChange
+            )
+
+            // 流体云说明
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 12.dp)
+            ) {
+                Text(
+                    text = "退出应用时在状态栏显示剩余照片数量（模拟流体云效果）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = secondaryTextColor.settingsDescriptionColor()
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(28.dp))
+
+        // ========== 标签收纳样式 ==========
+        SectionHeader("标签收纳", textColor)
+        SettingsGroup(cardColor) {
+            CardStyleOptionItem(
+                title = "下滑自动选择",
+                description = "下滑卡片时标签自动切换，松手归类",
+                isSelected = tagSelectionMode == TagSelectionMode.SWIPE_AUTO,
+                textColor = textColor,
+                secondaryTextColor = secondaryTextColor,
                 onClick = {
                     HapticFeedback.lightTap(context)
-                    onNavigateBack()
-                },
-                modifier = Modifier.align(Alignment.CenterStart)
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
-                    contentDescription = "返回",
-                    tint = textColor,
-                    modifier = Modifier.size(24.dp)
-                )
-            }
-            Text(
-                text = "实验室",
-                style = MaterialTheme.typography.titleLarge.copy(
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 20.sp
-                ),
-                color = textColor,
-                modifier = Modifier.align(Alignment.Center)
+                    onTagSelectionModeChange(TagSelectionMode.SWIPE_AUTO)
+                }
+            )
+
+            Divider(isDarkTheme)
+
+            CardStyleOptionItem(
+                title = "固定标签点击",
+                description = "标签固定显示在底部，点击即可归类",
+                isSelected = tagSelectionMode == TagSelectionMode.FIXED_TAP,
+                textColor = textColor,
+                secondaryTextColor = secondaryTextColor,
+                onClick = {
+                    HapticFeedback.lightTap(context)
+                    onTagSelectionModeChange(TagSelectionMode.FIXED_TAP)
+                }
+            )
+
+            Divider(isDarkTheme)
+
+            CardStyleOptionItem(
+                title = "弹层列表选择",
+                description = "下滑弹出图集列表，适合大量图集",
+                isSelected = tagSelectionMode == TagSelectionMode.LIST_POPUP,
+                textColor = textColor,
+                secondaryTextColor = secondaryTextColor,
+                onClick = {
+                    HapticFeedback.lightTap(context)
+                    onTagSelectionModeChange(TagSelectionMode.LIST_POPUP)
+                }
             )
         }
 
-        // 使用 rememberSaveable 保存滚动位置
-        val scrollState = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) }
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(scrollState)
-                .padding(horizontal = 20.dp)
-        ) {
-            Spacer(modifier = Modifier.height(12.dp))
-            
-            // 实验室说明
-            Text(
-                text = "这里是一些实验性功能，可能不稳定或在未来版本中更改。",
-                style = MaterialTheme.typography.bodySmall,
-                color = secondaryTextColor.copy(alpha = 0.7f),
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-            )
-
+        // 下滑自动选择模式的详细设置
+        if (tagSelectionMode == TagSelectionMode.SWIPE_AUTO) {
             Spacer(modifier = Modifier.height(16.dp))
 
-            // ========== 液态玻璃主题 (Android 15+) ==========
-            SectionHeader("液态玻璃", textColor)
             SettingsGroup(cardColor) {
-                SettingsSwitchItem(
-                    icon = Icons.Outlined.DarkMode,
-                    iconTint = Color(0xFF667EEA), // 靛蓝紫
-                    title = "液态玻璃主题",
-                    textColor = textColor,
-                    checked = isAndroid15OrAbove && liquidGlassLabEnabled,
-                    onCheckedChange = { enabled ->
-                        HapticFeedback.lightTap(context)
-                        onLiquidGlassLabEnabledChange(enabled)
-                    },
-                    enabled = isAndroid15OrAbove
-                )
-                
-                // 液态玻璃说明
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = 12.dp)
-                ) {
-                    Text(
-                        text = if (isAndroid15OrAbove) {
-                            "实验性效果，默认关闭，可随时切换。"
-                        } else {
-                            "液态玻璃需要 Android 15 或更高版本，当前使用普通样式。"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = secondaryTextColor.copy(alpha = 0.7f)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(28.dp))
-
-            SectionHeader("模拟流体云", textColor)
-            SettingsGroup(cardColor) {
-                SettingsSwitchItem(
-                    icon = Icons.Outlined.Cloud,
-                    iconTint = Color(0xFF5E5CE6), // Indigo
-                    title = "启用模拟流体云",
-                    textColor = textColor,
-                    checked = fluidCloudEnabled,
-                    onCheckedChange = onFluidCloudEnabledChange
-                )
-                
-                // 流体云说明
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = 12.dp)
-                ) {
-                    Text(
-                        text = "退出应用时在状态栏显示剩余照片数量（模拟流体云效果）",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = secondaryTextColor.copy(alpha = 0.7f)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(28.dp))
-
-            // ========== 标签收纳样式 ==========
-            SectionHeader("标签收纳", textColor)
-            SettingsGroup(cardColor) {
-                CardStyleOptionItem(
-                    title = "下滑自动选择",
-                    description = "下滑卡片时标签自动切换，松手归类",
-                    isSelected = tagSelectionMode == TagSelectionMode.SWIPE_AUTO,
+                // 切换速度滑块
+                TagSettingSliderItem(
+                    title = "切换速度",
+                    description = "数值越大，滑动时标签切换越灵敏",
+                    value = tagSwitchSpeed,
+                    valueRange = 0.5f..2.0f,
+                    steps = 5,
+                    valueText = String.format("%.1fx", tagSwitchSpeed),
                     textColor = textColor,
                     secondaryTextColor = secondaryTextColor,
-                    onClick = {
-                        HapticFeedback.lightTap(context)
-                        onTagSelectionModeChange(TagSelectionMode.SWIPE_AUTO)
-                    }
+                    onValueChange = onTagSwitchSpeedChange
                 )
                 
                 Divider(isDarkTheme)
                 
-                CardStyleOptionItem(
-                    title = "固定标签点击",
-                    description = "标签固定显示在底部，点击即可归类",
-                    isSelected = tagSelectionMode == TagSelectionMode.FIXED_TAP,
+                // 每行标签数滑块
+                TagSettingSliderItem(
+                    title = "每行标签数",
+                    description = "下滑归类时每行显示的标签数量",
+                    value = tagsPerRow.toFloat(),
+                    valueRange = 4f..10f,
+                    steps = 5,
+                    valueText = "${tagsPerRow}个",
                     textColor = textColor,
                     secondaryTextColor = secondaryTextColor,
-                    onClick = {
-                        HapticFeedback.lightTap(context)
-                        onTagSelectionModeChange(TagSelectionMode.FIXED_TAP)
-                    }
-                )
-                
-                Divider(isDarkTheme)
-                
-                CardStyleOptionItem(
-                    title = "弹层列表选择",
-                    description = "下滑弹出图集列表，适合大量图集",
-                    isSelected = tagSelectionMode == TagSelectionMode.LIST_POPUP,
-                    textColor = textColor,
-                    secondaryTextColor = secondaryTextColor,
-                    onClick = {
-                        HapticFeedback.lightTap(context)
-                        onTagSelectionModeChange(TagSelectionMode.LIST_POPUP)
-                    }
+                    onValueChange = { onTagsPerRowChange(it.roundToInt()) }
                 )
             }
-            
-            // 下滑自动选择模式的详细设置
-            if (tagSelectionMode == TagSelectionMode.SWIPE_AUTO) {
-                Spacer(modifier = Modifier.height(16.dp))
-                
-                SettingsGroup(cardColor) {
-                    // 切换速度滑块
-                    TagSettingSliderItem(
-                        title = "切换速度",
-                        description = "数值越大，滑动时标签切换越灵敏",
-                        value = tagSwitchSpeed,
-                        valueRange = 0.5f..2.0f,
-                        steps = 5,
-                        valueText = String.format("%.1fx", tagSwitchSpeed),
-                        textColor = textColor,
-                        secondaryTextColor = secondaryTextColor,
-                        onValueChange = onTagSwitchSpeedChange
-                    )
-                    
-                    Divider(isDarkTheme)
-                    
-                    // 每行标签数滑块
-                    TagSettingSliderItem(
-                        title = "每行标签数",
-                        description = "下滑归类时每行显示的标签数量",
-                        value = tagsPerRow.toFloat(),
-                        valueRange = 4f..10f,
-                        steps = 5,
-                        valueText = "${tagsPerRow}个",
-                        textColor = textColor,
-                        secondaryTextColor = secondaryTextColor,
-                        onValueChange = { onTagsPerRowChange(it.roundToInt()) }
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(28.dp))
-
-            // ========== 桌面小组件 ==========
-            SectionHeader("桌面小组件", textColor)
-            SettingsGroup(cardColor) {
-                // 检测小组件是否已添加
-                val appWidgetManager = AppWidgetManager.getInstance(context)
-                val widgetComponent = ComponentName(context, TabulaWidgetProvider::class.java)
-                val widgetIds = appWidgetManager.getAppWidgetIds(widgetComponent)
-                val isWidgetAdded = widgetIds.isNotEmpty()
-                
-                SettingsItem(
-                    icon = Icons.Outlined.Widgets,
-                    iconTint = Color(0xFF30D158), // Green
-                    title = "添加桌面小组件",
-                    value = if (isWidgetAdded) "已添加 (${widgetIds.size})" else "去添加",
-                    textColor = textColor,
-                    secondaryTextColor = if (isWidgetAdded) Color(0xFF30D158) else secondaryTextColor,
-                    onClick = {
-                        HapticFeedback.lightTap(context)
-                        if (isWidgetAdded) {
-                            Toast.makeText(context, "小组件已添加到桌面", Toast.LENGTH_SHORT).show()
-                        } else {
-                            // 显示引导对话框
-                            showWidgetGuideSheet = true
-                        }
-                    }
-                )
-                
-                // 小组件说明
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = 12.dp)
-                ) {
-                    Text(
-                        text = "在桌面添加小组件，快速查看待整理照片数量",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = secondaryTextColor.copy(alpha = 0.7f)
-                    )
-                }
-            }
-
-            // 底部留出导航栏空间，实现沉浸式效果
-            Spacer(modifier = Modifier.height(28.dp).navigationBarsPadding())
         }
+
+        Spacer(modifier = Modifier.height(28.dp))
+
+        // ========== 桌面小组件 ==========
+        SectionHeader("桌面小组件", textColor)
+        SettingsGroup(cardColor) {
+            // 检测小组件是否已添加
+            val appWidgetManager = AppWidgetManager.getInstance(context)
+            val widgetComponent = ComponentName(context, TabulaWidgetProvider::class.java)
+            val widgetIds = appWidgetManager.getAppWidgetIds(widgetComponent)
+            val isWidgetAdded = widgetIds.isNotEmpty()
+
+            SettingsItem(
+                icon = Icons.Outlined.Widgets,
+                iconTint = Color(0xFF30D158), // Green
+                title = "添加桌面小组件",
+                value = if (isWidgetAdded) "已添加 (${widgetIds.size})" else "去添加",
+                textColor = textColor,
+                secondaryTextColor = if (isWidgetAdded) Color(0xFF30D158) else secondaryTextColor,
+                onClick = {
+                    HapticFeedback.lightTap(context)
+                    if (isWidgetAdded) {
+                        Toast.makeText(context, "小组件已添加到桌面", Toast.LENGTH_SHORT).show()
+                    } else {
+                        // 显示引导对话框
+                        showWidgetGuideSheet = true
+                    }
+                }
+            )
+
+            // 小组件说明
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 12.dp)
+            ) {
+                Text(
+                    text = "在桌面添加小组件，快速查看待整理照片数量",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = secondaryTextColor.settingsDescriptionColor()
+                )
+            }
+        }
+
+        // 底部留出导航栏空间，实现沉浸式效果
+        Spacer(modifier = Modifier.height(28.dp).navigationBarsPadding())
     }
     
     // 小组件添加引导对话框
@@ -1914,10 +1764,6 @@ private fun tryOpenWidgetPicker(context: android.content.Context, onSuccess: () 
  */
 @Composable
 fun ReminderSettingsScreen(
-    backgroundColor: Color,
-    cardColor: Color,
-    textColor: Color,
-    secondaryTextColor: Color,
     accentColor: Color,
     // 删除前确认
     showDeleteConfirm: Boolean,
@@ -1930,165 +1776,179 @@ fun ReminderSettingsScreen(
     val context = LocalContext.current
     val isDarkTheme = LocalIsDarkTheme.current
     
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(backgroundColor)
-            .statusBarsPadding()
+    val (backgroundColor, cardColor, textColor, secondaryTextColor) = settingsColors()
+    val scrollState = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) }
+    SettingsPageLayout(
+        background = backgroundColor,
+        scrollState = scrollState,
+        header = { SettingsSubpageHeader("提醒设置", textColor, onNavigateBack) }
     ) {
-        // 顶部栏
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp)
-        ) {
-            IconButton(
-                onClick = {
+        Spacer(modifier = Modifier.height(12.dp))
+
+        // ========== 删除前确认 ==========
+        SectionHeader("删除确认", textColor)
+        SettingsGroup(cardColor) {
+            SettingsSwitchItem(
+                icon = Icons.Outlined.Delete,
+                iconTint = Color(0xFFFF453A), // Red
+                title = "删除前确认",
+                textColor = textColor,
+                checked = showDeleteConfirm,
+                onCheckedChange = {
                     HapticFeedback.lightTap(context)
-                    onNavigateBack()
-                },
-                modifier = Modifier.align(Alignment.CenterStart)
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
-                    contentDescription = "返回",
-                    tint = textColor,
-                    modifier = Modifier.size(24.dp)
-                )
-            }
-            Text(
-                text = "提醒设置",
-                style = MaterialTheme.typography.titleLarge.copy(
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 20.sp
-                ),
-                color = textColor,
-                modifier = Modifier.align(Alignment.Center)
+                    onShowDeleteConfirmChange(it)
+                }
             )
-        }
 
-        // 使用 rememberSaveable 保存滚动位置
-        val scrollState = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) }
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(scrollState)
-                .padding(horizontal = 20.dp)
-        ) {
-            Spacer(modifier = Modifier.height(12.dp))
-
-            // ========== 删除前确认 ==========
-            SectionHeader("删除确认", textColor)
-            SettingsGroup(cardColor) {
-                SettingsSwitchItem(
-                    icon = Icons.Outlined.Delete,
-                    iconTint = Color(0xFFFF453A), // Red
-                    title = "删除前确认",
-                    textColor = textColor,
-                    checked = showDeleteConfirm,
-                    onCheckedChange = {
-                        HapticFeedback.lightTap(context)
-                        onShowDeleteConfirmChange(it)
-                    }
-                )
-                
-                // 说明文字
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = 12.dp)
-                ) {
-                    Text(
-                        text = "开启后，删除照片时会弹出确认对话框，防止误删",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = secondaryTextColor.copy(alpha = 0.7f)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(24.dp))
-
-            // ========== 原图删除提醒 ==========
-            SectionHeader("归档提醒", textColor)
-            SettingsGroup(cardColor) {
-                SettingsSwitchItem(
-                    icon = Icons.Outlined.Collections,
-                    iconTint = Color(0xFFFF9F0A), // Orange
-                    title = "切换图库时提醒删除原图",
-                    textColor = textColor,
-                    checked = sourceImageDeletionStrategy == SourceImageDeletionStrategy.ASK_EVERY_TIME,
-                    onCheckedChange = { enabled ->
-                        HapticFeedback.lightTap(context)
-                        val newStrategy = if (enabled) {
-                            SourceImageDeletionStrategy.ASK_EVERY_TIME
-                        } else {
-                            SourceImageDeletionStrategy.MANUAL_IN_ALBUMS
-                        }
-                        onSourceImageDeletionStrategyChange(newStrategy)
-                    }
-                )
-                
-                // 说明文字
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = 12.dp)
-                ) {
-                    Text(
-                        text = "归档照片到图集后，切换到图库界面时弹出提醒询问是否批量删除原图。关闭则需要手动处理。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = secondaryTextColor.copy(alpha = 0.7f)
-                    )
-                }
-            }
-            
-            Spacer(modifier = Modifier.height(20.dp))
-            
-            // 安全说明
+            // 说明文字
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xFFFF9F0A).copy(alpha = 0.1f))
-                    .padding(16.dp)
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 12.dp)
             ) {
-                Row(
-                    verticalAlignment = Alignment.Top
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Info,
-                        contentDescription = null,
-                        tint = Color(0xFFFF9F0A),
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column {
-                        Text(
-                            text = "安全提示",
-                            style = MaterialTheme.typography.bodyMedium.copy(
-                                fontWeight = FontWeight.Bold
-                            ),
-                            color = Color(0xFFFF9F0A)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "系统会确保照片已成功复制到图集后，才会提供删除原图的选项，避免照片丢失。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = textColor.copy(alpha = 0.8f)
-                        )
+                Text(
+                    text = "开启后，删除照片时会弹出确认对话框，防止误删",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = secondaryTextColor.settingsDescriptionColor()
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        // ========== 原图删除提醒 ==========
+        SectionHeader("归档提醒", textColor)
+        SettingsGroup(cardColor) {
+            SettingsSwitchItem(
+                icon = Icons.Outlined.Collections,
+                iconTint = Color(0xFFFF9F0A), // Orange
+                title = "切换图库时提醒删除原图",
+                textColor = textColor,
+                checked = sourceImageDeletionStrategy == SourceImageDeletionStrategy.ASK_EVERY_TIME,
+                onCheckedChange = { enabled ->
+                    HapticFeedback.lightTap(context)
+                    val newStrategy = if (enabled) {
+                        SourceImageDeletionStrategy.ASK_EVERY_TIME
+                    } else {
+                        SourceImageDeletionStrategy.MANUAL_IN_ALBUMS
                     }
+                    onSourceImageDeletionStrategyChange(newStrategy)
+                }
+            )
+
+            // 说明文字
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 12.dp)
+            ) {
+                Text(
+                    text = "归档照片到图集后，切换到图库界面时弹出提醒询问是否批量删除原图。关闭则需要手动处理。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = secondaryTextColor.settingsDescriptionColor()
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(20.dp))
+
+        // 安全说明
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0xFFFF9F0A).copy(alpha = 0.1f))
+                .padding(16.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.Top
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Info,
+                    contentDescription = null,
+                    tint = Color(0xFFFF9F0A),
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Column {
+                    Text(
+                        text = "安全提示",
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = Color(0xFFFF9F0A)
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "系统会确保照片已成功复制到图集后，才会提供删除原图的选项，避免照片丢失。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = textColor.copy(alpha = 0.8f)
+                    )
                 }
             }
-
-            // 底部留出导航栏空间，实现沉浸式效果
-            Spacer(modifier = Modifier.height(28.dp).navigationBarsPadding())
         }
+
+        // 底部留出导航栏空间，实现沉浸式效果
+        Spacer(modifier = Modifier.height(28.dp).navigationBarsPadding())
     }
 }
 
 // ========== 辅助组件 ==========
+
+private data class SettingsColors(
+    val background: Color,
+    val surface: Color,
+    val text: Color,
+    val secondaryText: Color
+)
+
+@Composable
+private fun settingsColors(): SettingsColors {
+    val colors = MaterialTheme.colorScheme
+    return when {
+        LocalLiquidGlassEnabled.current -> SettingsColors(
+            colors.background, colors.surface, colors.onSurface, colors.onSurfaceVariant
+        )
+        LocalIsDarkTheme.current -> SettingsColors(
+            Color.Black, Color(0xFF1C1C1E), Color.White, Color(0xFF8E8E93)
+        )
+        else -> SettingsColors(Color(0xFFF2F2F7), Color.White, Color.Black, Color(0xFF8E8E93))
+    }
+}
+
+@Composable
+private fun Color.settingsDescriptionColor(): Color =
+    if (LocalLiquidGlassEnabled.current) this else copy(alpha = 0.7f)
+
+@Composable
+private fun SettingsSubpageHeader(title: String, textColor: Color, onNavigateBack: () -> Unit) {
+    val context = LocalContext.current
+    Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+        IconButton(
+            onClick = {
+                HapticFeedback.lightTap(context)
+                onNavigateBack()
+            },
+            modifier = Modifier.align(Alignment.CenterStart)
+        ) {
+            Icon(
+                Icons.AutoMirrored.Outlined.ArrowBack,
+                contentDescription = "返回",
+                tint = textColor,
+                modifier = Modifier.size(24.dp)
+            )
+        }
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold, fontSize = 20.sp),
+            color = textColor,
+            modifier = Modifier.align(Alignment.Center)
+        )
+    }
+}
+
 
 @Composable
 fun SectionHeader(title: String, textColor: Color) {
@@ -2367,7 +2227,7 @@ private fun TagSettingSliderItem(
                 Text(
                     text = description,
                     style = MaterialTheme.typography.bodySmall,
-                    color = secondaryTextColor.copy(alpha = 0.7f)
+                    color = secondaryTextColor.settingsDescriptionColor()
                 )
             }
             
