@@ -3007,7 +3007,7 @@ private fun TabulaApp(
                     it.verdict.recommendation == com.tabula.v3.data.intent.IntentRecommendation.RECOMMEND ||
                         it.verdict.recommendation == com.tabula.v3.data.intent.IntentRecommendation.LOWER_PRIORITY
                 }.map(::intentIdentityOf).toSet()
-                val published = if (rankedCandidates.isEmpty()) result.images else {
+                val published = if (!result.intentRanked) result.images else {
                     val currentSnapshot = mediaAtRequest == intentMediaRevision && intentMediaReady()
                     if (!currentSnapshot) emptyList()
                     else if (!preferHomeIntentRanking || sourceKeys != preferences.stagedCleanupSourceKeys ||
@@ -3021,7 +3021,9 @@ private fun TabulaApp(
                             }.let { return@DeckScreen it }
                     } else result.images.filter(::isCurrentHomeReviewPhoto)
                 }
-                published.map(::cleanupIdentityKey).filterTo(shownHomeIntentKeys) { it in priorityKeys }
+                if (result.intentRanked) {
+                    published.map(::cleanupIdentityKey).filterTo(shownHomeIntentKeys) { it in priorityKeys }
+                }
                 activeSimilarGroup = result.group
                 published
             },

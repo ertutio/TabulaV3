@@ -341,12 +341,13 @@ fun IntentBatchContent(
                         containerColor = cardColor
                     ) {
                         Row(
-                            modifier = Modifier.width(288.dp).padding(horizontal = 16.dp),
+                            modifier = Modifier.width(288.dp)
+                                .toggleable(continueOnHome, role = Role.Switch, onValueChange = onContinueOnHomeChange)
+                                .padding(horizontal = 16.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text("在首页继续本批", color = textColor, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                            Switch(checked = continueOnHome, onCheckedChange = onContinueOnHomeChange,
-                                modifier = Modifier.semantics { contentDescription = "在首页继续本批" })
+                            Switch(checked = continueOnHome, onCheckedChange = null)
                         }
                         if (swipeStyle != null) {
                             DropdownMenuItem(

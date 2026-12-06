@@ -92,7 +92,8 @@ class RecommendationEngine(
      */
     data class BatchResult(
         val images: List<ImageFile>,
-        val group: SimilarGroup?
+        val group: SimilarGroup?,
+        val intentRanked: Boolean = false
     )
 
     suspend fun getRecommendedBatchWithGroup(
@@ -108,7 +109,7 @@ class RecommendationEngine(
         if (intentCandidates.isNotEmpty()) {
             val available = filteredImages.filterNot { it.mediaIdentityKey() in alreadyShownIntentKeys }
             val ranked = com.tabula.v3.data.intent.HomeIntentRanker.rank(available, intentCandidates, batchSize)
-            if (ranked.isNotEmpty()) return@withContext BatchResult(ranked, null)
+            if (ranked.isNotEmpty()) return@withContext BatchResult(ranked, null, intentRanked = true)
         }
 
         when (preferences.recommendMode) {

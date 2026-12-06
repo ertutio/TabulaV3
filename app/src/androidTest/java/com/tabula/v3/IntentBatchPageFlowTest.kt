@@ -2121,13 +2121,15 @@ class IntentBatchPageFlowTest {
             waitForTextContaining("已检查 24 / 27 张")
             tap("整理选项")
             tap("在首页继续本批")
+            assertTrue("首页续跑开关应已保存", prefs.continueIntentOnHome)
             shell("input keyevent KEYCODE_BACK")
             assertTrue(tapAssistSwitch())
             if (screenTexts().any { it.contains("开启前请确认") }) {
                 assertTrue(tapByBounds("明白，本批次开启", timeout = 10000))
             }
             assertTrue(first.await(30, TimeUnit.SECONDS))
-            shell("input keyevent KEYCODE_BACK")
+            tap("返回")
+            waitForTextContaining("返回本批")
             waitForTextContaining("文字复核")
             releaseFirst.countDown()
             assertTrue("同一授权任务应在首页继续发出下一条", second.await(30, TimeUnit.SECONDS))
