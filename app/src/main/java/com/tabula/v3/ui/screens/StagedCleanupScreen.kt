@@ -33,6 +33,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.Switch
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -102,7 +103,9 @@ fun StagedCleanupSourcePickerContent(
     onConfirm: () -> Unit,
     onNavigateBack: () -> Unit,
     relayCount: Int = 0,
-    onOpenRelayReview: () -> Unit = {}
+    onOpenRelayReview: () -> Unit = {},
+    preferIntentRanking: Boolean = false,
+    onPreferIntentRankingChange: (Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
     val isDarkTheme = LocalIsDarkTheme.current
@@ -125,6 +128,14 @@ fun StagedCleanupSourcePickerContent(
             secondaryTextColor = secondaryTextColor,
             onNavigateBack = onNavigateBack
         )
+
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("优先展示整理建议", color = textColor, fontSize = 14.sp, modifier = Modifier.weight(1f))
+            Switch(checked = preferIntentRanking, onCheckedChange = onPreferIntentRankingChange)
+        }
 
         if (relayCount > 0) {
             RelayPendingEntry(relayCount, cardColor, accentColor, onOpenRelayReview)

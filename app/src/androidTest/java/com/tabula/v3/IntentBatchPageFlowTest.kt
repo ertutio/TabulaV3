@@ -2082,6 +2082,75 @@ class IntentBatchPageFlowTest {
     }
 
     @Test
+    fun homeContinuationPausesSameAuthorizedReview() {
+        val fixture = UUID.randomUUID().toString().take(8)
+        stageSegmentImages(fixture, count = 27)
+        val requests = AtomicInteger()
+        val ocrCalls = AtomicInteger()
+        val first = CountDownLatch(1)
+        val second = CountDownLatch(1)
+        val unexpectedRequest = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val releaseSecond = CountDownLatch(1)
+        IntentTesseractFactory.override(segmentRecognizer(fixture) {
+            if (ocrCalls.incrementAndGet() <= 24) expiredCoupon
+            else OcrResult.Success(listOf("某视频平台", "复制链接", "扫码观看"), 0.95f)
+        })
+        val transport = object : com.tabula.v3.data.intent.AssistTransport {
+            override fun post(url: String, body: String, authHeader: String, timeoutMillis: Int, headers: Map<String, String>): String {
+                when (requests.incrementAndGet()) {
+                    1 -> {
+                        first.countDown()
+                        check(releaseFirst.await(45, TimeUnit.SECONDS))
+                    }
+                    2 -> {
+                        second.countDown()
+                        check(releaseSecond.await(45, TimeUnit.SECONDS))
+                    }
+                    else -> unexpectedRequest.countDown()
+                }
+                return """{"choices":[{"message":{"content":"LOWER ENDED_EVENT"}}]}"""
+            }
+        }
+        com.tabula.v3.data.intent.DeepSeekTextAssist.overrideTransportForDebugTest(transport)
+        try {
+            assertTrue(IntentAssistKeyStore(ctx).write("sk-synthetic-home-review"))
+            startApp()
+            openStagedCleanupCandidates(hasSelectedSource = true)
+            openIntentBatch()
+            waitForTextContaining("已检查 24 / 27 张")
+            tap("整理选项")
+            tap("在首页继续本批")
+            assertTrue("首页续跑开关应已保存", prefs.continueIntentOnHome)
+            shell("input keyevent KEYCODE_BACK")
+            assertTrue(tapAssistSwitch())
+            if (screenTexts().any { it.contains("开启前请确认") }) {
+                assertTrue(tapByBounds("明白，本批次开启", timeout = 10000))
+            }
+            assertTrue(first.await(30, TimeUnit.SECONDS))
+            tap("返回")
+            waitForTextContaining("返回本批")
+            waitForTextContaining("文字复核")
+            releaseFirst.countDown()
+            assertTrue("同一授权任务应在首页继续发出下一条", second.await(30, TimeUnit.SECONDS))
+            tap("暂停")
+            waitForTextContaining("本批已暂停")
+            releaseSecond.countDown()
+            tap("返回本批")
+            waitForTextContaining("按整理目的凑一批")
+            assertFalse("暂停并返回本批后不得发送第三个请求", unexpectedRequest.await(2, TimeUnit.SECONDS))
+            assertEquals(2, requests.get())
+            assertEquals("返回时复用已完成的本地检查", 27, ocrCalls.get())
+        } finally {
+            releaseFirst.countDown()
+            releaseSecond.countDown()
+            com.tabula.v3.data.intent.DeepSeekTextAssist.overrideTransportForDebugTest(null)
+            IntentTesseractFactory.override(null)
+            AppPreferences(ctx).continueIntentOnHome = false
+        }
+    }
+
+    @Test
     fun assistResultReturnsToLocalTierAfterBackgroundResume() {
         val fixture = UUID.randomUUID().toString().take(8)
         val images = stageSegmentImages(fixture, count = 25)

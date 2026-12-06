@@ -1253,6 +1253,14 @@ class AppPreferences(context: Context) {
         get() = prefs.getBoolean("intent_aggressive_rules", false)
         set(value) { prefs.edit().putBoolean("intent_aggressive_rules", value).apply() }
 
+    var preferHomeIntentRanking: Boolean
+        get() = prefs.getBoolean("prefer_home_intent_ranking", false)
+        set(value) { prefs.edit().putBoolean("prefer_home_intent_ranking", value).apply() }
+
+    var continueIntentOnHome: Boolean
+        get() = prefs.getBoolean("continue_intent_on_home", false)
+        set(value) { prefs.edit().putBoolean("continue_intent_on_home", value).apply() }
+
     var intentFastScreeningEnabled: Boolean
         get() = prefs.getBoolean(KEY_INTENT_FAST_SCREENING, false)
         set(value) = prefs.edit().putBoolean(KEY_INTENT_FAST_SCREENING, value).apply()
