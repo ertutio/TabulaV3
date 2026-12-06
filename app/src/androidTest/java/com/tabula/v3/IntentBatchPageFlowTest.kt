@@ -2214,8 +2214,9 @@ class IntentBatchPageFlowTest {
             assertTrue("本地判定仍允许选中同一张照片", waitForSelectedCount(1))
             assertEquals("刷新不会自行重新授权", 1, calls.get())
 
-            assertTrue(screenTexts().any { it.contains("仅本地") })
-            assertTrue(tapAssistSwitch())
+            openAssistOptions()
+            waitForTextContaining("当前：仅本地")
+            assertTrue(tapByBounds("摘要复核"))
             assertTrue(tapByBounds("明白，本批次开启", timeout = 10000))
             waitForTextContaining("可以考虑清理 · 文字显示活动已结束", timeout = 60000)
             assertTrue("复核期间及结束后仍保留原勾选", waitForSelectedCount(1))
