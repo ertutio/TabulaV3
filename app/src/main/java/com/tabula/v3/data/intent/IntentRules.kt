@@ -24,7 +24,7 @@ import java.util.TimeZone
 object IntentRules {
 
     /** 规则版本：规则改动必须 +1，缓存据此失效（见 [IntentVerdictCache]）。 */
-    const val RULES_VERSION = 2
+    const val RULES_VERSION = 3
 
     /** 低于这个置信度按「读不清」处理，不进优先批次。 */
     const val MIN_OCR_CONFIDENCE = 0.45f
@@ -151,6 +151,8 @@ object IntentRules {
         Regex("""(?:(?:$subject)\s*)?$DEADLINE_LABEL\s*[:：]?\s*$DATE_VALUE|(?:$subject)\s*已?于\s*$DATE_VALUE\s*(?:结束|截止|失效|到期)""")
     }
     // 独立的系统状态行才作为证据。问句、将来时和叙述中的同一段字不命中。
+    private val CODE_SUBJECT = Regex("""验证码|校验码|动态码|邀请码|临时码|取件码|取餐码|取货码""")
+    private val EXPLICIT_YEAR = Regex("""20\d{2}[-/.年]""")
     private val ENDED_LINES = mapOf(
         IntentCategory.EXPIRED_COUPON to Regex("""(?:(?:限时)?优惠券?|活动|秒杀)?已(?:结束|过期|失效|截止|核销)"""),
         IntentCategory.SHARE to Regex("""(?:网盘分享|分享链接|分享|链接|提取码)已(?:过期|失效|关闭)"""),
@@ -242,7 +244,11 @@ object IntentRules {
                     return@run
                 }
             }
-            if (OLD_PRICE_HINTS.any { compact.contains(it) }) category = IntentCategory.OLD_PRICE
+            if (evidenceLines.any { ENDED_LINES.getValue(IntentCategory.SHARE).matches(it) }) {
+                category = IntentCategory.SHARE
+            } else if (evidenceLines.any { ENDED_LINES.getValue(IntentCategory.STALE_NEWS).matches(it) }) {
+                category = IntentCategory.STALE_NEWS
+            } else if (OLD_PRICE_HINTS.any { compact.contains(it) }) category = IntentCategory.OLD_PRICE
         }
 
         // 长文/资料/收藏型不因日期旧上榜。
@@ -260,14 +266,24 @@ object IntentRules {
         val specificEvidence = when (category) {
             IntentCategory.EXPIRED_COUPON -> COUPON_MARKER.containsMatchIn(compact)
             IntentCategory.STALE_NEWS -> evidenceLines.any { LIVE_MARKER.containsMatchIn(it) }
-            IntentCategory.SHARE -> SHARE_MARKER.containsMatchIn(compact)
+            IntentCategory.SHARE -> SHARE_MARKER.containsMatchIn(compact) ||
+                evidenceLines.any { ENDED_LINES.getValue(IntentCategory.SHARE).matches(it) }
             IntentCategory.TEMP_CODE -> verification || pickup || evidenceLines.any { INVITE_TOKEN.containsMatchIn(it) }
             IntentCategory.EVENT_REMINDER -> evidenceLines.any { EVENT_MARKER.containsMatchIn(it) }
             else -> false
         }
-        val endedWording = specificEvidence && evidenceLines.any {
-            ENDED_LINES[category]?.matches(it) == true &&
-                ((it != "已取件" && it != "已取餐") || pickup)
+        val tokenSubjects = evidenceLines.flatMap { line ->
+            listOf(VERIFICATION_TOKEN, PICKUP_TOKEN, INVITE_TOKEN).flatMap { pattern ->
+                pattern.findAll(line).mapNotNull { CODE_SUBJECT.find(it.value)?.value }.toList()
+            }
+        }.toSet()
+        val endedWording = specificEvidence && evidenceLines.any { line ->
+            ENDED_LINES[category]?.matches(line) == true &&
+                (category != IntentCategory.TEMP_CODE || when (line) {
+                    "已取件" -> "取件码" in tokenSubjects || "取货码" in tokenSubjects
+                    "已取餐" -> "取餐码" in tokenSubjects
+                    else -> CODE_SUBJECT.find(line)?.value in tokenSubjects
+                })
         }
         if (text.contains("提取码")) matched += IntentSignal.EXTRACT_CODE
         if (text.contains("验证码")) matched += IntentSignal.VERIFICATION_CODE
@@ -290,7 +306,11 @@ object IntentRules {
             // 只从有明确截止语义的同一行读日期，跳过其他发布时间和消息时间戳。
             lines.asSequence()
                 .map { it.trim().trimEnd('。', '！', '!') }
-                .filter { deadlinePattern.matches(it) }
+                .filter { deadlinePattern.matches(it) && EXPLICIT_YEAR.containsMatchIn(it) }
+                .filter { line ->
+                    if (category != IntentCategory.TEMP_CODE) true
+                    else CODE_SUBJECT.find(line)?.value?.let { it in tokenSubjects } ?: (tokenSubjects.size == 1)
+                }
                 .mapNotNull { IntentDateExtractor.findAbsoluteDate(it, referenceYear) }
                 .maxByOrNull { IntentDateExtractor.toMillis(it, timeZone) }
         } else {
@@ -319,7 +339,7 @@ object IntentRules {
             }
             val codeSpan = validity?.let { IntentDateExtractor.findRelativeDeadline(it) }
                 ?.let { relativeSpanMillis(it) }
-            if (category == IntentCategory.TEMP_CODE && (verification || pickup) &&
+            if (category == IntentCategory.TEMP_CODE && tokenSubjects.size == 1 && (verification || pickup) &&
                 codeSpan != null && codeSpan <= SHORT_LIVED_WINDOW_MS &&
                 savedAtMillis in 1..nowMillis && nowMillis - savedAtMillis >= codeSpan
             ) {
@@ -477,6 +497,7 @@ object IntentRules {
 
     /** 否定词往前看多少个字符（够跨过「截图不构成任何购买」这类短语）。 */
     private const val NEGATION_WINDOW = 10
+    private val NEGATED_PROOF_SUFFIX = Regex("""(?:任何)?(?:购买|付款|报销|有效)""")
 
     /**
      * 保护词是否真的命中（排除否定语境）。
@@ -493,7 +514,7 @@ object IntentRules {
             if (at < 0) return false
             val windowStart = (at - NEGATION_WINDOW).coerceAtLeast(0)
             val window = text.substring(windowStart, at)
-            val negated = NEGATION_WORDS.any { window.contains(it) }
+            val negated = NEGATION_WORDS.any { window.endsWith(it) || NEGATED_PROOF_SUFFIX.matches(window.substringAfterLast(it, "\n")) }
             if (!negated) return true
             from = at + word.length
         }

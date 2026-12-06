@@ -182,6 +182,7 @@ import com.tabula.v3.ui.screens.StagedCleanupTabs
 import com.tabula.v3.ui.screens.StagedCleanupCandidateContent
 import com.tabula.v3.ui.screens.StagedCleanupSourcePickerContent
 import com.tabula.v3.ui.screens.IntentBatchContent
+import com.tabula.v3.ui.screens.intentReviewReason
 import com.tabula.v3.ui.screens.IntentAssistKeyDialog
 import com.tabula.v3.data.intent.IntentAssistKeyStore
 import com.tabula.v3.data.intent.IntentAssistService
@@ -3030,7 +3031,7 @@ private fun TabulaApp(
                         val key = cleanupIdentityKey(photo)
                         val candidate = priorityCandidates[key] ?: return@mapNotNull null
                         shownHomeIntentKeys.add(key)
-                        candidate.verdict.reason.takeIf { it.isNotBlank() }?.let { key to it }
+                        intentReviewReason(candidate.verdict).takeIf { it.isNotBlank() }?.let { key to it }
                     }.toMap()
                 } else emptyMap()
                 activeSimilarGroup = result.group

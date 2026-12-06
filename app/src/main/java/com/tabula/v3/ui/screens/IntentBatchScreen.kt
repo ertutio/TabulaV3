@@ -919,7 +919,7 @@ fun IntentBatchContent(
                 if (!reviewingSelection) item(key = "footer") {
                     Column(modifier = Modifier.padding(top = 12.dp, bottom = 8.dp)) {
                         Text(
-                            "本轮：推荐 ${visibleBatch.recommended.size} 张 · 低优先级 ${visibleBatch.lowerPriority.size} 张" +
+                            "推荐清理 ${visibleBatch.recommended.size} 张 · 可以考虑清理 ${visibleBatch.lowerPriority.size} 张" +
                                 " · 待定 ${visibleBatch.uncertain.size} 张",
                             color = secondary,
                             fontSize = 12.sp
@@ -1170,7 +1170,7 @@ private fun IntentCandidateRow(
             Text(categoryLabel(verdict.category), color = accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             Text(intentReviewReason(verdict), color = textColor, fontSize = 14.sp)
             val details = buildList {
-                if (verdict.recommendation == IntentRecommendation.LOWER_PRIORITY && !verdict.assistantUsed) add("低优先级")
+                if (verdict.recommendation == IntentRecommendation.LOWER_PRIORITY && !verdict.assistantUsed) add("可以考虑清理")
                 if (verdict.recommendation == IntentRecommendation.UNCERTAIN) add("待定")
                 if (verdict.assistantUsed) add("文字复核")
             }
