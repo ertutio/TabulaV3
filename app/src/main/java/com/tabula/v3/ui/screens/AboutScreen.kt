@@ -392,14 +392,14 @@ fun AboutScreen(
                     .padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Spacer(modifier = Modifier.height(32.dp))
-                
+                Spacer(modifier = Modifier.height(24.dp))
+
                 // Logo
                 Image(
                     painter = painterResource(id = R.drawable.logo),
-                    contentDescription = "Tabula Logo",
+                    contentDescription = null,
                     modifier = Modifier
-                        .size(120.dp)
+                        .size(88.dp)
                         .clip(RoundedCornerShape(24.dp))
                 )
                 
@@ -408,10 +408,7 @@ fun AboutScreen(
                 // 应用名称
                 Text(
                     text = "Tabula",
-                    style = MaterialTheme.typography.headlineLarge.copy(
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 32.sp
-                    ),
+                    style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
                     color = textColor
                 )
                 
@@ -428,122 +425,7 @@ fun AboutScreen(
                     color = secondaryTextColor.copy(alpha = 0.8f)
                 )
                 
-                Spacer(modifier = Modifier.height(32.dp))
-                
-                // 介绍卡片
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = cardColor),
-                    shape = RoundedCornerShape(16.dp),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(20.dp)
-                    ) {
-                        Text(
-                            text = "简介",
-                            style = MaterialTheme.typography.titleMedium.copy(
-                                fontWeight = FontWeight.Bold
-                            ),
-                            color = textColor
-                        )
-                        
-                        Spacer(modifier = Modifier.height(12.dp))
-                        
-                        Text(
-                            text = "Tabula 是一款优雅的本地照片整理工具。通过卡片式交互，让您轻松快速地清理手机相册中的冗余照片。",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = secondaryTextColor,
-                            lineHeight = 22.sp
-                        )
-                        
-                        Spacer(modifier = Modifier.height(16.dp))
-                        
-                        Text(
-                            text = "✨ 设计理念",
-                            style = MaterialTheme.typography.titleSmall.copy(
-                                fontWeight = FontWeight.SemiBold
-                            ),
-                            color = textColor
-                        )
-                        
-                        Spacer(modifier = Modifier.height(8.dp))
-                        
-                        Text(
-                            text = "• 简洁高效的卡片式交互\n• 优雅流畅的动画体验\n• 安全可靠的本地存储\n• 保护隐私，数据不上传",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = secondaryTextColor,
-                            lineHeight = 24.sp
-                        )
-                    }
-                }
-                
-                Spacer(modifier = Modifier.height(16.dp))
-
-                // 隐私声明卡片
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = cardColor),
-                    shape = RoundedCornerShape(16.dp),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(20.dp)
-                    ) {
-                        Text(
-                            text = "🔒 隐私保护",
-                            style = MaterialTheme.typography.titleMedium.copy(
-                                fontWeight = FontWeight.Bold
-                            ),
-                            color = textColor
-                        )
-
-                        Spacer(modifier = Modifier.height(12.dp))
-
-                        Text(
-                            text = "照片整理在本地进行，Tabula 不会自行上传您的照片。只有在您主动分享并选择接收应用时，才会将选中的照片交给该应用。",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = secondaryTextColor,
-                            lineHeight = 22.sp
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                // 原项目来源与作者鸣谢
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = cardColor),
-                    shape = RoundedCornerShape(16.dp),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
-                ) {
-                    Column(modifier = Modifier.padding(20.dp)) {
-                        Text("鸣谢原开源作者", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = textColor)
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            "本应用基于 Doryoku1223 开源的 TabulaV3 项目修改。感谢原作者的开发与开源贡献。",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = secondaryTextColor,
-                            lineHeight = 24.sp
-                        )
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            "原开源项目：Doryoku1223/TabulaV3",
-                            color = accentColor,
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.fillMaxWidth().clickable {
-                                context.startActivity(android.content.Intent(
-                                    android.content.Intent.ACTION_VIEW,
-                                    android.net.Uri.parse("https://github.com/Doryoku1223/TabulaV3")
-                                ))
-                            }.padding(vertical = 12.dp)
-                        )
-                        Text("遵循原项目开源协议，仅供非商业使用。", style = MaterialTheme.typography.bodySmall, color = secondaryTextColor)
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(28.dp))
+                Spacer(modifier = Modifier.height(24.dp))
 
                 Button(
                     onClick = {
@@ -581,6 +463,75 @@ fun AboutScreen(
                         textAlign = TextAlign.Center,
                         modifier = Modifier.fillMaxWidth()
                     )
+                }
+
+                Spacer(modifier = Modifier.height(24.dp))
+
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = cardColor),
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "本地处理与联网",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = textColor
+                        )
+                        Text(
+                            text = "照片整理和文字识别在手机上完成。文字复核默认关闭，授权后才会把符合条件的脱敏文字发送给你选择的服务。主动分享时，所选照片会交给你指定的应用。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = secondaryTextColor,
+                            lineHeight = 22.sp
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = cardColor),
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "原项目与许可",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = textColor
+                        )
+                        Text(
+                            text = "原项目 Tabula V3，原作者 Doryoku1223。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = secondaryTextColor
+                        )
+                        Text(
+                            text = "查看原项目",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = textColor,
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(
+                                    "https://github.com/Doryoku1223/TabulaV3"
+                                )))
+                            }.padding(vertical = 15.dp)
+                        )
+                        Text(
+                            text = "查看许可证",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = textColor,
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(
+                                    "https://github.com/ertutio/TabulaV3/blob/master/LICENSE"
+                                )))
+                            }.padding(vertical = 15.dp)
+                        )
+                    }
                 }
 
                 // 底部留出导航栏空间，实现沉浸式效果

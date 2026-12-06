@@ -34,11 +34,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.Collections
+import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Gesture
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material3.Icon
@@ -105,7 +109,7 @@ fun TutorialScreen(
     val accentColor = TabulaColors.EyeGold
     
     // Pager 状态
-    val pagerState = rememberPagerState(pageCount = { 4 })
+    val pagerState = rememberPagerState(pageCount = { 7 })
     
     Column(
         modifier = Modifier
@@ -154,7 +158,7 @@ fun TutorialScreen(
                 .padding(horizontal = 24.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.Center
         ) {
-            repeat(4) { index ->
+            repeat(pagerState.pageCount) { index ->
                 val isSelected = pagerState.currentPage == index
                 Box(
                     modifier = Modifier
@@ -205,6 +209,13 @@ fun TutorialScreen(
                     secondaryTextColor = secondaryTextColor,
                     accentColor = accentColor,
                     isDarkTheme = isDarkTheme
+                )
+                4, 5, 6 -> CleanupTutorialPage(
+                    tutorial = cleanupTutorials[page - 4],
+                    cardColor = cardColor,
+                    textColor = textColor,
+                    secondaryTextColor = secondaryTextColor,
+                    accentColor = accentColor
                 )
             }
         }
@@ -1168,5 +1179,115 @@ private fun SettingsDemoItem(
                     .background(Color.White)
             )
         }
+    }
+}
+
+private data class CleanupTutorial(
+    val icon: ImageVector,
+    val title: String,
+    val subtitle: String,
+    val examples: List<Pair<ImageVector, String>>,
+    val steps: List<Pair<String, String>>
+)
+
+private val cleanupTutorials = listOf(
+    CleanupTutorial(
+        Icons.Outlined.CleaningServices,
+        "暂存清理",
+        "按来源和存入时间查看旧图",
+        listOf(Icons.Outlined.Image to "截图", Icons.Outlined.FileDownload to "下载"),
+        listOf(
+            "进入暂存清理" to "在设置的「整理」里打开「暂存清理」",
+            "选择来源" to "选好来源，按存入时间查看照片",
+            "移入回收站" to "勾选想清理的照片，移入回收站后仍可恢复"
+        )
+    ),
+    CleanupTutorial(
+        Icons.Outlined.CheckCircle,
+        "按整理目的凑一批",
+        "先看建议，再决定留哪张",
+        listOf(Icons.Outlined.Image to "优先候选", Icons.Outlined.CheckCircle to "待清单"),
+        listOf(
+            "开始检查" to "在暂存清理里点击「按整理目的凑一批」",
+            "查看候选" to "在卡片里先看优先项，处理完再看待确认项",
+            "核对待清单" to "勾选后打开「待清单」，确认要移入回收站的照片"
+        )
+    ),
+    CleanupTutorial(
+        Icons.Outlined.Share,
+        "分享待清",
+        "分享完的图，回头再整理",
+        listOf(Icons.Outlined.Share to "Tabula", Icons.Outlined.Image to "待核对"),
+        listOf(
+            "通过 Tabula 转发" to "在系统分享面板先选 Tabula，再选目标应用",
+            "查看分享记录" to "在设置的「整理」里打开「分享待清」",
+            "核对原图" to "如果记录显示待核对，先确认原图，再决定是否清理"
+        )
+    )
+)
+
+@Composable
+private fun CleanupTutorialPage(
+    tutorial: CleanupTutorial,
+    cardColor: Color,
+    textColor: Color,
+    secondaryTextColor: Color,
+    accentColor: Color
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Spacer(modifier = Modifier.height(16.dp))
+        Icon(tutorial.icon, contentDescription = null, tint = accentColor, modifier = Modifier.size(48.dp))
+        Spacer(modifier = Modifier.height(12.dp))
+        Text(
+            text = tutorial.title,
+            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+            color = textColor,
+            textAlign = TextAlign.Center
+        )
+        Text(
+            text = tutorial.subtitle,
+            style = MaterialTheme.typography.bodyMedium,
+            color = secondaryTextColor,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(top = 4.dp)
+        )
+        Spacer(modifier = Modifier.height(24.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(20.dp))
+                .background(cardColor)
+                .padding(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            tutorial.examples.forEach { (icon, label) ->
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(textColor.copy(alpha = 0.06f))
+                        .padding(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(icon, contentDescription = null, tint = accentColor, modifier = Modifier.size(28.dp))
+                    Text(label, style = MaterialTheme.typography.bodySmall, color = textColor, textAlign = TextAlign.Center)
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(24.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            tutorial.steps.forEach { (title, description) ->
+                TutorialFeatureItem(title, description, cardColor, textColor, secondaryTextColor)
+            }
+        }
+        Spacer(modifier = Modifier.height(32.dp))
+        BottomSwipeHint(secondaryTextColor = secondaryTextColor)
     }
 }

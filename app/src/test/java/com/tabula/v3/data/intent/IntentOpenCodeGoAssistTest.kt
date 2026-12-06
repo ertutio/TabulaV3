@@ -25,7 +25,7 @@ import org.robolectric.annotation.Config
  * 1. 零请求：无 Key / 开关关闭 → 0 次；
  * 2. 请求装配：URL、`Authorization: Bearer`、`x-opencode-session: ses_…`、
  *    自有 `User-Agent`、官方模型 id（这三条任一条错，官方网关都会拒绝或降级）；
- * 3. 请求体不含图像/路径，字段只有 model/temperature/max_tokens/messages；
+ * 3. 请求体不含图像/路径，字段只有 model/temperature/max_tokens/thinking/messages；
  * 4. 脱敏复用：含敏感字段的行整行不发、独立的截止日期必须发；
  * 5. 失败回退：断网 / 超时 / 401 / 403 / 400 MissingSessionID / 垃圾响应 → 空建议、不抛；
  * 6. 代际：在途请求被 invalidate 或上层 generation+1 后标 stale；
@@ -306,12 +306,13 @@ class IntentOpenCodeGoAssistTest {
         }
 
         val parsed = JSONObject(payload)
-        val allowed = setOf("model", "temperature", "max_tokens", "messages")
+        val allowed = setOf("model", "temperature", "max_tokens", "thinking", "messages")
         parsed.keys().forEach { key ->
             assertTrue("请求体出现了非预期字段 $key", key in allowed)
         }
         assertEquals(0, parsed.getInt("temperature"))
         assertEquals(80, parsed.getInt("max_tokens"))
+        assertEquals("disabled", parsed.getJSONObject("thinking").getString("type"))
         val messages = parsed.getJSONArray("messages")
         assertEquals("system + user 两条，不多不少", 2, messages.length())
         assertEquals("system", messages.getJSONObject(0).getString("role"))
@@ -321,6 +322,21 @@ class IntentOpenCodeGoAssistTest {
             DeepSeekTextAssist.SYSTEM_PROMPT,
             messages.getJSONObject(0).getString("content")
         )
+    }
+
+    @Test
+    fun detailedLongOcrUsesTheSameThinkingDisabledRequest() = runBlocking {
+        goStore.write("oc_sk_synthetic_not_a_real_key")
+        val transport = RecordingTransport()
+        val lines = List(130) { "页面介绍：轻便收纳盒有多个尺寸，供浏览使用。" }
+        val snippet = IntentTextSanitizer.sanitizeForDetailedAssistant(lines)
+        assertTrue(snippet.sendable)
+        assist(transport = transport).classify(snippet)
+
+        val body = JSONObject(transport.calls.single().body)
+        assertEquals(80, body.getInt("max_tokens"))
+        assertEquals("disabled", body.getJSONObject("thinking").getString("type"))
+        assertEquals(snippet.lines.joinToString("\n"), body.getJSONArray("messages").getJSONObject(1).getString("content"))
     }
 
     // ==================== 4. 脱敏复用 ====================

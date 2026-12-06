@@ -2,17 +2,15 @@
   <img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher.webp" width="96" alt="Tabula 图标">
 </p>
 
-# Tabula V3 · ertutio 维护分支
+# Android 相册整理
 
-Tabula 是一款 **Android 12（API 31）及以上**的相册整理工具。可以用卡片滑动处理照片、比较连拍，也可以从指定来源挑出一批截图，按整理目的逐张确认。整理和 OCR 默认在设备上运行。开启可选的文字复核后，符合条件的脱敏 OCR 文字会发送给你选择的服务。
-
-本仓库由 [ertutio](https://github.com/ertutio) 维护，源自 **Doryoku1223** 的 [Tabula V3](https://github.com/Doryoku1223/TabulaV3)。感谢原作者持续维护原项目，并在[上游 README 的「推荐分支」](https://github.com/Doryoku1223/TabulaV3#推荐分支)推荐本分支。
+用滑动卡片整理照片，比较连拍，或从截图和下载目录里挑出一批旧图。支持 **Android 12（API 31）及以上**。整理和 OCR 默认在手机上完成。开启文字复核后，符合条件的脱敏 OCR 文字会发送给你选择的服务。
 
 ## 下载和反馈
 
 - **正式版**适合日常使用，从[最新正式发布](https://github.com/ertutio/TabulaV3/releases/latest)下载安装 APK。
 - **预发布版**用于试用新功能和反馈问题，在[全部发布](https://github.com/ertutio/TabulaV3/releases)中查找标记为 **Pre-release** 的版本。签名、升级要求和已知限制见对应发布说明。
-- **报告问题或提出建议**请到[本分支 Issues](https://github.com/ertutio/TabulaV3/issues)。报告问题时，请附应用版本、手机型号、Android 版本、复现步骤和预期结果。截图和日志请先移除个人信息、OCR 原文和 API Key。
+- **报告问题或提出建议**请到[Issues](https://github.com/ertutio/TabulaV3/issues)。报告问题时，请附应用版本、手机型号、Android 版本、复现步骤和预期结果。截图和日志请先移除个人信息、OCR 原文和 API Key。
 
 ## 可以做什么
 
@@ -42,6 +40,6 @@ Tabula 是一款 **Android 12（API 31）及以上**的相册整理工具。可�
 
 ## 原项目与许可
 
-本仓库保留了 Doryoku1223 的原项目署名及[自定义许可证](LICENSE)。许可证限个人学习和研究等用途，并限制商业使用。原版下载、赞助方式及原作者联系方式见[上游项目](https://github.com/Doryoku1223/TabulaV3)。
+原项目为 [Tabula V3](https://github.com/Doryoku1223/TabulaV3)，原作者为 [Doryoku1223](https://github.com/Doryoku1223)。原版下载、赞助方式和作者联系方式见原项目。个人学习、研究及商业使用限制等条款见[许可证](LICENSE)。
 
-现有许可证第 6 条写有「100% 本地处理」。本分支目前提供上述默认关闭、经授权的外部文字复核，关于这项差异的许可说明仍待与原作者确认。
+现有许可证第 6 条写有「100% 本地处理」。上文介绍的文字复核可在授权后发送脱敏文字。关于这项差异的许可说明仍待与原作者确认。

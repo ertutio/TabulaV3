@@ -3252,12 +3252,7 @@ private fun TabulaApp(
     }
 
     val vibrationSoundContent: @Composable () -> Unit = {
-        val isDark = LocalIsDarkTheme.current
         VibrationSoundScreen(
-            backgroundColor = if (isDark) Color.Black else Color(0xFFF2F2F7),
-            cardColor = if (isDark) Color(0xFF1C1C1E) else Color.White,
-            textColor = if (isDark) Color.White else Color.Black,
-            secondaryTextColor = Color(0xFF8E8E93),
             accentColor = TabulaColors.EyeGold,
             showMotionBadges = showMotionBadges,
             playMotionSound = playMotionSound,
@@ -3292,12 +3287,7 @@ private fun TabulaApp(
     }
 
     val labContent: @Composable () -> Unit = {
-        val isDark = LocalIsDarkTheme.current
         LabScreen(
-            backgroundColor = if (isDark) Color.Black else Color(0xFFF2F2F7),
-            cardColor = if (isDark) Color(0xFF1C1C1E) else Color.White,
-            textColor = if (isDark) Color.White else Color.Black,
-            secondaryTextColor = Color(0xFF8E8E93),
             fluidCloudEnabled = fluidCloudEnabled,
             onFluidCloudEnabledChange = { enabled ->
                 fluidCloudEnabled = enabled
@@ -3327,13 +3317,8 @@ private fun TabulaApp(
     
     // 提醒设置页面
     val reminderSettingsContent: @Composable () -> Unit = {
-        val isDark = LocalIsDarkTheme.current
         val context = LocalContext.current
         ReminderSettingsScreen(
-            backgroundColor = if (isDark) Color.Black else Color(0xFFF2F2F7),
-            cardColor = if (isDark) Color(0xFF1C1C1E) else Color.White,
-            textColor = if (isDark) Color.White else Color.Black,
-            secondaryTextColor = Color(0xFF8E8E93),
             accentColor = TabulaColors.EyeGold,
             showDeleteConfirm = showDeleteConfirm,
             onShowDeleteConfirmChange = { enabled ->
@@ -3400,12 +3385,7 @@ private fun TabulaApp(
 
     // 显示设置页面
     val displaySettingsContent: @Composable () -> Unit = {
-        val isDark = LocalIsDarkTheme.current
         DisplaySettingsScreen(
-            backgroundColor = if (isDark) Color.Black else Color(0xFFF2F2F7),
-            cardColor = if (isDark) Color(0xFF1C1C1E) else Color.White,
-            textColor = if (isDark) Color.White else Color.Black,
-            secondaryTextColor = Color(0xFF8E8E93),
             accentColor = TabulaColors.EyeGold,
             batchSize = currentBatchSize,
             onBatchSizeChange = { size ->

@@ -333,7 +333,7 @@ class IntentOutboundBoundaryTest {
             assertFalse("请求体不得包含 $forbidden", payload.contains(forbidden, ignoreCase = true))
         }
         val parsed = JSONObject(payload)
-        val allowed = setOf("model", "temperature", "max_tokens", "messages")
+        val allowed = setOf("model", "temperature", "max_tokens", "thinking", "messages")
         parsed.keys().forEach { key -> assertTrue("非预期字段 $key", key in allowed) }
     }
 
