@@ -294,6 +294,7 @@ fun DeckScreen(
     onOpenStagedCleanup: () -> Unit = {},
     batchUndo: @Composable (Modifier) -> Unit = {},
     homeIntentStatus: String? = null,
+    homeIntentReasons: Map<String, String> = emptyMap(),
     onPauseHomeIntent: (() -> Unit)? = null,
     onOpenHomeIntent: (() -> Unit)? = null
 ) {
@@ -1126,6 +1127,8 @@ fun DeckScreen(
                     DeckContent(
                         images = currentBatch,
                         currentIndex = currentIndex,
+                        intentReason = currentImage?.takeUnless { isAlbumCleanupMode }
+                            ?.let { homeIntentReasons[it.mediaIdentityKey()] },
                         topBarDisplayMode = topBarDisplayMode,
                         showHdrBadges = showHdrBadges,
                         showMotionBadges = showMotionBadges,
@@ -1934,6 +1937,7 @@ fun DeckScreen(
 private fun DeckContent(
     images: List<ImageFile>,
     currentIndex: Int,
+    intentReason: String?,
     topBarDisplayMode: TopBarDisplayMode,
     showHdrBadges: Boolean,
     showMotionBadges: Boolean,
@@ -2178,6 +2182,17 @@ private fun DeckContent(
                         shareState = shareState
                     )
                 }
+            }
+
+            if (intentReason != null && !isClassifyMode) {
+                Text(
+                    text = "凑一批建议：$intentReason",
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 4.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = textColor.copy(alpha = 0.78f),
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
 
             // 底部固定高度区域 - 保持布局稳定，避免下滑时整体移动

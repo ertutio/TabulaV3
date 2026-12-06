@@ -534,7 +534,7 @@ class B2MediaAccessRevisionDeviceTest {
                 tag = "partial-ocr-open-batch"
             )
         )
-        ui.waitFor("全部检查完成", timeoutMs = 60000)
+        ui.waitFor("本地检查完成", timeoutMs = 60000)
         ui.waitFor("本地识别 2 张")
         ui.waitFor("候选 2 张")
         B_NAMES.forEach { ui.waitFor(it) }
@@ -578,7 +578,7 @@ class B2MediaAccessRevisionDeviceTest {
         ui.launch()
         ui.waitFor("仅本地")
         assertEquals("收窄授权后必须返回同进程的批次页", pid, appPid())
-        ui.waitFor("全部检查完成")
+        ui.waitFor("本地检查完成")
         ui.waitFor("候选 1 张")
         ui.waitFor("已选 1 张")
         ui.waitFor(B1_NAME)

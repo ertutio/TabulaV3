@@ -21,7 +21,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.semantics.Role
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.CheckCircle
@@ -256,6 +259,38 @@ fun StagedCleanupSourcePickerContent(
     }
 }
 
+@Composable
+internal fun StagedCleanupTabs(
+    intentSelected: Boolean,
+    intentEnabled: Boolean = true,
+    onSelectByAge: () -> Unit = {},
+    onSelectIntent: () -> Unit = {}
+) {
+    val dark = LocalIsDarkTheme.current
+    val selectedColor = if (dark) Color(0xFF283D59) else Color(0xFFDCE9FA)
+    val textColor = if (dark) Color(0xFFF4F5F7) else Color(0xFF222A37)
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        listOf("按存入天数" to onSelectByAge, "按整理目的凑一批" to onSelectIntent)
+            .forEachIndexed { index, (label, onSelect) ->
+                val selected = (index == 1) == intentSelected
+                val enabled = index == 0 || intentEnabled
+                Box(
+                    Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(8.dp))
+                        .background(if (selected) selectedColor else Color.Transparent)
+                        .selectable(selected, enabled = enabled, role = Role.Tab, onClick = onSelect)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(label, color = textColor.copy(alpha = if (enabled) 1f else 0.5f),
+                        fontSize = 14.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+                }
+            }
+    }
+}
+
 /** 候选页：按存入日期分组，用户勾选后确认进回收站。 */
 internal const val STAGED_CLEANUP_VIEWPORT_TEST_TAG = "staged-cleanup-viewport"
 internal const val STAGED_CLEANUP_THUMBNAIL_TEST_TAG_PREFIX = "staged-cleanup-loaded:"
@@ -319,30 +354,11 @@ fun StagedCleanupCandidateContent(
         batchUndo(Modifier.fillMaxWidth())
 
         if (onOpenIntentBatch != null) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(enabled = intentBatchOpeningEnabled) {
-                        HapticFeedback.lightTap(context)
-                        onOpenIntentBatch()
-                    }
-                    .heightIn(min = 48.dp)
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "按整理目的凑一批",
-                    modifier = Modifier.weight(1f),
-                    color = textColor,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Medium
-                )
-                Text(
-                    text = "›",
-                    color = secondaryTextColor,
-                    fontSize = 20.sp
-                )
-            }
+            StagedCleanupTabs(
+                intentSelected = false,
+                intentEnabled = intentBatchOpeningEnabled,
+                onSelectIntent = onOpenIntentBatch
+            )
         }
 
         // 来源摘要（可展开查看本轮范围）
