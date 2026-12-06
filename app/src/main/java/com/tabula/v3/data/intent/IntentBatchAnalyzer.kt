@@ -7,6 +7,7 @@ import com.tabula.v3.data.model.ImageFile
 import java.util.TimeZone
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -544,20 +545,38 @@ class IntentBatchAnalyzer(
                 ensureActive()
                 if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
                 assistCount++
-                val suggestion = checkNotNull(textAssist).classify(snippet)
-                ensureActive()
-                if (batchGeneration() != startedGeneration || suggestion.stale) return@withContext staleAnalysis()
-                if (suggestion.completed) {
-                    val verdict = IntentBatchBuilder.applyAssist(candidate.verdict, suggestion)
-                    if (persistReview(candidate.image, verdict)) {
-                        if (!storeReviewState(candidate, verdict, assistedTag)) return@withContext staleAnalysis()
-                        reviewed[index] = candidate.copy(verdict = verdict)
+                val diagnostic = IntentReviewDiagnostic.start(textAssist)
+                var storage = "not_written"
+                try {
+                    val assistant = checkNotNull(textAssist)
+                    val suggestion = if (diagnostic == null) assistant.classify(snippet) else
+                        withContext(IntentReviewDiagnostic.current.asContextElement(diagnostic)) {
+                            assistant.classify(snippet)
+                        }
+                    ensureActive()
+                    if (batchGeneration() != startedGeneration || suggestion.stale) {
+                        storage = "invalidated"
+                        return@withContext staleAnalysis()
+                    }
+                    if (suggestion.completed) {
+                        val verdict = IntentBatchBuilder.applyAssist(candidate.verdict, suggestion)
+                        if (persistReview(candidate.image, verdict)) {
+                            storage = if (reviewSession == null) "cache_only" else "committed"
+                            if (!storeReviewState(candidate, verdict, assistedTag)) return@withContext staleAnalysis()
+                            reviewed[index] = candidate.copy(verdict = verdict)
+                        } else {
+                            storage = "rejected"
+                            if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
+                            failed++
+                        }
                     } else {
-                        if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
                         failed++
                     }
-                } else {
-                    failed++
+                } catch (error: CancellationException) {
+                    if (storage == "not_written") storage = "cancelled"
+                    throw error
+                } finally {
+                    diagnostic?.finish(storage)
                 }
                 pending.remove(identity)
                 completed++
