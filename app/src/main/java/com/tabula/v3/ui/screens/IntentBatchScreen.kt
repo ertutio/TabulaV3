@@ -187,7 +187,9 @@ fun IntentBatchContent(
     localOcrCount: Int = 0,
     localReuseCount: Int = 0,
     providerCompletedCount: Int = 0,
-    providerPendingCount: Int = 0
+    providerPendingCount: Int = 0,
+    continueOnHome: Boolean = false,
+    onContinueOnHomeChange: (Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
     val isDark = LocalIsDarkTheme.current
@@ -329,8 +331,7 @@ fun IntentBatchContent(
                 Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回", tint = textColor)
             }
             Text(title, color = textColor, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-            if (swipeStyle != null || assistAvailable || fastScreeningSupported || batch != null) {
-                Box {
+            Box {
                     IconButton(onClick = { showOptions = true }) {
                         Icon(Icons.Outlined.MoreVert, contentDescription = "整理选项", tint = textColor)
                     }
@@ -339,6 +340,14 @@ fun IntentBatchContent(
                         onDismissRequest = ::dismissOptions,
                         containerColor = cardColor
                     ) {
+                        Row(
+                            modifier = Modifier.width(288.dp).padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("在首页继续本批", color = textColor, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                            Switch(checked = continueOnHome, onCheckedChange = onContinueOnHomeChange,
+                                modifier = Modifier.semantics { contentDescription = "在首页继续本批" })
+                        }
                         if (swipeStyle != null) {
                             DropdownMenuItem(
                                 text = { Text(if (showList) "卡片" else "列表", color = textColor) },
@@ -455,7 +464,6 @@ fun IntentBatchContent(
                         }
                     }
                 }
-            }
         }
 
         if (showReviewMode) AlertDialog(

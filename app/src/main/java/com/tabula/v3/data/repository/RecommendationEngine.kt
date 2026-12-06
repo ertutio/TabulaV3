@@ -98,11 +98,18 @@ class RecommendationEngine(
     suspend fun getRecommendedBatchWithGroup(
         allImages: List<ImageFile>,
         batchSize: Int,
-        identityCandidates: List<ImageFile> = allImages
+        identityCandidates: List<ImageFile> = allImages,
+        intentCandidates: List<com.tabula.v3.data.intent.IntentCandidate> = emptyList(),
+        alreadyShownIntentKeys: Set<String> = emptySet()
     ): BatchResult = withContext(Dispatchers.IO) {
         if (allImages.isEmpty()) return@withContext BatchResult(emptyList(), null)
         val filteredImages = filterExcludedAlbums(allImages)
         if (filteredImages.isEmpty()) return@withContext BatchResult(emptyList(), null)
+        if (intentCandidates.isNotEmpty()) {
+            val available = filteredImages.filterNot { it.mediaIdentityKey() in alreadyShownIntentKeys }
+            val ranked = com.tabula.v3.data.intent.HomeIntentRanker.rank(available, intentCandidates, batchSize)
+            if (ranked.isNotEmpty()) return@withContext BatchResult(ranked, null)
+        }
 
         when (preferences.recommendMode) {
             RecommendMode.RANDOM_WALK -> {

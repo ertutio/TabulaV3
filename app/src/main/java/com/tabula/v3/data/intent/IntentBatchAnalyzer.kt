@@ -133,6 +133,7 @@ class IntentBatchAnalyzer(
         deferWithoutOcr: (suspend (ImageFile) -> Boolean)? = null,
         aggressive: Boolean = false,
         detailedReview: Boolean = false,
+        canContinueTextReview: suspend (ImageFile) -> Boolean = { true },
         onProgress: (suspend (IntentBatchProgress) -> Unit)? = null
     ): Analysis = withContext(Dispatchers.Default) {
         val startedAt = System.currentTimeMillis()
@@ -530,6 +531,7 @@ class IntentBatchAnalyzer(
                 val (identity, work) = pending.entries.first()
                 val (index, snippet) = work
                 val candidate = reviewed[index]
+                if (!canContinueTextReview(candidate.image)) return@withContext staleAnalysis()
                 if (!persistReview(candidate.image, null, retryPending = retryInterruptedReview)) {
                     // Without a durable marker we cannot safely distinguish a sent request after reopening.
                     if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
@@ -544,6 +546,7 @@ class IntentBatchAnalyzer(
                 }
                 ensureActive()
                 if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
+                if (!canContinueTextReview(candidate.image)) return@withContext staleAnalysis()
                 assistCount++
                 val diagnostic = IntentReviewDiagnostic.start(textAssist)
                 var storage = "not_written"
@@ -554,7 +557,9 @@ class IntentBatchAnalyzer(
                             assistant.classify(snippet)
                         }
                     ensureActive()
-                    if (batchGeneration() != startedGeneration || suggestion.stale) {
+                    if (batchGeneration() != startedGeneration || suggestion.stale ||
+                        !canContinueTextReview(candidate.image)
+                    ) {
                         storage = "invalidated"
                         return@withContext staleAnalysis()
                     }

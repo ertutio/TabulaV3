@@ -292,7 +292,10 @@ fun DeckScreen(
     onDismissIntent: (() -> Unit)? = null,
     // 暂存清理（路线图第 1 项）：进入按来源与存入时间整理的旧图清理
     onOpenStagedCleanup: () -> Unit = {},
-    batchUndo: @Composable (Modifier) -> Unit = {}
+    batchUndo: @Composable (Modifier) -> Unit = {},
+    homeIntentStatus: String? = null,
+    onPauseHomeIntent: (() -> Unit)? = null,
+    onOpenHomeIntent: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val isDarkTheme = LocalIsDarkTheme.current
@@ -1411,6 +1414,28 @@ fun DeckScreen(
             }
         )
 
+        if (homeIntentStatus != null) {
+            androidx.compose.material3.Surface(
+                modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
+                    .padding(start = 12.dp, end = 12.dp, bottom = 76.dp),
+                color = if (LocalIsDarkTheme.current) Color(0xFF292B30) else Color.White,
+                shape = RoundedCornerShape(16.dp),
+                shadowElevation = 4.dp
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        homeIntentStatus, modifier = Modifier.weight(1f), fontSize = 13.sp,
+                        color = if (LocalIsDarkTheme.current) Color.White else Color.Black
+                    )
+                    if (onPauseHomeIntent != null) TextButton(onClick = onPauseHomeIntent) { Text("暂停") }
+                    if (onOpenHomeIntent != null) TextButton(onClick = onOpenHomeIntent) { Text("返回本批") }
+                }
+            }
+        }
+
         // 查看器覆盖层
 
         viewerState?.let { state ->
@@ -1834,6 +1859,7 @@ fun DeckScreen(
             
             showAlbumCleanupSheet = false
         }
+
     }
     
     if (showAlbumCleanupSheet && albumCleanupEngine != null) {

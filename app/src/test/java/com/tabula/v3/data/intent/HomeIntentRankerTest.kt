@@ -1,0 +1,98 @@
+package com.tabula.v3.data.intent
+
+import android.net.Uri
+import com.tabula.v3.data.intent.IntentRecommendation.KEEP
+import com.tabula.v3.data.intent.IntentRecommendation.LOWER_PRIORITY
+import com.tabula.v3.data.intent.IntentRecommendation.RECOMMEND
+import com.tabula.v3.data.intent.IntentRecommendation.UNCERTAIN
+import com.tabula.v3.data.model.ImageFile
+import org.junit.Assert.assertEquals
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], manifest = Config.NONE)
+class HomeIntentRankerTest {
+
+    @Test
+    fun sortsEligibleRecommendationsThenLowerPriorityAndDeduplicatesBeforeLimiting() {
+        val deadline = photo(1)
+        val ended = photo(2)
+        val recent = photo(3)
+        val higherId = photo(4)
+        val otherVolume = photo(1, "ABCD-1234")
+        val lower = photo(5)
+        val candidates = listOf(
+            check(lower, LOWER_PRIORITY, savedAt = 100, deadline = 1),
+            check(recent, RECOMMEND, savedAt = 20),
+            check(deadline, LOWER_PRIORITY, savedAt = 100),
+            check(ended, RECOMMEND, savedAt = 10, expiry = ExpiryState.EXPIRED),
+            check(deadline, RECOMMEND, savedAt = 5, deadline = 1),
+            check(deadline, RECOMMEND, savedAt = 5, deadline = 1),
+            check(otherVolume, RECOMMEND, savedAt = 4, deadline = 1),
+            check(higherId, RECOMMEND, savedAt = 20),
+            check(photo(6), RECOMMEND, savedAt = 21)
+        )
+        val eligible = listOf(lower, otherVolume, higherId, recent, ended, deadline)
+
+        assertEquals(
+            listOf(deadline, otherVolume, ended, higherId, recent, lower),
+            HomeIntentRanker.rank(eligible, candidates, limit = 6)
+        )
+        assertEquals(
+            listOf(deadline, otherVolume),
+            HomeIntentRanker.rank(eligible, candidates, limit = 2)
+        )
+    }
+
+    @Test
+    fun usesCurrentRowsAndOmitsUncertainProtectedAndReplacedMedia() {
+        val current = photo(1).copy(displayName = "renamed.png")
+        val replaced = photo(2).copy(size = 4096L)
+        val uncertain = photo(3)
+        val protected = photo(4)
+        val eligible = listOf(current, replaced, uncertain, protected, photo(5))
+        val candidates = listOf(
+            check(photo(1), LOWER_PRIORITY),
+            check(photo(2), RECOMMEND),
+            check(uncertain, UNCERTAIN),
+            check(protected, KEEP),
+            check(photo(5, "ABCD-1234"), RECOMMEND)
+        )
+
+        assertEquals(listOf(current), HomeIntentRanker.rank(eligible, candidates, limit = 10))
+        assertEquals(emptyList<ImageFile>(), HomeIntentRanker.rank(eligible, candidates, limit = 0))
+    }
+
+    private fun check(
+        image: ImageFile,
+        recommendation: IntentRecommendation,
+        savedAt: Long = 0L,
+        deadline: Long? = null,
+        expiry: ExpiryState = if (deadline == null) ExpiryState.UNKNOWN else ExpiryState.EXPIRED
+    ) = IntentCandidate(
+        image = image,
+        verdict = IntentVerdict(
+            category = IntentCategory.UNCERTAIN,
+            recommendation = recommendation,
+            reason = "test",
+            expiry = expiry,
+            deadlineMillis = deadline
+        ),
+        savedAtMillis = savedAt
+    )
+
+    private fun photo(id: Long, volume: String = "external_primary") = ImageFile(
+        id = id,
+        uri = Uri.parse("content://media/$volume/images/media/$id"),
+        displayName = "$id.png",
+        dateModified = 1000L,
+        size = 1024L,
+        width = 720,
+        height = 1280,
+        bucketDisplayName = "Screenshots",
+        volumeName = volume
+    )
+}

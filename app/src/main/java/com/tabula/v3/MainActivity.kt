@@ -802,6 +802,10 @@ private fun TabulaApp(
     // 三个状态刻意分开：分析中、分析结果、以及「本批次是否启用了文字辅助」——
     // 最后一项默认 false，且只对当前这批生效，离开页面不复用。
     var intentBatch by remember { mutableStateOf<IntentBatch?>(null) }
+    var preferHomeIntentRanking by remember { mutableStateOf(preferences.preferHomeIntentRanking) }
+    var continueIntentOnHome by remember { mutableStateOf(preferences.continueIntentOnHome) }
+    var intentOnHome by remember { mutableStateOf(false) }
+    val shownHomeIntentKeys = remember { mutableSetOf<String>() }
     var intentReviewSource by remember { mutableStateOf<Set<String>?>(null) }
     var intentCardKey by remember { mutableStateOf<String?>(null) }
     var restoredIntentCardKey by remember { mutableStateOf<String?>(null) }
@@ -1367,6 +1371,24 @@ private fun TabulaApp(
      */
     fun intentMediaReady() = !intentMediaRefreshPending && isMediaSnapshotCurrent(intentMediaRevision)
 
+    fun canRunIntentHere() =
+        currentScreen == AppScreen.INTENT_BATCH ||
+            (currentScreen == AppScreen.DECK && intentOnHome && continueIntentOnHome &&
+                activityLifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+
+    fun isCurrentHomeReviewPhoto(photo: ImageFile): Boolean {
+        val key = cleanupIdentityKey(photo)
+        return key !in stagedCleanupRetainedKeys && key !in stagedCleanupSkippedKeys &&
+            allImages.any { row ->
+                cleanupIdentityKey(row) == key && row.dateAdded == photo.dateAdded &&
+                    IntentSelectionSnapshot(photo).matches(row)
+            } && deletedImages.none { cleanupIdentityKey(it) == key }
+    }
+
+    fun intentScopeIsCurrent(source: Set<String>?) =
+        intentMediaReady() && source != null && source == intentReviewSource &&
+            source == preferences.stagedCleanupSourceKeys
+
     suspend fun refreshIntentReviewCounts(
         source: Set<String>,
         provider: String,
@@ -1380,7 +1402,7 @@ private fun TabulaApp(
             source, uncertainImages, IntentTesseractFactory.get(context).engineId, provider, nowMillis
         )
         if (intentBatchGeneration.get() != generation || !intentMediaReady() ||
-            source != intentReviewSource || currentScreen != AppScreen.INTENT_BATCH
+            source != intentReviewSource || !canRunIntentHere()
         ) return null
         recoveredReviewCounts = recoveredReviewCounts + (provider to IntentReviewSessionStore.ReviewCounts(
             completed = reviews.values.count { it.verdict != null },
@@ -1417,19 +1439,27 @@ private fun TabulaApp(
     }
 
     val checkpointBeforeBackground by rememberUpdatedState {
-        if (currentScreen == AppScreen.INTENT_BATCH) persistIntentReview()
-        detailedReviewProvider = null
-        intentBatchJob?.cancel()
+        if (currentScreen == AppScreen.INTENT_BATCH || intentOnHome) persistIntentReview()
+        if (intentOnHome) {
+            intentOnHome = false
+            invalidateIntentBatch()
+        } else {
+            detailedReviewProvider = null
+            intentBatchJob?.cancel()
+        }
     }
     DisposableEffect(activityLifecycle) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) checkpointBeforeBackground()
+            if (event == Lifecycle.Event.ON_STOP ||
+                (event == Lifecycle.Event.ON_PAUSE && intentOnHome)
+            ) checkpointBeforeBackground()
         }
         activityLifecycle.addObserver(observer)
         onDispose { activityLifecycle.removeObserver(observer) }
     }
 
     fun leaveIntentBatch() {
+        intentOnHome = false
         persistIntentReview()
         intentReviewSelected = false
         val selections = intentScan?.pendingSelections.orEmpty() + intentScan?.checked.orEmpty()
@@ -1459,11 +1489,23 @@ private fun TabulaApp(
         if (currentScreen != AppScreen.INTENT_BATCH) return false
         if (intentReviewSelected) {
             intentReviewSelected = false
+        } else if (continueIntentOnHome && !intentBatchSaving &&
+            intentScopeIsCurrent(intentReviewSource) && intentScan != null
+        ) {
+            persistIntentReview()
+            intentOnHome = true
+            currentScreen = AppScreen.DECK
         } else {
             leaveIntentBatch()
             currentScreen = AppScreen.STAGED_CLEANUP
         }
         return true
+    }
+
+    LaunchedEffect(currentScreen, intentOnHome) {
+        if (intentOnHome && currentScreen != AppScreen.DECK && currentScreen != AppScreen.INTENT_BATCH) {
+            leaveIntentBatch()
+        }
     }
 
     /**
@@ -1498,7 +1540,7 @@ private fun TabulaApp(
         retryInterruptedReview: Boolean = false,
         scanDeferred: Boolean = false
     ) {
-        if (!intentMediaReady() || intentReviewSource == null || currentScreen != AppScreen.INTENT_BATCH) return
+        if (!intentScopeIsCurrent(intentReviewSource) || !canRunIntentHere()) return
         val checkpoint = if (continuing) {
             val current = intentScan ?: return
             if (scanDeferred) {
@@ -1688,6 +1730,15 @@ private fun TabulaApp(
                             publishLocalBeforeAssist = INTENT_FIRST_PUBLICATION_OCR_ATTEMPTS.takeIf { allowAssist },
                             retryInterruptedReview = retryInterruptedReview,
                             detailedReview = detailed,
+                            canContinueTextReview = { photo ->
+                                withContext(Dispatchers.Main.immediate) {
+                                    canRunIntentHere() && intentScopeIsCurrent(reviewSource) &&
+                                        isCurrentHomeReviewPhoto(photo) &&
+                                        IntentCommitGuard.inStagedScope(photo, reviewSource.orEmpty()) &&
+                                        intentAssistService == assistService &&
+                                        intentBatchGeneration.get() == generationAtStart
+                                }
+                            },
                             aggressive = aggressive,
                             reviewSession = intentReviewSession,
                             reviewSource = reviewSource,
@@ -1986,6 +2037,12 @@ private fun TabulaApp(
             Toast.makeText(context, "先选好要清理的来源，再来凑这一批", Toast.LENGTH_SHORT).show()
             return
         }
+        if (intentOnHome && intentScopeIsCurrent(intentReviewSource) && intentScan != null) {
+            currentScreen = AppScreen.INTENT_BATCH
+            intentOnHome = false
+            return
+        }
+        intentOnHome = false
         // Reset the previous batch's permission while restoring its local checkpoint.
         invalidateIntentBatch()
         intentBatch = null
@@ -2109,6 +2166,9 @@ private fun TabulaApp(
         val intentMediaChanged = intentMediaRevision != mediaAccessRevision
         if (intentMediaChanged && !intentMediaRefreshPending) {
             intentMediaRefreshPending = true
+            if (intentOnHome) {
+                leaveIntentBatch()
+            }
             if (currentScreen == AppScreen.INTENT_BATCH) {
                 cancelIntentAnalysis()
                 detailedReviewProvider = null
@@ -2744,6 +2804,9 @@ private fun TabulaApp(
                         imagesForSorting =
                             imagesForSorting.filterNot { row -> persisted.any { it.matchesSameMediaIdentity(row) } }
                         deletedImages = persisted
+                        if (intentOnHome && intentScan?.images.orEmpty().any { it.matchesSameMediaIdentity(image) }) {
+                            leaveIntentBatch()
+                        }
                         preferences.totalReviewedCount++
                         preferences.totalDeletedCount++
                         recommendationEngine.invalidateSimilarGroupCache()
@@ -2857,16 +2920,107 @@ private fun TabulaApp(
                 selectedBucketName = bucketName
                 currentScreen = AppScreen.SYSTEM_ALBUM_VIEW
             },
+            homeIntentStatus = if (currentScreen != AppScreen.DECK || !intentOnHome) null else {
+                when (val progress = intentBatchProgress) {
+                    is IntentBatchProgress.Checking -> "本地检查 ${progress.checked}/${progress.total}"
+                    is IntentBatchProgress.ReviewingText -> "文字复核 ${progress.completed}/${progress.total}"
+                    IntentBatchProgress.Stopped -> "本批已暂停"
+                    null -> if (intentScan?.let { it.processedCount >= it.images.size } == true) {
+                        "本批检查完成"
+                    } else "本批待继续"
+                    else -> "正在整理本批"
+                }
+            },
+            onPauseHomeIntent = if (intentOnHome && intentBatchProgress != null &&
+                intentBatchProgress != IntentBatchProgress.Stopped
+            ) ({
+                if (intentOnHome && currentScreen == AppScreen.DECK) {
+                    val stoppedReview = intentReviewSummary
+                    recoveredIntentVerdicts = recoveredIntentVerdicts + intentScan?.checked.orEmpty()
+                        .filter { it.verdict.assistantUsed && isCurrentHomeReviewPhoto(it.image) }
+                        .associate { intentIdentityOf(it) to it.verdict }
+                    cancelIntentAnalysis()
+                    restoreCurrentLocalChecks(keepLocalScan = true, preserveRecoveredReviews = true)
+                    persistIntentReview()
+                    intentReviewSummary = stoppedReview
+                    intentBatchProgress = IntentBatchProgress.Stopped
+                    val source = intentReviewSource
+                    val provider = intentAssistService.reviewCachePrefix()
+                    val generation = intentBatchGeneration.get()
+                    if (source != null) scope.launch {
+                        refreshIntentReviewCounts(source, provider, generation, System.currentTimeMillis())
+                    }
+                }
+            }) else null,
+            onOpenHomeIntent = if (intentOnHome) ({ openIntentBatch() }) else null,
             // 推荐算法回调 - 使用 RecommendationEngine
             getRecommendedBatch = { images, size ->
                 // 审计修复（#87）：用带组身份的入口，把推荐引擎实际用到的
                 // SimilarGroup 记下来交给 DeckScreen；不再让 UI 猜组。
+                val sourceKeys = preferences.stagedCleanupSourceKeys
+                val mediaAtRequest = intentMediaRevision
+                val provider = intentAssistService.reviewCachePrefix()
+                val useAggressive = aggressiveRules
+                val rankedCandidates = if (preferHomeIntentRanking && intentMediaReady() && sourceKeys.isNotEmpty()) {
+                    val now = System.currentTimeMillis()
+                    val excluded = stagedCleanupRetainedKeys + stagedCleanupSkippedKeys
+                    val eligible = images.filterNot { cleanupIdentityKey(it) in excluded }
+                    val saved = intentReviewSession.restore(
+                        sourceKeys, eligible, IntentTesseractFactory.get(context).engineId, now,
+                        activeProvider = provider, aggressive = useAggressive
+                    )
+                    if (!preferHomeIntentRanking || !intentMediaReady() || sourceKeys != preferences.stagedCleanupSourceKeys ||
+                        provider != intentAssistService.reviewCachePrefix() || useAggressive != aggressiveRules
+                    ) emptyList()
+                    else {
+                        val savedChecks = saved?.checked.orEmpty().associateBy(::intentIdentityOf)
+                        val live = if (intentScopeIsCurrent(sourceKeys)) {
+                            resumeLocalIntentChecks(localIntentChecks.values, eligible, now)
+                        } else emptyList()
+                        val local = savedChecks + live.associateBy(::intentIdentityOf)
+                        val excludedLive = stagedCleanupRetainedKeys + stagedCleanupSkippedKeys
+                        val reviews = saved?.completedReviews?.get(provider).orEmpty() +
+                            (if (intentScopeIsCurrent(sourceKeys)) intentScan?.checked.orEmpty().mapNotNull {
+                                val key = intentIdentityOf(it)
+                                val localCandidate = local[key]
+                                if (it.verdict.assistantUsed && localCandidate != null &&
+                                    IntentSelectionSnapshot(it.image).matches(localCandidate.image) &&
+                                    it.image.dateAdded == localCandidate.image.dateAdded &&
+                                    it.verdict.recheckAtMillis?.let { until -> until > now } != false &&
+                                    (it.verdict.expiry != com.tabula.v3.data.intent.ExpiryState.STILL_VALID ||
+                                        it.verdict.deadlineMillis?.let { until -> until > now } != false)
+                                ) key to it.verdict else null
+                            }.toMap() else emptyMap())
+                        applyRecoveredIntentReviews(local.values.toList(), reviews)
+                            .filterNot { intentIdentityOf(it) in excludedLive }
+                    }
+                } else emptyList()
                 val result = recommendationEngine.getRecommendedBatchWithGroup(
-                    images, size,
-                    identityCandidates = allImages + deletedImages
+                    images, size, identityCandidates = allImages + deletedImages,
+                    intentCandidates = rankedCandidates,
+                    alreadyShownIntentKeys = shownHomeIntentKeys.toSet()
                 )
+                val priorityKeys = rankedCandidates.asSequence().filter {
+                    it.verdict.recommendation == com.tabula.v3.data.intent.IntentRecommendation.RECOMMEND ||
+                        it.verdict.recommendation == com.tabula.v3.data.intent.IntentRecommendation.LOWER_PRIORITY
+                }.map(::intentIdentityOf).toSet()
+                val published = if (rankedCandidates.isEmpty()) result.images else {
+                    val currentSnapshot = mediaAtRequest == intentMediaRevision && intentMediaReady()
+                    if (!currentSnapshot) emptyList()
+                    else if (!preferHomeIntentRanking || sourceKeys != preferences.stagedCleanupSourceKeys ||
+                        provider != intentAssistService.reviewCachePrefix() || useAggressive != aggressiveRules
+                    ) {
+                        recommendationEngine.getRecommendedBatchWithGroup(
+                            images, size, identityCandidates = allImages + deletedImages
+                        ).also { activeSimilarGroup = it.group }.images
+                            .filter { photo -> mediaAtRequest == intentMediaRevision && intentMediaReady() &&
+                                imagesForSorting.any { it.matchesSameMediaIdentity(photo) }
+                            }.let { return@DeckScreen it }
+                    } else result.images.filter(::isCurrentHomeReviewPhoto)
+                }
+                published.map(::cleanupIdentityKey).filterTo(shownHomeIntentKeys) { it in priorityKeys }
                 activeSimilarGroup = result.group
-                result.images
+                published
             },
             // 推荐模式刷新触发器（切换算法时刷新批次）
             recommendModeRefreshKey = recommendModeRefreshKey,
@@ -3593,6 +3747,11 @@ private fun TabulaApp(
             val sourceKeys = sourceDraft ?: stagedCleanupSelectedKeys
             StagedCleanupSourcePickerContent(
                 sources = stagedCleanupSources,
+                preferIntentRanking = preferHomeIntentRanking,
+                onPreferIntentRankingChange = { value ->
+                    preferences.preferHomeIntentRanking = value
+                    preferHomeIntentRanking = value
+                },
                 selectedSourceKeys = sourceKeys,
                 isLoading = stagedCleanupLoading,
                 relayCount = relayMarks.size,
@@ -3606,6 +3765,9 @@ private fun TabulaApp(
                     if (preferences.hasStagedCleanupSourceChoice &&
                         sourceKeys == preferences.stagedCleanupSourceKeys
                     ) return@StagedCleanupSourcePickerContent
+                    if (intentReviewSource != null) leaveIntentBatch()
+                    intentReviewSource = null
+                    shownHomeIntentKeys.clear()
                     pausedIntentScan = null
                     preferences.stagedCleanupSourceKeys = sourceKeys
                     preferences.hasStagedCleanupSourceChoice = true
@@ -3749,6 +3911,11 @@ private fun TabulaApp(
                 if (currentScreen == AppScreen.INTENT_BATCH) batchUndoContent(modifier)
             },
             title = "按整理目的凑一批",
+            continueOnHome = continueIntentOnHome,
+            onContinueOnHomeChange = { value ->
+                preferences.continueIntentOnHome = value
+                continueIntentOnHome = value
+            },
             swipeStyle = preferences.swipeStyle,
             adaptiveCards = preferences.cardStyleMode == CardStyleMode.ADAPTIVE,
             checkedCards = intentScan?.checked.orEmpty().takeIf { mediaReady }.orEmpty(),
