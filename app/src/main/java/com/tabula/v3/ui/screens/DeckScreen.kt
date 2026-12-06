@@ -1319,6 +1319,9 @@ fun DeckScreen(
                             }
                         },
                         // 路线图 #83 第 7 项（审计 #90）：把意图提示透传到内容层
+                        homeIntentStatus = homeIntentStatus,
+                        onPauseHomeIntent = onPauseHomeIntent,
+                        onOpenHomeIntent = onOpenHomeIntent,
                         intentSourceName = intentSourceName,
                         onAcceptIntent = onAcceptIntent,
                         onDismissIntent = onDismissIntent
@@ -1417,26 +1420,18 @@ fun DeckScreen(
             }
         )
 
-        if (homeIntentStatus != null) {
-            androidx.compose.material3.Surface(
+        if (homeIntentStatus != null && (
+                isAlbumMode || isLoading || allImages.isEmpty() ||
+                    deckState == DeckState.COMPLETED || currentBatch.isEmpty()
+                )
+        ) {
+            HomeReviewStatus(
+                status = homeIntentStatus,
+                onPause = onPauseHomeIntent,
+                onOpen = onOpenHomeIntent,
                 modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
-                    .padding(start = 12.dp, end = 12.dp, bottom = 76.dp),
-                color = if (LocalIsDarkTheme.current) Color(0xFF292B30) else Color.White,
-                shape = RoundedCornerShape(16.dp),
-                shadowElevation = 4.dp
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        homeIntentStatus, modifier = Modifier.weight(1f), fontSize = 13.sp,
-                        color = if (LocalIsDarkTheme.current) Color.White else Color.Black
-                    )
-                    if (onPauseHomeIntent != null) TextButton(onClick = onPauseHomeIntent) { Text("暂停") }
-                    if (onOpenHomeIntent != null) TextButton(onClick = onOpenHomeIntent) { Text("返回本批") }
-                }
-            }
+                    .padding(start = 12.dp, end = 12.dp, bottom = 76.dp)
+            )
         }
 
         // 查看器覆盖层
@@ -1934,10 +1929,36 @@ fun DeckScreen(
  * Deck 内容布局
  */
 @Composable
+private fun HomeReviewStatus(
+    status: String,
+    onPause: (() -> Unit)?,
+    onOpen: (() -> Unit)?,
+    modifier: Modifier = Modifier
+) {
+    androidx.compose.material3.Surface(
+        modifier = modifier,
+        color = if (LocalIsDarkTheme.current) Color(0xFF292B30) else Color.White,
+        shape = RoundedCornerShape(12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(status, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+            if (onPause != null) TextButton(onClick = onPause) { Text("暂停") }
+            if (onOpen != null) TextButton(onClick = onOpen) { Text("返回本批") }
+        }
+    }
+}
+
+@Composable
 private fun DeckContent(
     images: List<ImageFile>,
     currentIndex: Int,
     intentReason: String?,
+    homeIntentStatus: String?,
+    onPauseHomeIntent: (() -> Unit)?,
+    onOpenHomeIntent: (() -> Unit)?,
     topBarDisplayMode: TopBarDisplayMode,
     showHdrBadges: Boolean,
     showMotionBadges: Boolean,
@@ -2048,6 +2069,15 @@ private fun DeckContent(
                 onAlbumCleanupClick = onAlbumCleanupClick
             )
 
+            if (homeIntentStatus != null && !isAlbumMode) {
+                HomeReviewStatus(
+                    status = homeIntentStatus,
+                    onPause = onPauseHomeIntent,
+                    onOpen = onOpenHomeIntent,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                )
+            }
+
             // 路线图 #83 第 7 项（审计 #90）：本轮整理意图提示。
             // 只在用户确实在集中处理同一来源时出现；接受只影响下一批，
             // 忽略则本次会话不再打扰。
@@ -2110,7 +2140,11 @@ private fun DeckContent(
 
             // 卡片堆叠区域
             // 固定标签模式下有双行标签，卡片位置较高；其他模式卡片可以更靠下
-            val cardTopPadding = if (tagSelectionMode == TagSelectionMode.FIXED_TAP) 32.dp else 48.dp
+            val cardTopPadding = when {
+                homeIntentStatus != null || intentSourceName != null || onBurstSelectionClick != null -> 0.dp
+                tagSelectionMode == TagSelectionMode.FIXED_TAP -> 32.dp
+                else -> 48.dp
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2186,7 +2220,7 @@ private fun DeckContent(
 
             if (intentReason != null && !isClassifyMode) {
                 Text(
-                    text = "凑一批建议：$intentReason",
+                    text = intentReason,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 4.dp),
                     style = MaterialTheme.typography.bodySmall,
                     color = textColor.copy(alpha = 0.78f),

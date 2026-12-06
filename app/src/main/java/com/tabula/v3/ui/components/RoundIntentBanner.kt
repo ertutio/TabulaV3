@@ -1,7 +1,7 @@
 package com.tabula.v3.ui.components
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -38,45 +38,35 @@ fun RoundIntentBanner(
 ) {
     val intentContext = LocalContext.current
     val isDark = LocalIsDarkTheme.current
-    Column(
+    Row(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 4.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(if (isDark) Color(0xFF2C2C2E) else Color.White)
-            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .padding(start = 12.dp, end = 4.dp)
+            .heightIn(min = 48.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
-            text = "下一批优先选择这个来源？",
-            color = if (isDark) Color.White else Color.Black,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium
-        )
-        Text(
-            text = intentSourceName,
+            text = "下一批优先看 $intentSourceName？",
+            modifier = Modifier.weight(1f),
             color = if (isDark) Color.White else Color.Black,
             fontSize = 13.sp,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )
-        Text(
-            text = "仅对下一批生效",
-            color = Color(0xFF8E8E93),
-            fontSize = 11.sp
-        )
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = {
-                HapticFeedback.lightTap(intentContext)
-                onDismissIntent()
-            }) {
-                Text("忽略", color = Color(0xFF8E8E93), fontSize = 13.sp)
-            }
-            TextButton(onClick = {
-                HapticFeedback.lightTap(intentContext)
-                onAcceptIntent()
-            }) {
-                Text("看这个", color = Color(0xFF007AFF), fontSize = 13.sp)
-            }
+        TextButton(onClick = {
+            HapticFeedback.lightTap(intentContext)
+            onDismissIntent()
+        }) {
+            Text("忽略", color = Color(0xFF8E8E93), fontSize = 13.sp)
+        }
+        TextButton(onClick = {
+            HapticFeedback.lightTap(intentContext)
+            onAcceptIntent()
+        }) {
+            Text("看这个", color = Color(0xFF007AFF), fontSize = 13.sp)
         }
     }
 }

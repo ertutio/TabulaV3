@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.DisposableEffect
@@ -123,6 +124,10 @@ private fun rememberImageBadges(
  * @param onCardClick 卡片点击回调（传递图片和源位置）
  * @param modifier 外部修饰符
  */
+// Keep width flexible so aspectRatio can fit the available height in both deck styles.
+private fun Modifier.deckCardSize(aspect: Float): Modifier =
+    fillMaxWidth(0.85f).wrapContentWidth().aspectRatio(aspect)
+
 /**
  * 根据图片比例和卡片样式模式计算卡片宽高比
  * 
@@ -1020,8 +1025,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                     imageFile = prevImage,
                     modifier = Modifier
                         .zIndex(0f)
-                        .fillMaxWidth(0.85f)
-                        .aspectRatio(actualCardAspectRatio)
+                        .deckCardSize(actualCardAspectRatio)
                         .graphicsLayer {
                             transformOrigin = TransformOrigin.Center
                             scaleX = 0.90f + breathScale * 0.01f
@@ -1039,8 +1043,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
             ImageCardPlaceholder(
                 modifier = Modifier
                     .zIndex(0f)
-                    .fillMaxWidth(0.85f)
-                    .aspectRatio(actualCardAspectRatio)
+                    .deckCardSize(actualCardAspectRatio)
                     .graphicsLayer {
                         transformOrigin = TransformOrigin.Center
                         scaleX = 0.90f
@@ -1061,8 +1064,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                     imageFile = nextImage,
                     modifier = Modifier
                         .zIndex(1f)
-                        .fillMaxWidth(0.85f)
-                        .aspectRatio(actualCardAspectRatio)
+                        .deckCardSize(actualCardAspectRatio)
                         .graphicsLayer {
                             transformOrigin = TransformOrigin.Center
                             scaleX = 0.95f + breathScale * 0.01f
@@ -1080,8 +1082,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
             ImageCardPlaceholder(
                 modifier = Modifier
                     .zIndex(1f)
-                    .fillMaxWidth(0.85f)
-                    .aspectRatio(actualCardAspectRatio)
+                    .deckCardSize(actualCardAspectRatio)
                     .graphicsLayer {
                         transformOrigin = TransformOrigin.Center
                         scaleX = 0.95f
@@ -1104,8 +1105,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                     archivePhotoState = archivePhotoState,
                     modifier = Modifier
                         .zIndex(if (isTransitioning && pendingIndexChange != 0) -1f else 2f)
-                        .fillMaxWidth(0.85f)
-                        .aspectRatio(actualCardAspectRatio)
+                        .deckCardSize(actualCardAspectRatio)
                         .onGloballyPositioned { coordinates ->
                             topCardBounds = coordinates.boundsInRoot()
                         }
@@ -2555,8 +2555,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                     imageFile = leftCard,
                     modifier = Modifier
                         .zIndex(0.3f)  // 高于右卡(0f)，确保下一张在下下张上面
-                        .fillMaxWidth(0.85f)
-                        .aspectRatio(actualCardAspectRatio)
+                        .deckCardSize(actualCardAspectRatio)
                         .graphicsLayer {
                             transformOrigin = TransformOrigin.Center
                             scaleX = leftCardScale.value
@@ -2580,8 +2579,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
             ImageCardPlaceholder(
                 modifier = Modifier
                     .zIndex(0.3f)  // 高于右卡(0f)，确保下一张在下下张上面
-                    .fillMaxWidth(0.85f)
-                    .aspectRatio(actualCardAspectRatio)
+                    .deckCardSize(actualCardAspectRatio)
                     .graphicsLayer {
                         transformOrigin = TransformOrigin.Center
                         scaleX = 0.88f
@@ -2602,8 +2600,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                     imageFile = transitionLeftCard!!,
                     modifier = Modifier
                         .zIndex(1.5f)  // 高于左卡，低于飞出的中卡
-                        .fillMaxWidth(0.85f)
-                        .aspectRatio(actualCardAspectRatio)
+                        .deckCardSize(actualCardAspectRatio)
                         .graphicsLayer {
                             transformOrigin = TransformOrigin.Center
                             scaleX = incomingCenterScale.value
@@ -2626,8 +2623,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                     imageFile = exitingCenterCard!!,
                     modifier = Modifier
                         .zIndex(2f)
-                        .fillMaxWidth(0.85f)
-                        .aspectRatio(actualCardAspectRatio)
+                        .deckCardSize(actualCardAspectRatio)
                         .graphicsLayer {
                             transformOrigin = TransformOrigin.Center
                             translationX = centerDragOffsetX.value
@@ -2648,8 +2644,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                     imageFile = recallTransitionCenter!!,
                     modifier = Modifier
                         .zIndex(0.5f)  // 低于返回的牌
-                        .fillMaxWidth(0.85f)
-                        .aspectRatio(actualCardAspectRatio)
+                        .deckCardSize(actualCardAspectRatio)
                         .graphicsLayer {
                             transformOrigin = TransformOrigin.Center
                             scaleX = outgoingLeftScale.value
@@ -2672,8 +2667,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                     imageFile = rightCard,
                     modifier = Modifier
                         .zIndex(0f)
-                        .fillMaxWidth(0.85f)
-                        .aspectRatio(actualCardAspectRatio)
+                        .deckCardSize(actualCardAspectRatio)
                         .graphicsLayer {
                             transformOrigin = TransformOrigin.Center
                             scaleX = rightCardScale.value
@@ -2697,8 +2691,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
             ImageCardPlaceholder(
                 modifier = Modifier
                     .zIndex(0f)
-                    .fillMaxWidth(0.85f)
-                    .aspectRatio(actualCardAspectRatio)
+                    .deckCardSize(actualCardAspectRatio)
                     .graphicsLayer {
                         transformOrigin = TransformOrigin.Center
                         scaleX = 0.88f
@@ -2719,8 +2712,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                     imageFile = recallTransitionRight!!,
                     modifier = Modifier
                         .zIndex(-1f)
-                        .fillMaxWidth(0.85f)
-                        .aspectRatio(actualCardAspectRatio)
+                        .deckCardSize(actualCardAspectRatio)
                         .graphicsLayer {
                             transformOrigin = TransformOrigin.Center
                             scaleX = 0.88f
@@ -2743,8 +2735,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                     imageFile = recallTransitionLeft!!,
                     modifier = Modifier
                         .zIndex(-1f)
-                        .fillMaxWidth(0.85f)
-                        .aspectRatio(actualCardAspectRatio)
+                        .deckCardSize(actualCardAspectRatio)
                         .graphicsLayer {
                             transformOrigin = TransformOrigin.Center
                             scaleX = 0.88f
@@ -2767,8 +2758,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                     imageFile = previewReturningCard,
                     modifier = Modifier
                         .zIndex(1.8f)  // 略低于中卡动画时的层级
-                        .fillMaxWidth(0.85f)
-                        .aspectRatio(actualCardAspectRatio)
+                        .deckCardSize(actualCardAspectRatio)
                         .graphicsLayer {
                             transformOrigin = TransformOrigin.Center
                             translationX = returningCardOffsetX.value
@@ -2788,8 +2778,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                     imageFile = recallReturningCard!!,
                     modifier = Modifier
                         .zIndex(2f)
-                        .fillMaxWidth(0.85f)
-                        .aspectRatio(actualCardAspectRatio)
+                        .deckCardSize(actualCardAspectRatio)
                         .graphicsLayer {
                             transformOrigin = TransformOrigin.Center
                             translationX = returningCardOffsetX.value
@@ -2814,8 +2803,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                     archivePhotoState = archivePhotoState,
                     modifier = Modifier
                         .zIndex(1f)
-                        .fillMaxWidth(0.85f)
-                        .aspectRatio(actualCardAspectRatio)
+                        .deckCardSize(actualCardAspectRatio)
                         .onGloballyPositioned { coordinates ->
                             centerCardBounds = coordinates.boundsInRoot()
                         }
