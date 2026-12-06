@@ -133,7 +133,8 @@ class IntentBatchAnalyzer(
         deferWithoutOcr: (suspend (ImageFile) -> Boolean)? = null,
         aggressive: Boolean = false,
         detailedReview: Boolean = false,
-        canContinueTextReview: suspend (ImageFile) -> Boolean = { true },
+        canContinueTextReview: suspend () -> Boolean = { true },
+        isTextReviewPhotoEligible: suspend (ImageFile) -> Boolean = { true },
         onProgress: (suspend (IntentBatchProgress) -> Unit)? = null
     ): Analysis = withContext(Dispatchers.Default) {
         val startedAt = System.currentTimeMillis()
@@ -531,7 +532,13 @@ class IntentBatchAnalyzer(
                 val (identity, work) = pending.entries.first()
                 val (index, snippet) = work
                 val candidate = reviewed[index]
-                if (!canContinueTextReview(candidate.image)) return@withContext staleAnalysis()
+                if (!canContinueTextReview()) return@withContext staleAnalysis()
+                if (!isTextReviewPhotoEligible(candidate.image)) {
+                    pending.remove(identity)
+                    completed++
+                    publishReview()
+                    continue
+                }
                 if (!persistReview(candidate.image, null, retryPending = retryInterruptedReview)) {
                     // Without a durable marker we cannot safely distinguish a sent request after reopening.
                     if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
@@ -546,7 +553,13 @@ class IntentBatchAnalyzer(
                 }
                 ensureActive()
                 if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
-                if (!canContinueTextReview(candidate.image)) return@withContext staleAnalysis()
+                if (!canContinueTextReview()) return@withContext staleAnalysis()
+                if (!isTextReviewPhotoEligible(candidate.image)) {
+                    pending.remove(identity)
+                    completed++
+                    publishReview()
+                    continue
+                }
                 assistCount++
                 val diagnostic = IntentReviewDiagnostic.start(textAssist)
                 var storage = "not_written"
@@ -558,12 +571,14 @@ class IntentBatchAnalyzer(
                         }
                     ensureActive()
                     if (batchGeneration() != startedGeneration || suggestion.stale ||
-                        !canContinueTextReview(candidate.image)
+                        !canContinueTextReview()
                     ) {
                         storage = "invalidated"
                         return@withContext staleAnalysis()
                     }
-                    if (suggestion.completed) {
+                    if (!isTextReviewPhotoEligible(candidate.image)) {
+                        storage = "invalidated"
+                    } else if (suggestion.completed) {
                         val verdict = IntentBatchBuilder.applyAssist(candidate.verdict, suggestion)
                         if (persistReview(candidate.image, verdict)) {
                             storage = if (reviewSession == null) "cache_only" else "committed"

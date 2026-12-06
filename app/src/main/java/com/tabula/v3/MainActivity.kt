@@ -1377,11 +1377,13 @@ private fun TabulaApp(
                 activityLifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
 
     fun isCurrentHomeReviewPhoto(photo: ImageFile): Boolean {
+        val currentSources = preferences.stagedCleanupSourceKeys
         val key = cleanupIdentityKey(photo)
         return key !in stagedCleanupRetainedKeys && key !in stagedCleanupSkippedKeys &&
             allImages.any { row ->
                 cleanupIdentityKey(row) == key && row.dateAdded == photo.dateAdded &&
-                    IntentSelectionSnapshot(photo).matches(row)
+                    IntentSelectionSnapshot(photo).matches(row) &&
+                    IntentCommitGuard.inStagedScope(row, currentSources)
             } && deletedImages.none { cleanupIdentityKey(it) == key }
     }
 
@@ -1730,14 +1732,15 @@ private fun TabulaApp(
                             publishLocalBeforeAssist = INTENT_FIRST_PUBLICATION_OCR_ATTEMPTS.takeIf { allowAssist },
                             retryInterruptedReview = retryInterruptedReview,
                             detailedReview = detailed,
-                            canContinueTextReview = { photo ->
+                            canContinueTextReview = {
                                 withContext(Dispatchers.Main.immediate) {
                                     canRunIntentHere() && intentScopeIsCurrent(reviewSource) &&
-                                        isCurrentHomeReviewPhoto(photo) &&
-                                        IntentCommitGuard.inStagedScope(photo, reviewSource.orEmpty()) &&
                                         intentAssistService == assistService &&
                                         intentBatchGeneration.get() == generationAtStart
                                 }
+                            },
+                            isTextReviewPhotoEligible = { photo ->
+                                withContext(Dispatchers.Main.immediate) { isCurrentHomeReviewPhoto(photo) }
                             },
                             aggressive = aggressive,
                             reviewSession = intentReviewSession,
