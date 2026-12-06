@@ -36,7 +36,7 @@ import org.junit.runner.RunWith
 /**
  * The #112 96-photo fixture suite driven through 暂存清理 → 凑一批 on both revisions.
  * An enabled fixture checkbox gives time to first usable result. Completion is the final OCR
- * status (and 全部检查完成 on the segmented revision). Each new visible, enabled 继续扫描 action
+ * status (and 本地检查完成 on the segmented revision). Each new visible, enabled 继续扫描 action
  * is clicked once on detection, without an artificial delay between segments.
  */
 @RunWith(AndroidJUnit4::class)
@@ -240,10 +240,10 @@ internal class IntentBatchPageBenchmark {
         fun scan(node: AccessibilityNodeInfo?, insideCandidate: Boolean) {
             if (node == null || !node.isVisibleToUser) return
             val label = node.text?.toString()
-            if (label?.startsWith("本地识别") == true) status = label
+            if (label?.startsWith("本地识别") == true || label == "查看检查详情") status = label
             if (label != null) progressPattern.find(label)?.let { progress = it }
             if (label != null) selectablePattern.matchEntire(label)?.let { selectableCount = it.groupValues[1].toInt() }
-            if (label == "全部检查完成") complete = true
+            if (label == "本地检查完成" || label == "全部检查完成") complete = true
             if (label == "停止") scanning = true
             val nextSegment = label == "扫描下一段" || label == "继续扫描" // 已冻结的基线 APK 使用旧标签
             if (nextSegment || label == "扫完剩余照片" || label == "继续扫完") {
@@ -817,7 +817,17 @@ internal class IntentBatchPageBenchmark {
             SystemClock.sleep(50)
         }
         val result = firstCandidate ?: reject("no-actionable-fixture", started)
-        val ocrStatus = finalStatus ?: reject("scan-not-complete", started)
+        val observedStatus = finalStatus ?: reject("scan-not-complete", started)
+        val ocrStatus = if (observedStatus == "查看检查详情") {
+            check(tapByBounds("查看检查详情")) { "No details button after reaching completion" }
+            val detailsDeadline = SystemClock.elapsedRealtime() + 5_000L
+            var status: String? = null
+            while (status == null && SystemClock.elapsedRealtime() < detailsDeadline) {
+                status = screenTexts().firstOrNull { it.startsWith("本地识别 ") }
+                if (status == null) SystemClock.sleep(50)
+            }
+            status ?: reject("ocr-status-not-visible-in-details", started)
+        } else observedStatus
         val attempts = Regex("本地识别 (\\d+) 张").find(ocrStatus)
             ?.groupValues?.get(1)?.toInt() ?: reject("invalid-ocr-status: $ocrStatus", started)
         val hits = Regex("复用缓存 (\\d+) 张").find(ocrStatus)?.groupValues?.get(1)?.toInt() ?: 0

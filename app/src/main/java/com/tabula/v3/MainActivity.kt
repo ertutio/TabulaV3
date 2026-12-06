@@ -178,6 +178,7 @@ import com.tabula.v3.data.cleanup.StagedCleanupSelection
 import com.tabula.v3.data.cleanup.StagedCleanupSource
 import com.tabula.v3.data.cleanup.StagedSourceKey
 import com.tabula.v3.data.cleanup.cleanupIdentityKey
+import com.tabula.v3.ui.screens.StagedCleanupTabs
 import com.tabula.v3.ui.screens.StagedCleanupCandidateContent
 import com.tabula.v3.ui.screens.StagedCleanupSourcePickerContent
 import com.tabula.v3.ui.screens.IntentBatchContent
@@ -806,6 +807,7 @@ private fun TabulaApp(
     var continueIntentOnHome by remember { mutableStateOf(preferences.continueIntentOnHome) }
     var intentOnHome by remember { mutableStateOf(false) }
     val shownHomeIntentKeys = remember { mutableSetOf<String>() }
+    var homeIntentReasons by remember { mutableStateOf(emptyMap<String, String>()) }
     var intentReviewSource by remember { mutableStateOf<Set<String>?>(null) }
     var intentCardKey by remember { mutableStateOf<String?>(null) }
     var restoredIntentCardKey by remember { mutableStateOf<String?>(null) }
@@ -2929,7 +2931,7 @@ private fun TabulaApp(
                     is IntentBatchProgress.ReviewingText -> "文字复核 ${progress.completed}/${progress.total}"
                     IntentBatchProgress.Stopped -> "本批已暂停"
                     null -> if (intentScan?.let { it.processedCount >= it.images.size } == true) {
-                        "本批检查完成"
+                        null
                     } else "本批待继续"
                     else -> "正在整理本批"
                 }
@@ -2955,6 +2957,7 @@ private fun TabulaApp(
                     }
                 }
             }) else null,
+            homeIntentReasons = homeIntentReasons,
             onOpenHomeIntent = if (intentOnHome) ({ openIntentBatch() }) else null,
             // 推荐算法回调 - 使用 RecommendationEngine
             getRecommendedBatch = { images, size ->
@@ -3003,16 +3006,17 @@ private fun TabulaApp(
                     intentCandidates = rankedCandidates,
                     alreadyShownIntentKeys = shownHomeIntentKeys.toSet()
                 )
-                val priorityKeys = rankedCandidates.asSequence().filter {
+                val priorityCandidates = rankedCandidates.asSequence().filter {
                     it.verdict.recommendation == com.tabula.v3.data.intent.IntentRecommendation.RECOMMEND ||
                         it.verdict.recommendation == com.tabula.v3.data.intent.IntentRecommendation.LOWER_PRIORITY
-                }.map(::intentIdentityOf).toSet()
+                }.associateBy(::intentIdentityOf)
                 val published = if (!result.intentRanked) result.images else {
                     val currentSnapshot = mediaAtRequest == intentMediaRevision && intentMediaReady()
                     if (!currentSnapshot) emptyList()
                     else if (!preferHomeIntentRanking || sourceKeys != preferences.stagedCleanupSourceKeys ||
                         provider != intentAssistService.reviewCachePrefix() || useAggressive != aggressiveRules
                     ) {
+                        homeIntentReasons = emptyMap()
                         recommendationEngine.getRecommendedBatchWithGroup(
                             images, size, identityCandidates = allImages + deletedImages
                         ).also { activeSimilarGroup = it.group }.images
@@ -3021,9 +3025,14 @@ private fun TabulaApp(
                             }.let { return@DeckScreen it }
                     } else result.images.filter(::isCurrentHomeReviewPhoto)
                 }
-                if (result.intentRanked) {
-                    published.map(::cleanupIdentityKey).filterTo(shownHomeIntentKeys) { it in priorityKeys }
-                }
+                homeIntentReasons = if (result.intentRanked) {
+                    published.mapNotNull { photo ->
+                        val key = cleanupIdentityKey(photo)
+                        val candidate = priorityCandidates[key] ?: return@mapNotNull null
+                        shownHomeIntentKeys.add(key)
+                        candidate.verdict.reason.takeIf { it.isNotBlank() }?.let { key to it }
+                    }.toMap()
+                } else emptyMap()
                 activeSimilarGroup = result.group
                 published
             },
@@ -3916,10 +3925,23 @@ private fun TabulaApp(
                 if (currentScreen == AppScreen.INTENT_BATCH) batchUndoContent(modifier)
             },
             title = "按整理目的凑一批",
-            continueOnHome = continueIntentOnHome,
+            navigationTabs = {
+                StagedCleanupTabs(
+                    intentSelected = true,
+                    onSelectByAge = {
+                        if (!intentBatchSaving) {
+                            leaveIntentBatch()
+                            currentScreen = AppScreen.STAGED_CLEANUP
+                        }
+                    }
+                )
+            },
+            continueOnHome = continueIntentOnHome && preferHomeIntentRanking,
             onContinueOnHomeChange = { value ->
                 preferences.continueIntentOnHome = value
                 continueIntentOnHome = value
+                preferences.preferHomeIntentRanking = value
+                preferHomeIntentRanking = value
             },
             swipeStyle = preferences.swipeStyle,
             adaptiveCards = preferences.cardStyleMode == CardStyleMode.ADAPTIVE,
@@ -3935,15 +3957,8 @@ private fun TabulaApp(
                     }
                 }
             },
-            recoveryStatusLine = if (mediaReady) {
-                val counts = recoveredReviewCounts[intentAssistService.reviewCachePrefix()]
-                buildList {
-                    if (intentRecoveredCount > 0) add("已恢复 $intentRecoveredCount 张检查结果")
-                    if (counts != null && intentReviewSummary == null) {
-                        if (counts.completed > 0) add("${intentAssistService.displayName} 已复核 ${counts.completed} 张")
-                        if (counts.unfinished > 0) add("上次未完成 ${counts.unfinished} 张")
-                    }
-                }.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+            recoveryStatusLine = if (mediaReady && intentRecoveredCount > 0) {
+                "从上次恢复 $intentRecoveredCount 张本地检查结果"
             } else null,
             onMarkImage = { candidate ->
                 if (intentBatchSaving || !intentMediaReady() || candidate !in intentScan?.checked.orEmpty() ||

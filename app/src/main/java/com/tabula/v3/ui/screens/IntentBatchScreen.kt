@@ -145,6 +145,7 @@ fun IntentBatchContent(
     onStopAnalysis: () -> Unit,
     onNavigateBack: () -> Unit,
     batchUndo: @Composable (Modifier) -> Unit = {},
+    navigationTabs: @Composable () -> Unit = {},
     checkedCount: Int = 0,
     totalCount: Int? = null,
     selectionNotice: String? = null,
@@ -304,6 +305,7 @@ fun IntentBatchContent(
     var showFastScreeningNotice by remember { mutableStateOf(false) }
     var showAssistNotice by remember { mutableStateOf(false) }
     var showOptions by remember { mutableStateOf(false) }
+    var showCheckDetails by remember { mutableStateOf(false) }
     var showAssistOptions by remember { mutableStateOf(false) }
     var showLocalOptions by remember { mutableStateOf(false) }
     var showReviewMode by remember { mutableStateOf(false) }
@@ -346,12 +348,20 @@ fun IntentBatchContent(
                                 .padding(horizontal = 16.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("在首页继续本批", color = textColor, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                            Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
+                                Text("把筛选结果推送到主页", color = textColor, fontSize = 14.sp)
+                                Text("回主页继续筛选，下组照片优先显示清理建议", color = secondary, fontSize = 12.sp)
+                            }
                             Switch(checked = continueOnHome, onCheckedChange = null)
                         }
                         if (swipeStyle != null) {
                             DropdownMenuItem(
-                                text = { Text(if (showList) "卡片" else "列表", color = textColor) },
+                                text = {
+                                    Column {
+                                        Text(if (showList) "切换到卡片浏览" else "切换到列表浏览", color = textColor)
+                                        Text(if (showList) "逐张看大图" else "一起查看多张照片", color = secondary, fontSize = 12.sp)
+                                    }
+                                },
                                 onClick = {
                                     showList = !showList
                                     setReviewSelected(false)
@@ -360,16 +370,31 @@ fun IntentBatchContent(
                             )
                         }
                         if (assistAvailable) DropdownMenuItem(
-                            text = { Text("文字复核", color = textColor) },
+                            text = {
+                                    Column {
+                                        Text("文字复核", color = textColor)
+                                        Text("选择仅本地、摘要复核或详细复核", color = secondary, fontSize = 12.sp)
+                                    }
+                                },
                             enabled = !isSaving,
                             onClick = { dismissOptions(); showReviewMode = true }
                         )
                         DropdownMenuItem(
-                            text = { Text("本地选项", color = textColor) },
+                            text = {
+                                    Column {
+                                        Text("本地筛选设置", color = textColor)
+                                        Text("调整筛选速度和推荐范围", color = secondary, fontSize = 12.sp)
+                                    }
+                                },
                             onClick = { showLocalOptions = !showLocalOptions }
                         )
                         if (showLocalOptions) DropdownMenuItem(
-                            text = { Text(if (aggressiveRules) "关闭扩大推荐范围" else "扩大推荐范围", color = textColor) },
+                            text = {
+                                    Column {
+                                        Text(if (aggressiveRules) "恢复标准推荐范围" else "扩大清理推荐范围", color = textColor)
+                                        Text("扩大后，符合条件的历史比价截图也会被推荐", color = secondary, fontSize = 12.sp)
+                                    }
+                                },
                             enabled = analysisProgress == null && !isSaving,
                             onClick = {
                                 dismissOptions()
@@ -383,12 +408,10 @@ fun IntentBatchContent(
                             ) {
                                 Column(Modifier.weight(1f)) {
                                     Text("快速凑一批", color = textColor, fontSize = 13.sp)
-                                    val fastStatus = when {
-                                        !fastScreeningEnabled -> "已关闭"
-                                        !fastScreeningInstalled -> "运行组件未就绪"
-                                        else -> "已开启"
+                                    Text("暂缓可能没有文字的图片，可稍后补扫", color = secondary, fontSize = 12.sp)
+                                    if (fastScreeningEnabled && !fastScreeningInstalled) {
+                                        Text("筛选组件未就绪", color = secondary, fontSize = 12.sp)
                                     }
-                                    Text(fastStatus, color = secondary, fontSize = 12.sp)
                                 }
                                 Switch(
                                     checked = fastScreeningEnabled,
@@ -405,7 +428,12 @@ fun IntentBatchContent(
                         }
                         if (assistAvailable) {
                             DropdownMenuItem(
-                                text = { Text("服务设置", color = textColor) },
+                                text = {
+                                    Column {
+                                        Text("服务设置", color = textColor)
+                                        Text("选择服务商、管理密钥和长期授权", color = secondary, fontSize = 12.sp)
+                                    }
+                                },
                                 onClick = { showAssistOptions = !showAssistOptions }
                             )
                             if (showAssistOptions) {
@@ -563,6 +591,8 @@ fun IntentBatchContent(
             )
         }
 
+        navigationTabs()
+
         // ---------- 主体：加载 / 空 / 失败 三种状态共用同一布局 ----------
         //
         // 之前三种状态各自实现（有的 32dp 内边距、有的没有；有的居中 Box、有的列内），
@@ -613,32 +643,21 @@ fun IntentBatchContent(
                                 "已暂停 · ${textReviewSummary.label()}"
                             assistEnabledForBatch && analysisProgress is IntentBatchProgress.OrganizingChecked ->
                                 "正在准备文字复核"
-                            liveChecked + liveDeferred == totalCount && liveDeferred == 0 -> "全部检查完成"
+                            liveChecked + liveDeferred == totalCount && liveDeferred == 0 -> "本地检查完成"
                             liveChecked + liveDeferred == totalCount -> "已检查 $liveChecked 张 · 待补扫 $liveDeferred 张"
                             else -> if (liveDeferred > 0) "已检查 $liveChecked / $totalCount 张 · 待补扫 $liveDeferred 张" else "已检查 $liveChecked / $totalCount 张"
                         },
                         color = textColor, fontSize = 13.sp
                     )
-                    if (liveChecked + liveDeferred == totalCount && liveDeferred == 0) {
-                        Text("本地检查", color = secondary, fontSize = 12.sp)
-                    }
-                    Text(
-                        "本机 OCR 尝试 $localOcrCount 张 · 复用 $localReuseCount 张",
-                        color = secondary, fontSize = 12.sp
-                    )
-                    val reviewMode = when {
-                        detailedReviewEnabled -> "详细复核 · ${assistService.displayName}"
-                        assistEnabledForBatch -> "摘要复核 · ${assistService.displayName}"
-                        analysisProgress is IntentBatchProgress.ReviewingText -> "重试复核 · ${assistService.displayName}"
-                        else -> "仅本地"
-                    }
-                    Text(reviewMode, color = secondary, fontSize = 12.sp)
-                    if (providerCompletedCount > 0 || providerPendingCount > 0 || textReviewSummary != null) {
-                        val sent = textReviewSummary?.requests?.let { " · 本轮请求 $it 次" }.orEmpty()
-                        Text(
-                            "${assistService.displayName} 已复核 $providerCompletedCount 张 · 未完成 $providerPendingCount 张$sent",
-                            color = secondary, fontSize = 12.sp
-                        )
+                    val unfinished = maxOf(providerPendingCount, restoredUnfinishedReviews, textReviewSummary?.failed ?: 0)
+                    if (analysisProgress !is IntentBatchProgress.ReviewingText &&
+                        (providerCompletedCount > 0 || unfinished > 0)
+                    ) {
+                        val reviewStatus = buildList {
+                            if (providerCompletedCount > 0) add("已复核 $providerCompletedCount 张")
+                            if (unfinished > 0) add("$unfinished 张待重试")
+                        }.joinToString(" · ")
+                        Text(reviewStatus, color = secondary, fontSize = 12.sp)
                     }
                     if (remaining != null && remaining > 0) {
                         val scanNote = when {
@@ -648,9 +667,6 @@ fun IntentBatchContent(
                             else -> "剩余 $remaining 张"
                         }
                         if (scanNote != null) Text(scanNote, color = secondary, fontSize = 12.sp)
-                    }
-                    if (analysisProgress == null && textReviewSummary != null && textReviewSummary.failed > 0) {
-                        Text("${textReviewSummary.failed} 张沿用本地结果", color = secondary, fontSize = 12.sp)
                     }
                     if (engineNote != null) Text(engineNote, color = secondary, fontSize = 12.sp)
                 }
@@ -683,6 +699,29 @@ fun IntentBatchContent(
                     }
                 }
             }
+            TextButton(
+                onClick = { showCheckDetails = !showCheckDetails },
+                modifier = Modifier.padding(horizontal = 8.dp)
+            ) { Text(if (showCheckDetails) "收起检查详情" else "查看检查详情", color = textColor) }
+            if (showCheckDetails) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+                    if (statusLine.startsWith("本地识别 ")) {
+                        Text(statusLine, color = secondary, fontSize = 12.sp)
+                    } else {
+                        Text("本机 OCR 尝试 $localOcrCount 张 · 复用 $localReuseCount 张", color = secondary, fontSize = 12.sp)
+                    }
+                    if (!recoveryStatusLine.isNullOrBlank()) {
+                        Text(recoveryStatusLine, color = secondary, fontSize = 12.sp)
+                    }
+                    if (providerCompletedCount > 0 || providerPendingCount > 0 || textReviewSummary != null) {
+                        val sent = textReviewSummary?.requests?.let { " · 本轮请求 $it 次" }.orEmpty()
+                        Text(
+                            "${assistService.displayName} 已复核 $providerCompletedCount 张$sent",
+                            color = secondary, fontSize = 12.sp
+                        )
+                    }
+                }
+            }
             if (checking) {
                 val progress = (analysisProgress as? IntentBatchProgress.ReviewingText)?.let {
                     it.completed to it.total
@@ -706,7 +745,7 @@ fun IntentBatchContent(
             else -> null
         }
 
-        if (!recoveryStatusLine.isNullOrBlank() && recoveryStatusLine != statusLine && recoveryStatusLine != statusLine.substringBefore("，用时")) {
+        if (!hasPublishedResult && !recoveryStatusLine.isNullOrBlank() && recoveryStatusLine != statusLine && recoveryStatusLine != statusLine.substringBefore("，用时")) {
             Text(recoveryStatusLine, color = secondary, fontSize = 12.sp,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp))
         }
@@ -799,9 +838,6 @@ fun IntentBatchContent(
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold
                         )
-                        if (!reviewingSelection && statusLine.isNotBlank()) {
-                            Text(statusLine.substringBefore("，用时"), color = secondary, fontSize = 12.sp)
-                        }
                     }
                 }
                 if (selectedOutsideResult.isNotEmpty()) {

@@ -500,7 +500,7 @@ class IntentBatchPageFlowTest {
         assertTrue("凑一批入口必须接收点击", entry.performAction(AccessibilityNodeInfo.ACTION_CLICK))
         waitForTextContaining("整理选项")
         tap("整理选项")
-        tap("列表")
+        tap("切换到列表浏览")
     }
 
     @Test
@@ -683,6 +683,9 @@ class IntentBatchPageFlowTest {
                 android.os.SystemClock.sleep(50)
             }
             assertNotNull("凑一批必须显示可操作的复选框", firstReadyMs)
+            waitForTextContaining("本地检查完成")
+            val completeMs = now() - started
+            assertTrue(tapByBounds("查看检查详情"))
             var ocrStatus: String? = null
             var attempts = 0
             var hits = 0
@@ -693,7 +696,6 @@ class IntentBatchPageFlowTest {
                 if (attempts + hits == fixtureCount) break
                 android.os.SystemClock.sleep(50)
             }
-            val completeMs = now() - started
             assertEquals("必须等待全部 12 张处理完成", fixtureCount, attempts + hits)
             if (pass == "cold") assertEquals(0, hits) else {
                 assertEquals("暖轮应复用同一批的全部缓存", fixtureCount, hits)
@@ -799,7 +801,7 @@ class IntentBatchPageFlowTest {
             assertTrue("提交前最后一段确实在途", commitEntered.await(30, TimeUnit.SECONDS))
             assertTrue("在途扫描期间应能提交已选照片", clickSubmit())
             commitRelease.countDown()
-            waitForTextContaining("全部检查完成")
+            waitForTextContaining("本地检查完成")
             waitForTextContaining("未选择照片")
             val recycled = runBlocking { RecycleBinManager.getInstance(ctx).loadRecycleBin() }
             assertEquals(
@@ -1032,7 +1034,9 @@ class IntentBatchPageFlowTest {
                     prefs.releaseStagedCleanupRetention(listOf(retained))
                 }
             } else {
+                assertTrue(tapByBounds("查看检查详情"))
                 waitForTextContaining("复用缓存 1 张")
+                assertTrue(tapByBounds("收起检查详情"))
                 tap("停止")
                 waitForTextContaining("已停止检查")
                 release.countDown()
@@ -1214,7 +1218,7 @@ class IntentBatchPageFlowTest {
             }
 
             tap(action)
-            waitForTextContaining("全部检查完成")
+            waitForTextContaining("本地检查完成")
             waitForTextContaining("候选 1 张")
             assertEquals(count, calls.get())
             assertEquals(1, images.keys.count { intentListThumbNodes(it).isNotEmpty() })
@@ -1315,7 +1319,7 @@ class IntentBatchPageFlowTest {
                 assertEquals(published, images.keys.filter { intentListThumbNodes(it).isNotEmpty() }.toSet())
                 tap("扫描下一段")
             }
-            waitForTextContaining("全部检查完成")
+            waitForTextContaining("本地检查完成")
             waitForTextContaining("候选 3 张")
             assertEquals("应从上次已发布检查点重试", count + 1, calls.get())
             assertEquals(count, cache.size())
@@ -1527,13 +1531,20 @@ class IntentBatchPageFlowTest {
 
         openIntentBatch()
 
-        // 分析完成：出现状态行或结论文案之一
-        waitForAnalysisSettled()
+        waitForTextContaining("本地检查完成")
+        assertFalse(screenTexts().any { it.startsWith("本地识别 ") })
+        assertTrue(tapByBounds("查看检查详情"))
+        waitForTextContaining("收起检查详情")
         val texts = screenTexts()
         assertTrue(
             "分析完成后必须显示状态行（屏幕：$texts）",
             texts.any { it.contains("本地识别") }
         )
+        assertTrue(tapByBounds("收起检查详情"))
+        assertTrue(tapByBounds("按存入天数"))
+        assertTrue(screenTexts().any { it.contains("按整理目的凑一批") })
+        openIntentBatch()
+        waitForTextContaining("本地检查完成")
         assertTrue("未选中照片时不得提交", submitButtonState()?.enabled == false)
     }
 
@@ -1708,7 +1719,7 @@ class IntentBatchPageFlowTest {
             assertEquals("撤销只应撤回本次新增的回收站记录",
                 binUris - coupon, bin.loadRecycleBin().map { it.uri }.toSet())
 
-            waitForTextContaining("全部检查完成", timeout = 8000)
+            waitForTextContaining("本地检查完成", timeout = 8000)
             val lastCandidate = "intent-keep-$fixtureId.png"
             fun candidateVisible() = intentListThumbNodes(lastCandidate).any { (thumbnail, row) ->
                 val thumbBounds = android.graphics.Rect().also(thumbnail::getBoundsInScreen)
@@ -1990,11 +2001,11 @@ class IntentBatchPageFlowTest {
             assertTrue("改写必须改变产品使用的内容版本",
                 IntentCommitGuard.contentDigest(originalA) != IntentCommitGuard.contentDigest(rewrittenA))
             resumeApp()
-            waitForTextContaining("全部检查完成")
+            waitForTextContaining("本地检查完成")
             assertEquals("只复核发生变化的 A", 26, ocrCalls.get())
             assertTrue("恢复时只保留 B 的原勾选", waitForSelectedCount(1))
             backgroundAndResumeApp()
-            waitForTextContaining("全部检查完成")
+            waitForTextContaining("本地检查完成")
             assertEquals("第二次回前台不应再识别 A 或 B", 26, ocrCalls.get())
             val visibilityDeadline = now() + 10000
             while (now() < visibilityDeadline &&
@@ -2048,7 +2059,7 @@ class IntentBatchPageFlowTest {
             startApp()
             openStagedCleanupCandidates(hasSelectedSource = true)
             openIntentBatch()
-            waitForTextContaining("全部检查完成")
+            waitForTextContaining("本地检查完成")
             val firstVisible = images.keys.mapNotNull { name ->
                 intentListThumbNodes(name).firstOrNull()?.let { (thumb, _) ->
                     val rect = android.graphics.Rect().also(thumb::getBoundsInScreen)
@@ -2057,7 +2068,7 @@ class IntentBatchPageFlowTest {
             }.minBy { it.second }.first
             assertTrue(tapIntentThumb(firstVisible, expectedSelected = 1))
             tap("整理选项")
-            tap("卡片")
+            tap("切换到卡片浏览")
             tap("待清单 · 1 张")
             waitForTextContaining("移入回收站（1 张）")
             assertTrue(tapAssistSwitch())
@@ -2085,6 +2096,8 @@ class IntentBatchPageFlowTest {
     fun homeContinuationPausesSameAuthorizedReview() {
         val fixture = UUID.randomUUID().toString().take(8)
         stageSegmentImages(fixture, count = 27)
+        val previousRanking = prefs.preferHomeIntentRanking
+        val previousHomeContinuation = prefs.continueIntentOnHome
         val requests = AtomicInteger()
         val ocrCalls = AtomicInteger()
         val first = CountDownLatch(1)
@@ -2120,8 +2133,9 @@ class IntentBatchPageFlowTest {
             openIntentBatch()
             waitForTextContaining("已检查 24 / 27 张")
             tap("整理选项")
-            tap("在首页继续本批")
+            tap("把筛选结果推送到主页")
             assertTrue("首页续跑开关应已保存", prefs.continueIntentOnHome)
+            assertTrue("主页应优先显示筛选结果", prefs.preferHomeIntentRanking)
             shell("input keyevent KEYCODE_BACK")
             assertTrue(tapAssistSwitch())
             if (screenTexts().any { it.contains("开启前请确认") }) {
@@ -2146,7 +2160,8 @@ class IntentBatchPageFlowTest {
             releaseSecond.countDown()
             com.tabula.v3.data.intent.DeepSeekTextAssist.overrideTransportForDebugTest(null)
             IntentTesseractFactory.override(null)
-            AppPreferences(ctx).continueIntentOnHome = false
+            prefs.continueIntentOnHome = previousHomeContinuation
+            prefs.preferHomeIntentRanking = previousRanking
         }
     }
 
@@ -2192,7 +2207,7 @@ class IntentBatchPageFlowTest {
             // Remove the legacy cache to exercise reuse of the completed, durable provider review.
             cache.clear()
             backgroundAndResumeApp()
-            waitForTextContaining("全部检查完成")
+            waitForTextContaining("本地检查完成")
             waitForTextContaining("待定 · 需自行确认")
             assertEquals("回前台不能重扫本地 OCR", 25, ocrCalls.get())
             assertFalse(screenTexts().any { it.contains("可以考虑清理 · 文字显示活动已结束") })

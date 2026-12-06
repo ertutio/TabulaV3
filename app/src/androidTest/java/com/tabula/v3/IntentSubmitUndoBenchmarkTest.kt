@@ -441,7 +441,7 @@ class IntentSubmitUndoBenchmarkTest {
         val options = awaitValue(90_000L) { actionable("整理选项")?.let { Rect().also(it::getBoundsInScreen) } }
             ?: return false
         shell("input tap ${options.centerX()} ${options.centerY()}")
-        val list = awaitValue(90_000L) { actionable("列表")?.let { Rect().also(it::getBoundsInScreen) } }
+        val list = awaitValue(90_000L) { actionable("切换到列表浏览")?.let { Rect().also(it::getBoundsInScreen) } }
             ?: return false
         shell("input tap ${list.centerX()} ${list.centerY()}")
         return awaitValue(15_000L) { true.takeIf { actionable("整理选项") != null } } == true
@@ -982,7 +982,7 @@ class IntentSubmitUndoBenchmarkTest {
         expect(openIntentBatch(), "无法打开凑一批")
         result.put("currentStep", "select")
         // All twelve fixtures must be indexed, while the page presents up to ten suggestions.
-        waitForTextContaining("全部检查完成", timeout = 180000)
+        waitForTextContaining("本地检查完成", timeout = 180000)
         val beforeKeys = records().map { it.mediaIdentityKey() }.toSet()
         result.put("binRowsBefore", beforeKeys.size)
         expect(beforeKeys.isEmpty(), "本轮开始时回收站应为空")
