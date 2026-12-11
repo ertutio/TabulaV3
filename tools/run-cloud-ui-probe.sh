@@ -72,7 +72,7 @@ status=0
 #  albumDetailLateResultAfterSwitchDoesNotOverwriteNewPage（晚到竞争，按图集身份阻塞/释放并等待旧请求完成） /
 #  archiveFailureShowsToastAndKeepsSource（T01-UIFEEDBACK 归档失败 Toast，debugForceArchiveCopyFailure 接缝） /
 #  unknownDeleteVerificationKeepsSourceRecordAndReportsReason），
-# CloudRestoreUiTest 3 例（singleRestore / batchRestore / restoreKeepsUnknown）。
+# CloudRestoreUiTest 4 例（单张、批量、未知、系统回收站）。
 # CreateAlbumDiagnosticDeviceTest 2 例（O2 诊断：createBucket 分阶段 + createAlbum 真实入口）。
 # ForegroundPermissionUiTest 2 例（C4/T07：外部删除/外部编辑回前台刷新；撤销路径强停应用进程含 instrumentation，探针不可执行，见套件 KDoc）。
 # PixelRefreshUiTest 2 例（C4/T07 审计轮：外部编辑后卡片与查看器像素级刷新 + ViewerPollPolicy 跨时刻拼接回归，见套件 KDoc）。
@@ -106,7 +106,7 @@ status=0
 for class in CloudCleanupUiTest CloudRestoreUiTest CreateAlbumDiagnosticDeviceTest ForegroundPermissionUiTest PixelRefreshUiTest OtherAppMediaAuthDeviceTest ProdAuthCallbackDeviceTest CardLifecycleDeviceTest T06RemainingDeviceTest; do
   case "$class" in
     CloudCleanupUiTest) expected_tests=8 ;;
-    CloudRestoreUiTest) expected_tests=3 ;;
+    CloudRestoreUiTest) expected_tests=4 ;;
     CreateAlbumDiagnosticDeviceTest) expected_tests=2 ;;
     ForegroundPermissionUiTest) expected_tests=2 ;;
     PixelRefreshUiTest) expected_tests=2 ;;

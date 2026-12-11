@@ -21,6 +21,7 @@ import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.data.preferences.AppPreferences
 import com.tabula.v3.data.repository.AlbumManager
 import com.tabula.v3.data.repository.FileOperationManager
+import com.tabula.v3.data.repository.LocalImageRepository
 import com.tabula.v3.data.repository.RecycleBinManager
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -207,6 +208,40 @@ class CloudRestoreUiTest {
         awaitAlbum(2, removed.map { it.id }.toSet())
         assertUiAlbum(2)
     }
+    @Test fun manualRestoreRetainsSystemTrashUntilItIsVisibleAgain() = runBlocking {
+        val (visible, hidden) = prepareTrash(2)
+        val uri = primaryItem(hidden.uri)
+        fun setTrashed(value: Boolean) {
+            val extras = android.os.Bundle().apply {
+                putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE)
+            }
+            val change = ContentValues().apply { put(MediaStore.MediaColumns.IS_TRASHED, if (value) 1 else 0) }
+            assertEquals(1, ctx.contentResolver.update(uri, change, extras))
+        }
+        setTrashed(true)
+        try {
+            // Physical presence includes Android trash. Neither a missing row nor a permission denial.
+            assertTrue(hidden.uri in FileOperationManager(ctx).verifyDeletionState(listOf(hidden.uri)).existing)
+            assertFalse(LocalImageRepository(ctx).getAllImages().any { it.id == hidden.id })
+            gesture(visible.displayName, long = true)
+            gesture(hidden.displayName)
+            gesture("恢复所选")
+            val until = SystemClock.uptimeMillis() + 15000
+            while (trash.loadRecycleBin().any { it.id == visible.id } && SystemClock.uptimeMillis() < until) {
+                SystemClock.sleep(100)
+            }
+            assertEquals(listOf(hidden.id), RecycleBinManager(ctx).loadRecycleBin().map { it.id })
+            awaitAlbum(1, setOf(visible.id))
+            waitFor("1 项待处理")
+        } finally {
+            setTrashed(false)
+        }
+        gesture(hidden.displayName)
+        gesture("恢复")
+        awaitAlbum(2, setOf(visible.id, hidden.id))
+        assertTrue(RecycleBinManager(ctx).loadRecycleBin().isEmpty())
+    }
+
     @After fun cleanup() = runBlocking {
         if (!probeAllowed) return@runBlocking
         activity?.let { current ->

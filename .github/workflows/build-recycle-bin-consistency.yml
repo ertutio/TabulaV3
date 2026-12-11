@@ -4,6 +4,11 @@ on:
   push:
     branches: [fix/recycle-bin-error-consistency]
   workflow_dispatch:
+    inputs:
+      restore_only:
+        type: boolean
+        default: false
+        description: 'Run manual restore UI with normal, unknown and system-trashed images on API 36'
 
 permissions:
   contents: read
@@ -27,9 +32,41 @@ jobs:
           cache: gradle
       - name: Install Android SDK packages
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
+      - name: Build isolated restore probe
+        if: inputs.restore_only
+        run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:assembleDebug :app:assembleDebugAndroidTest
+      - name: Enable KVM
+        if: inputs.restore_only
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Restore selected photos
+        if: inputs.restore_only
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 3072M
+          disk-size: 8G
+          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
+          disable-animations: true
+          script: |
+            mkdir -p artifacts
+            adb install --no-streaming -r -t app/build/outputs/apk/debug/app-debug.apk
+            adb install --no-streaming -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+            timeout 420s adb shell am instrument -w -r -e allowSyntheticMediaProbe true -e class com.tabula.v3.CloudRestoreUiTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > artifacts/restore.txt
+            cat artifacts/restore.txt
+            adb logcat -d -s CloudUiFailure AndroidRuntime > artifacts/diagnostics.txt
+            grep -Fx 'OK (4 tests)' artifacts/restore.txt
       - name: Run all functional tests and build release
+        if: ${{ !inputs.restore_only }}
         run: bash ./gradlew --no-daemon --stacktrace :app:testReleaseUnitTest :app:assembleRelease
       - name: Verify package and shrinking
+        if: ${{ !inputs.restore_only }}
         run: |
           APK=app/build/outputs/apk/release/app-release-unsigned.apk
           "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" > badging.txt
