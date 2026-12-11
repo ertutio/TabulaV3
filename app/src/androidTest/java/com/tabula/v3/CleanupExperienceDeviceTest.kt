@@ -157,7 +157,10 @@ class CleanupExperienceDeviceTest {
                     ui.waitFor("待清单 · 0 张")
                     assertEquals(firstKey, current().contentDescription.toString())
                 }
-                println("side=${args.getString("cleanupSide")} profile=$profile firstActionableMs=$firstMs entryActions=1")
+                val side = args.getString("cleanupSide")
+                File(ctx.filesDir, "cleanup-shots/$side-$profile.txt").writeText(
+                    "side=$side profile=$profile firstActionableMs=$firstMs entryActions=1\n"
+                )
             }
             assertEquals(before, bin.loadRecycleBin())
             assertEquals(counts, prefs.totalReviewedCount to prefs.totalDeletedCount)

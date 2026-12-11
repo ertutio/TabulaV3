@@ -53,7 +53,12 @@ for side in old new; do
       fail=1
     fi
     frames=(time card review)
-    if [[ $profile == empty ]]; then frames=(empty); fi
+    if [[ $profile == empty ]]; then
+      frames=(empty)
+    else
+      adb exec-out run-as "$app" cat "files/cleanup-shots/$side-$profile.txt" > "$dir/entry.txt" || fail=1
+      grep -Ex "side=$side profile=$profile firstActionableMs=[0-9]+ entryActions=1" "$dir/entry.txt" || fail=1
+    fi
     for frame in "${frames[@]}"; do
       png="$profile-$frame.png"
       if adb shell run-as "$app" test -s "files/cleanup-shots/$side-$png"; then
