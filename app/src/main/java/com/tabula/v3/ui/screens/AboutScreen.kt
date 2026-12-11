@@ -482,7 +482,7 @@ fun AboutScreen(
                             color = textColor
                         )
                         Text(
-                            text = "照片整理和文字识别在手机上完成。文字复核默认关闭，授权后才会把符合条件的脱敏文字发送给你选择的服务。主动分享时，所选照片会交给你指定的应用。",
+                            text = CLEANUP_PRIVACY_SUMMARY + "主动分享时，接收应用可读取你选择的照片。",
                             style = MaterialTheme.typography.bodyMedium,
                             color = secondaryTextColor,
                             lineHeight = 22.sp

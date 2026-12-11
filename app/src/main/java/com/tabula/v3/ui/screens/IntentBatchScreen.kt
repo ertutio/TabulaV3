@@ -531,7 +531,7 @@ fun IntentBatchContent(
             AlertDialog(
                 onDismissRequest = { persistentNoticeService = null },
                 title = { Text("长期允许 ${provider.displayName}？") },
-                text = { Text("本批及未来批次会默认使用 ${provider.displayName} 复核。只发送需要复核的脱敏文字摘要，不发送图片。") },
+                text = { Text("本批及未来批次会默认向 ${provider.displayName} 发送待复核的脱敏文字摘要，不发送图片。自动脱敏可能有遗漏。可在服务设置中关闭长期授权。") },
                 confirmButton = { TextButton(onClick = {
                     if (provider == assistService) onPersistentAssistChange(provider, true)
                     persistentNoticeService = null
@@ -560,8 +560,7 @@ fun IntentBatchContent(
                 text = {
                     Column {
                         Text(
-                            "开启后，仅当本地规则判断证据不足时，才会向 ${assistService.displayName} 发送" +
-                                "必要的脱敏 OCR 文字片段（已遮盖验证码、提取码、链接、手机号、订单号）。",
+                            "仅将本地仍待判断、通过保护检查的脱敏文字摘要发送给 ${assistService.displayName}。自动脱敏可能有遗漏。",
                             fontSize = 13.sp
                         )
                         Spacer(Modifier.height(8.dp))
@@ -1307,7 +1306,7 @@ fun IntentAssistKeyDialog(
                     modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 4.dp)
                 )
                 Text(
-                    "Key 仅保存在此设备，不进入备份、迁移、日志或导出。未配置或失效时继续用本地规则。",
+                    "Key 保存在本机，复核时用于向对应服务验证身份。未配置或失效时继续用本地规则。",
                     color = secondary,
                     fontSize = 12.sp,
                     modifier = Modifier.padding(horizontal = 20.dp)
@@ -1400,7 +1399,7 @@ fun IntentAssistKeyDialog(
                                         fontWeight = FontWeight.Medium
                                     )
                                     Text(
-                                        "切换会撤销本批授权，需要重新开启",
+                                        "切换会撤销原服务的本批授权，已长期授权的服务可自动复核",
                                         color = secondary,
                                         fontSize = 11.sp
                                     )
