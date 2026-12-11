@@ -94,43 +94,91 @@ class IntentReviewSessionStore internal constructor(context: Context) {
         engineId: String,
         aggressive: Boolean = false,
         isCurrent: () -> Boolean = { true }
-    ) {
-        onDisk(false) { db ->
-            if (db.activeSource() != sourceFingerprint(sourceKeys) || !isCurrent()) return@onDisk false
-            db.delete("local_check", null, null)
-            val savedKeys = mutableSetOf<String>()
-            // A checked row carries its selection and position in the scan.
-            checked.forEachIndexed { ordinal, candidate ->
-                val image = candidate.image
-                val key = cleanupIdentityKey(image)
-                if (image.deletedAt != 0L || candidate.verdict.assistantUsed || !savedKeys.add(key)) {
-                    return@forEachIndexed
-                }
-                val selected = candidate.verdict.isSelectable && selections[key]?.let {
-                    it.dateAdded == image.dateAdded && mediaFingerprint(it) == mediaFingerprint(image)
-                } == true
-                db.insertLocal(image, ordinal, selected, candidate.verdict)
+    ): Boolean = onDisk(false) { db ->
+        if (db.activeSource() != sourceFingerprint(sourceKeys) || !isCurrent()) return@onDisk false
+        db.delete("local_check", null, null)
+        val savedKeys = mutableSetOf<String>()
+        // A checked row carries its selection and position in the scan.
+        checked.forEachIndexed { ordinal, candidate ->
+            val image = candidate.image
+            val key = cleanupIdentityKey(image)
+            if (image.deletedAt != 0L || candidate.verdict.assistantUsed || !savedKeys.add(key)) {
+                return@forEachIndexed
             }
-            // A selected photo awaiting a local recheck can outlive a stale verdict.
-            selections.values.forEach { image ->
-                if (image.deletedAt == 0L && savedKeys.add(cleanupIdentityKey(image))) {
-                    db.insertLocal(image, checked.size, selected = true, verdict = null)
-                }
-            }
-            db.update("session", ContentValues().apply {
-                put("cursor_key", cursor?.takeIf { it in savedKeys })
-                put("engine", engineId)
-                put("rules", localRulesVersion(aggressive))
-            }, null, null)
-            isCurrent()
+            val selected = candidate.verdict.isSelectable && selections[key]?.let {
+                it.dateAdded == image.dateAdded && mediaFingerprint(it) == mediaFingerprint(image)
+            } == true
+            db.insertLocal(image, ordinal, selected, candidate.verdict)
         }
+        // A selected photo awaiting a local recheck can outlive a stale verdict.
+        selections.values.forEach { image ->
+            if (image.deletedAt == 0L && savedKeys.add(cleanupIdentityKey(image))) {
+                db.insertLocal(image, checked.size, selected = true, verdict = null)
+            }
+        }
+        db.update("session", ContentValues().apply {
+            put("cursor_key", cursor?.takeIf { it in savedKeys })
+            put("engine", engineId)
+            put("rules", localRulesVersion(aggressive))
+        }, null, null)
+        isCurrent()
     }
 
-    suspend fun saveCursor(sourceKeys: Set<String>, cursor: String) {
-        onDisk(Unit) { db ->
-            if (db.activeSource() != sourceFingerprint(sourceKeys)) return@onDisk
-            db.update("session", ContentValues().apply { put("cursor_key", cursor) }, null, null)
+    /** An edit is valid only for the same source, recognition policy and version of this photo. */
+    internal suspend fun saveSelection(
+        sourceKeys: Set<String>,
+        candidate: IntentCandidate,
+        selected: Boolean,
+        engineId: String,
+        aggressive: Boolean = false
+    ): CheckpointResult {
+        if (selected && !candidate.verdict.isSelectable) return CheckpointResult.STALE
+        return editCheckedRow(sourceKeys, candidate.image, engineId, aggressive, selected)
+    }
+
+    internal suspend fun saveCursor(
+        sourceKeys: Set<String>,
+        image: ImageFile,
+        engineId: String,
+        aggressive: Boolean = false
+    ) = editCheckedRow(sourceKeys, image, engineId, aggressive, selected = null)
+
+    private suspend fun editCheckedRow(
+        sourceKeys: Set<String>,
+        image: ImageFile,
+        engineId: String,
+        aggressive: Boolean,
+        selected: Boolean?
+    ): CheckpointResult = onDisk(CheckpointResult.FAILED) { db ->
+        if (image.deletedAt != 0L) return@onDisk CheckpointResult.STALE
+        val key = cleanupIdentityKey(image)
+        db.rawQuery(
+            "SELECT engine, rules FROM session WHERE source = ?", arrayOf(sourceFingerprint(sourceKeys))
+        ).use { session ->
+            if (!session.moveToFirst()) return@onDisk CheckpointResult.STALE
+            if (session.isNull(0)) return@onDisk CheckpointResult.NEEDS_SNAPSHOT
+            val version = if (aggressive) -session.getInt(1) else session.getInt(1)
+            if (session.getString(0) != engineId || !IntentRules.canReuseEvidence(version)) {
+                return@onDisk CheckpointResult.STALE
+            }
         }
+        db.rawQuery(
+            "SELECT identity, fingerprint, date_added, verdict, selected FROM local_check WHERE identity = ?",
+            arrayOf(key)
+        ).use { row ->
+            if (!row.moveToFirst()) return@onDisk CheckpointResult.NEEDS_SNAPSHOT
+            if (!row.matches(image)) return@onDisk CheckpointResult.STALE
+            val verdict = decodeVerdict(row.getString(3)) ?: return@onDisk CheckpointResult.NEEDS_SNAPSHOT
+            if (selected != false && !verdict.isSelectable) return@onDisk CheckpointResult.STALE
+            if (selected != null && selected == (row.getInt(4) == 1)) return@onDisk CheckpointResult.SAVED
+        }
+        val updated = if (selected == null) {
+            db.update("session", ContentValues().apply { put("cursor_key", key) }, "id = 1", null)
+        } else {
+            db.update("local_check", ContentValues().apply { put("selected", selected) },
+                "identity = ?", arrayOf(key))
+        }
+        if (updated == 1) CheckpointResult.SAVED else CheckpointResult.FAILED
     }
 
     suspend fun restore(

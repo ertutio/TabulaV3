@@ -188,6 +188,8 @@ import com.tabula.v3.data.intent.IntentAssistKeyStore
 import com.tabula.v3.data.intent.IntentAssistService
 import com.tabula.v3.data.intent.IntentAssistServiceSwitch
 import com.tabula.v3.data.intent.IntentReviewSessionStore
+import com.tabula.v3.data.intent.IntentReviewPersistence
+import com.tabula.v3.data.intent.CheckpointResult
 import com.tabula.v3.data.intent.InvalidatableTextAssist
 import com.tabula.v3.data.intent.IntentBatch
 import com.tabula.v3.data.intent.IntentBatchAnalyzer
@@ -284,6 +286,19 @@ private fun intentBenchmarkCandidateDigest(images: List<ImageFile>): String? {
         digest.update("$fingerprint|${image.dateAdded}\n".toByteArray(Charsets.UTF_8))
     }
     return digest.digest().joinToString("") { "%02x".format(it) }
+}
+
+private fun IntentScan.selectionImages(selectedKeys: Set<String>): Map<String, ImageFile> = buildMap {
+    if (pendingSelections.isNotEmpty()) {
+        val imagesByKey = images.associateBy(::cleanupIdentityKey)
+        pendingSelections.forEach { (key, snapshot) ->
+            imagesByKey[key]?.takeIf(snapshot::matches)?.let { put(key, it) }
+        }
+    }
+    checked.forEach { candidate ->
+        val key = intentIdentityOf(candidate)
+        if (key in selectedKeys && candidate.verdict.isSelectable) put(key, candidate.image)
+    }
 }
 
 private fun intentIdentityOf(candidate: IntentCandidate): String =
@@ -401,7 +416,7 @@ class MainActivity : ComponentActivity() {
         @Volatile
         internal var intentDecisionTimeForBenchmark: Long? = null
 
-        private val intentReviewPersistence = Mutex()
+        private val intentReviewPersistence = IntentReviewPersistence()
     }
 
     private var hasPermission by mutableStateOf(false)
@@ -538,7 +553,7 @@ class MainActivity : ComponentActivity() {
                     )
                 } else {
                     LaunchedEffect(Unit) {
-                        intentReviewPersistence.withLock {
+                        intentReviewPersistence.exclusive {
                             intentReviewSession.clear()
                             withContext(Dispatchers.IO) {
                                 intentOcrCache.clear()
@@ -667,7 +682,7 @@ private fun TabulaApp(
     intentVerdictCache: IntentVerdictCache,
     intentOcrCache: IntentOcrCache,
     intentReviewSession: IntentReviewSessionStore,
-    intentReviewPersistence: Mutex,
+    intentReviewPersistence: IntentReviewPersistence,
     isMediaSnapshotCurrent: (Int) -> Boolean,
     onThemeChange: (ThemeMode) -> Unit,
     onRequestDeletePermission: (android.content.IntentSender, (Boolean) -> Unit) -> Unit,
@@ -1417,29 +1432,41 @@ private fun TabulaApp(
         return reviews
     }
 
-    fun persistIntentReview() {
+    fun persistIntentReview(changed: IntentCandidate? = null, cursorOnly: Boolean = false) {
         val sources = intentReviewSource ?: return
-        if (!intentMediaReady() || sources != preferences.stagedCleanupSourceKeys) return
+        if (!intentScopeIsCurrent(sources)) return
         val scan = intentScan ?: return
-        val imagesByKey = scan.images.associateBy(::cleanupIdentityKey)
-        val selected = buildMap {
-            scan.pendingSelections.forEach { (key, snapshot) ->
-                imagesByKey[key]?.takeIf(snapshot::matches)?.let { put(key, it) }
-            }
-            scan.checked.forEach { candidate ->
-                val key = intentIdentityOf(candidate)
-                if (key in intentBatchSelectedKeys && candidate.verdict.isSelectable) {
-                    put(key, candidate.image)
-                }
-            }
-        }
-        val checked = localIntentChecks.values.toList()
-        val cursor = intentCardKey
+        val revision = intentReviewPersistence.nextRevision()
         val engineId = IntentTesseractFactory.get(context).engineId
-        val aggressiveAtCheckpoint = aggressiveRules
+        val aggressive = aggressiveRules
+        val generation = intentBatchGeneration.get()
+        val cursor = intentCardKey
+        val selectedKeys = intentBatchSelectedKeys
+        // Fully materialize only checkpoints. A tap on a published row carries just one candidate.
+        val checked = if (changed == null) localIntentChecks.values.toList() else null
         scope.launch(NonCancellable, start = CoroutineStart.UNDISPATCHED) {
-            intentReviewPersistence.withLock {
-                intentReviewSession.save(sources, checked, selected, cursor, engineId, aggressive = aggressiveAtCheckpoint)
+            val result = intentReviewPersistence.write(revision) {
+                if (changed != null) {
+                    return@write if (cursorOnly) {
+                        intentReviewSession.saveCursor(sources, changed.image, engineId, aggressive)
+                    } else {
+                        intentReviewSession.saveSelection(
+                            sources, changed, intentIdentityOf(changed) in selectedKeys, engineId, aggressive
+                        )
+                    }
+                }
+                val selected = withContext(Dispatchers.Default) {
+                    scan.selectionImages(selectedKeys)
+                }
+                if (intentReviewSession.save(sources, checkNotNull(checked), selected, cursor, engineId, aggressive)) {
+                    CheckpointResult.SAVED
+                } else CheckpointResult.FAILED
+            }
+            if (generation != intentBatchGeneration.get() || !intentScopeIsCurrent(sources)) return@launch
+            when (result) {
+                CheckpointResult.NEEDS_SNAPSHOT -> persistIntentReview()
+                CheckpointResult.FAILED -> intentSelectionNotice = "进度未保存，请检查存储空间后重试"
+                else -> Unit
             }
         }
     }
@@ -2072,7 +2099,7 @@ private fun TabulaApp(
         recoveredIntentVerdicts = emptyMap()
         intentBatchProgress = IntentBatchProgress.Preparing
         intentBatchJob = scope.launch {
-            val saved = intentReviewPersistence.withLock {
+            val saved = intentReviewPersistence.exclusive {
                 if (!intentReviewSession.activate(sources)) null
                 else intentReviewSession.restore(
                     sources, fresh, IntentTesseractFactory.get(context).engineId, now,
@@ -3948,12 +3975,7 @@ private fun TabulaApp(
             onCardKeyChanged = { key ->
                 if (currentScreen != AppScreen.INTENT_BATCH || intentCardKey == key) return@IntentBatchContent
                 intentCardKey = key
-                val source = intentReviewSource
-                if (source != null && intentMediaReady()) {
-                    scope.launch(NonCancellable, start = CoroutineStart.UNDISPATCHED) {
-                        intentReviewPersistence.withLock { intentReviewSession.saveCursor(source, key) }
-                    }
-                }
+                localIntentChecks[key]?.let { persistIntentReview(it, cursorOnly = true) }
             },
             recoveryStatusLine = if (mediaReady && intentRecoveredCount > 0) {
                 "从上次恢复 $intentRecoveredCount 张本地检查结果"
@@ -3965,7 +3987,7 @@ private fun TabulaApp(
                     false
                 } else {
                     intentBatchSelectedKeys += intentIdentityOf(candidate)
-                    persistIntentReview()
+                    persistIntentReview(candidate)
                     true
                 }
             },
@@ -4056,7 +4078,7 @@ private fun TabulaApp(
                 } else {
                     intentBatchSelectedKeys + key
                 }
-                persistIntentReview()
+                persistIntentReview(candidate)
             },
             onRetainSelected = {
                 if (intentBatchSaving || !intentMediaReady()) return@IntentBatchContent

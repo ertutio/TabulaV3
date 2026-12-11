@@ -3,6 +3,10 @@ name: Verify overlay upgrade recovery
 on:
   workflow_dispatch:
     inputs:
+      measure_selection_writes:
+        type: boolean
+        default: false
+        description: 'Count SQLite writes for 12 actual UI selections on 1,000 completed local checks'
       compare_cleanup_ui:
         type: boolean
         default: false
@@ -32,6 +36,7 @@ jobs:
     timeout-minutes: 50
     env:
       COMPARE_CLEANUP_UI: ${{ inputs.compare_cleanup_ui }}
+      MEASURE_SELECTION_WRITES: ${{ inputs.measure_selection_writes }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -51,7 +56,7 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Exercise overlay upgrade 4.0.10 -> control -> candidate
+      - name: Exercise cleanup against V4.0.10 on API 36
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: 36
@@ -63,7 +68,7 @@ jobs:
           disk-size: 8G
           emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
           disable-animations: true
-          script: bash tools/${{ inputs.compare_cleanup_ui && 'run-cleanup-experience.sh' || 'run-cleanup-overlay.sh' }}
+          script: bash tools/${{ inputs.measure_selection_writes && 'run-cleanup-writes.sh' || inputs.compare_cleanup_ui && 'run-cleanup-experience.sh' || 'run-cleanup-overlay.sh' }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

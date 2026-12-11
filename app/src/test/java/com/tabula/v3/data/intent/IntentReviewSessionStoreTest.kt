@@ -243,6 +243,113 @@ class IntentReviewSessionStoreTest {
         reopened.close()
     }
 
+    private fun <T> database(action: (SQLiteDatabase) -> T): T {
+        val path = File(context.noBackupFilesDir, "intent-review-session.db").absolutePath
+        return SQLiteDatabase.openDatabase(path, null, SQLiteDatabase.OPEN_READWRITE).use(action)
+    }
+
+    @Test
+    fun twelveEditsTouchOnlyTwelveRowsAndReopenWithEightSelections() = runBlocking {
+        val images = (1L..1000L).map(::image)
+        val checks = images.map { candidate(it) }
+        val store = IntentReviewSessionStore(context)
+        assertTrue(store.activate(source))
+        assertTrue(store.save(source, checks, emptyMap(), null, engine))
+        database { db ->
+            db.execSQL("CREATE TABLE touched(op TEXT)")
+            for (event in listOf("INSERT", "DELETE", "UPDATE")) {
+                db.execSQL("CREATE TRIGGER audit_$event AFTER $event ON local_check " +
+                    "BEGIN INSERT INTO touched VALUES ('$event'); END")
+            }
+        }
+        val keys = images.take(8).associateBy(::cleanupIdentityKey)
+        for (item in checks.take(10)) {
+            assertEquals(CheckpointResult.SAVED, store.saveSelection(source, item, true, engine))
+        }
+        for (item in checks.subList(8, 10)) {
+            assertEquals(CheckpointResult.SAVED, store.saveSelection(source, item, false, engine))
+        }
+        assertEquals(CheckpointResult.SAVED, store.saveSelection(source, checks.first(), true, engine))
+        assertEquals(CheckpointResult.SAVED, store.saveCursor(source, images[10], engine))
+        store.close()
+        database { db ->
+            db.rawQuery("SELECT op, count(*) FROM touched GROUP BY op", null).use { rows ->
+                assertTrue(rows.moveToFirst())
+                assertEquals("UPDATE", rows.getString(0))
+                assertEquals(12, rows.getInt(1))
+                assertFalse(rows.moveToNext())
+            }
+        }
+        val reopened = IntentReviewSessionStore(context)
+        val saved = requireNotNull(reopened.restore(source, images, engine, now))
+        assertEquals(keys, saved.selections)
+        assertEquals(cleanupIdentityKey(images[10]), saved.cursor)
+        assertEquals(1000, saved.checked.size)
+        reopened.close()
+    }
+
+    @Test
+    fun editsCheckVersionIdentitySourceAndAuthorityAndFailClosedOnBrokenWrites() = runBlocking {
+        val photo = image(7)
+        val protected = image(8)
+        val checks = listOf(candidate(photo), candidate(protected, local.copy(
+            category = IntentCategory.EXPIRED_COUPON, expiry = ExpiryState.STILL_VALID,
+            recommendation = IntentRecommendation.LOWER_PRIORITY, deadlineMillis = now + 1000
+        )))
+        val store = IntentReviewSessionStore(context)
+        assertTrue(store.activate(source))
+        assertEquals(CheckpointResult.NEEDS_SNAPSHOT, store.saveSelection(source, checks[0], true, engine))
+        assertTrue(store.save(source, checks, emptyMap(), null, engine))
+        assertEquals(CheckpointResult.STALE, store.saveSelection(setOf("wrong"), checks[0], true, engine))
+        assertEquals(CheckpointResult.STALE, store.saveSelection(source, checks[0], true, "different"))
+        assertEquals(CheckpointResult.STALE, store.saveSelection(source, checks[0], true, engine, aggressive = true))
+        assertEquals(CheckpointResult.STALE, store.saveCursor(source, photo.copy(dateAdded = 30), engine))
+        assertEquals(CheckpointResult.STALE, store.saveSelection(source, candidate(photo.copy(size = 3)), true, engine))
+        assertEquals(CheckpointResult.STALE, store.saveSelection(source, candidate(protected), true, engine))
+        assertEquals(CheckpointResult.NEEDS_SNAPSHOT,
+            store.saveSelection(source, candidate(photo.copy(volumeName = "USB")), true, engine))
+        assertEquals(CheckpointResult.NEEDS_SNAPSHOT, store.saveCursor(source, image(9), engine))
+        database { db ->
+            db.execSQL("CREATE TRIGGER failure BEFORE UPDATE ON local_check BEGIN SELECT RAISE(ABORT,'full'); END")
+        }
+        assertEquals(CheckpointResult.FAILED, store.saveSelection(source, checks[0], true, engine))
+        val saved = requireNotNull(store.restore(source, listOf(photo, protected), engine, now))
+        assertTrue(saved.selections.isEmpty())
+        assertNull(saved.cursor)
+        assertEquals(2, saved.checked.size)
+        store.close()
+    }
+
+    @Test
+    fun lateFullSnapshotCannotOverwriteNewerEditAndReopenFencesThePreviousScope() = runBlocking {
+        val queue = IntentReviewPersistence()
+        val store = IntentReviewSessionStore(context)
+        val images = listOf(image(1), image(2))
+        val checks = images.map { candidate(it) }
+        assertTrue(store.activate(source))
+        assertTrue(store.save(source, checks, emptyMap(), null, engine))
+        val delayed = queue.nextRevision()
+        assertEquals(CheckpointResult.SAVED, queue.write(queue.nextRevision()) {
+            store.saveSelection(source, checks.first(), true, engine)
+        })
+        assertEquals(CheckpointResult.STALE, queue.write(delayed) {
+            store.save(source, checks, emptyMap(), null, engine)
+            CheckpointResult.SAVED
+        })
+        val staleCursor = queue.nextRevision()
+        assertTrue(queue.exclusive { store.activate(source) })
+        assertEquals(CheckpointResult.STALE, queue.write(staleCursor) {
+            store.saveCursor(source, images[1], engine)
+        })
+        val selected = requireNotNull(store.restore(source, images, engine, now))
+        assertEquals(setOf(cleanupIdentityKey(images.first())), selected.selections.keys)
+        assertNull(selected.cursor)
+        var checksOfGeneration = 0
+        assertFalse(store.save(source, emptyList(), emptyMap(), null, engine) { ++checksOfGeneration < 2 })
+        assertEquals(selected, store.restore(source, images, engine, now))
+        store.close()
+    }
+
     private fun image(id: Long) = ImageFile(
         id = id,
         uri = Uri.parse("content://media/external_primary/images/media/$id"),
