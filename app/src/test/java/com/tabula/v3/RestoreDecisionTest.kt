@@ -1,7 +1,10 @@
 package com.tabula.v3
 
 import android.net.Uri
+import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.data.repository.DeletionVerification
+import com.tabula.v3.data.repository.matchVisibleRestoreRows
+import com.tabula.v3.data.repository.mediaIdentityKey
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -32,5 +35,40 @@ class RestoreDecisionTest {
         val verification = DeletionVerification(deleted = emptySet(), existing = setOf(uri), unknown = emptySet())
 
         assertEquals(RestoreDecision.PROCEED_RESTORE, decideRestoreAction(uri, verification))
+    }
+
+    @Test
+    fun incompleteProbeDoesNotCountAsPresent() {
+        assertEquals(RestoreDecision.KEEP_UNKNOWN,
+            decideRestoreAction(uri, DeletionVerification(emptySet(), emptySet(), emptySet())))
+    }
+
+    private fun photo(volume: String?, id: Long = 10) = ImageFile(
+        id, Uri.parse("content://media/${volume ?: "external"}/images/media/$id"),
+        "fixture.jpg", 1, 123, 100, 120, "Screenshots", volumeName = volume
+    )
+
+    @Test
+    fun visibleRowMustMatchTheCorrectVolumeAndUri() {
+        val primary = photo("external_primary")
+        val sd = photo("sd")
+        val stale = primary.copy(uri = sd.uri)
+        assertEquals(emptyMap<String, ImageFile>(), matchVisibleRestoreRows(listOf(primary), listOf(sd)))
+        assertEquals(emptyMap<String, ImageFile>(), matchVisibleRestoreRows(listOf(stale), listOf(primary)))
+        val result = matchVisibleRestoreRows(listOf(primary, sd, photo("sd", 11)), listOf(primary, sd))
+        assertEquals(mapOf(primary.mediaIdentityKey() to primary, sd.mediaIdentityKey() to sd), result)
+    }
+
+    @Test
+    fun legacyAlbumRowCanRecoverOnlyAnUnambiguousVisibleImage() {
+        val legacy = photo(null)
+        val sd = photo("sd")
+        val primary = photo("external_primary")
+        val both = listOf(primary, sd)
+        assertEquals(emptyMap<String, ImageFile>(), matchVisibleRestoreRows(listOf(legacy), both))
+        assertEquals(emptyMap<String, ImageFile>(), matchVisibleRestoreRows(listOf(legacy), emptyList()))
+        assertEquals(primary, matchVisibleRestoreRows(listOf(legacy), listOf(primary))[legacy.mediaIdentityKey()])
+        val known = legacy.copy(volumeName = "sd")
+        assertEquals(sd, matchVisibleRestoreRows(listOf(known), both)[known.mediaIdentityKey()])
     }
 }

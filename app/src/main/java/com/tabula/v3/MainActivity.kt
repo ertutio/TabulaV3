@@ -297,7 +297,8 @@ enum class RestoreDecision { PROCEED_RESTORE, KEEP_UNKNOWN, DROP_MISSING }
 fun decideRestoreAction(uri: Uri, verification: DeletionVerification): RestoreDecision = when {
     uri in verification.unknown -> RestoreDecision.KEEP_UNKNOWN
     uri in verification.deleted -> RestoreDecision.DROP_MISSING
-    else -> RestoreDecision.PROCEED_RESTORE
+    uri in verification.existing -> RestoreDecision.PROCEED_RESTORE
+    else -> RestoreDecision.KEEP_UNKNOWN
 }
 
 /**
@@ -2349,14 +2350,14 @@ private fun TabulaApp(
                     fileOperationManager.verifyDeletionState(verifiable.map { it.uri })
                 }
                 val verifyEnd = if (measureUndo) SystemClock.elapsedRealtime() else 0L
-                // The deletion probe also sees entries in Android's system trash. For
-                // undo, require the exact photo to be visible in the normal media query.
-                val checkVisibility = undo != null && verifiable.any {
+                // Both manual restore and undo must also see the photo in the ordinary gallery.
+                val present = verifiable.filter {
                     decideRestoreAction(it.uri, verification) == RestoreDecision.PROCEED_RESTORE
                 }
+                val checkVisibility = present.isNotEmpty()
                 val visibilityStart = if (measureUndo && checkVisibility) SystemClock.elapsedRealtime() else 0L
                 val visibleByIdentity = if (checkVisibility) {
-                    LocalImageRepository(context).loadAllData().allImages.associateBy { it.mediaIdentityKey() }
+                    LocalImageRepository(context).visibleRestoreRows(present)
                 } else emptyMap()
                 val visibilityEnd = if (measureUndo) SystemClock.elapsedRealtime() else 0L
                 if (measureUndo) {
@@ -2370,13 +2371,16 @@ private fun TabulaApp(
                 }
                 val restorable = mutableListOf<ImageFile>()
                 val missing = mutableListOf<ImageFile>()
-                var keptUnknown = images.count { it.uri in recovered.unknown } + unconfirmedUris.size
+                var keptUnknown = images.count { it.uri in recovered.unknown || it.uri in unconfirmedUris }
                 candidates.forEach { image ->
                     if (image.uri !in confirmedSet) return@forEach
                     when (decideRestoreAction(image.uri, verification)) {
                         RestoreDecision.PROCEED_RESTORE -> {
-                            if (undo == null || visibleByIdentity[image.mediaIdentityKey()]?.uri == image.uri) {
+                            val visible = visibleByIdentity[image.mediaIdentityKey()]
+                            if (visible != null && (undo == null || visible.uri == image.uri)) {
                                 restorable += image
+                            } else {
+                                keptUnknown++
                             }
                         }
                         RestoreDecision.DROP_MISSING -> missing += image
@@ -2392,35 +2396,25 @@ private fun TabulaApp(
                         .toString())
                 }
                 // 单一记录事务：只移除核验通过的条目；未知项原样保留。
-                val restored: List<ImageFile>
-                val dropped: List<ImageFile>
-                val alreadyRestored: Int
-                if (undo != null) {
-                    val removeStart = if (BuildConfig.DEBUG) SystemClock.elapsedRealtime() else 0L
-                    val result = recycleBinManager.removeBatchRecords(restorable, missing)
-                    if (BuildConfig.DEBUG) {
-                        val end = SystemClock.elapsedRealtime()
-                        Log.i("SubmitUndoBenchmark", JSONObject()
-                            .put("phase", "undo-record-removal")
-                            .put("atElapsedMs", end)
-                            .put("recordRemovalMs", end - removeStart)
-                            .put("restoredIdentityKeys", JSONArray(result.restored.map { it.mediaIdentityKey() }.sorted()))
-                            .put("missingIdentityKeys", JSONArray(result.missing.map { it.mediaIdentityKey() }.sorted()))
-                            .put("removedIdentityKeys", JSONArray(
-                                (result.restored + result.missing).map { it.mediaIdentityKey() }.sorted()
-                            ))
-                            .toString())
-                    }
-                    restored = result.restored
-                    dropped = result.missing
-                    alreadyRestored = result.alreadyRestored
-                } else {
-                    if (restorable.isNotEmpty()) recycleBinManager.removeAllFromRecycleBin(restorable)
-                    if (missing.isNotEmpty()) recycleBinManager.removeAllFromRecycleBin(missing, permanentlyRemoved = true)
-                    restored = restorable
-                    dropped = missing
-                    alreadyRestored = 0
+                val removeStart = if (measureUndo) SystemClock.elapsedRealtime() else 0L
+                val result = recycleBinManager.removeBatchRecords(restorable, missing)
+                if (measureUndo) {
+                    val end = SystemClock.elapsedRealtime()
+                    Log.i("SubmitUndoBenchmark", JSONObject()
+                        .put("phase", "undo-record-removal")
+                        .put("atElapsedMs", end)
+                        .put("recordRemovalMs", end - removeStart)
+                        .put("restoredIdentityKeys", JSONArray(result.restored.map { it.mediaIdentityKey() }.sorted()))
+                        .put("missingIdentityKeys", JSONArray(result.missing.map { it.mediaIdentityKey() }.sorted()))
+                        .put("removedIdentityKeys", JSONArray(
+                            (result.restored + result.missing).map { it.mediaIdentityKey() }.sorted()
+                        ))
+                        .toString())
                 }
+                val restored = result.restored
+                val dropped = result.missing
+                val alreadyRestored = result.alreadyRestored
+                keptUnknown += restorable.size + missing.size - restored.size - dropped.size - alreadyRestored
                 // T03：内存态与持久层同口径——按媒体身份移除/回插，跨卷同数值
                 // ID 记录互不影响。
                 val removed = restored + dropped
@@ -2435,13 +2429,9 @@ private fun TabulaApp(
                         "dropped=${dropped.map { it.mediaIdentityKey() }} alreadyRestored=$alreadyRestored"
                 }
                 deletedImages = deletedImages.filterNot { row ->
-                    removed.any {
-                        if (undo != null) it.isSameRecycleRecord(row) else it.matchesSameMediaIdentity(row)
-                    }
+                    removed.any { it.isSameRecycleRecord(row) }
                 }
-                val restoredImages = if (undo != null) {
-                    restored.map { visibleByIdentity.getValue(it.mediaIdentityKey()) }
-                } else restored
+                val restoredImages = restored.map { visibleByIdentity.getValue(it.mediaIdentityKey()) }
                 restoredImages.forEach { image ->
                     if (allImages.none { it.matchesSameMediaIdentity(image) }) allImages = allImages + image
                     val isInTabulaAlbum = albums.any { album ->
@@ -2454,7 +2444,7 @@ private fun TabulaApp(
                 // 恢复改变软删除集合，推荐派生集合同步失效（与移除路径对称）。
                 if (restored.isNotEmpty()) recommendationEngine.invalidateSimilarGroupCache()
                 // 重新查询媒体与持久回收站，统一刷新照片、相册数量和封面。
-                if (restored.isNotEmpty() || (undo != null && dropped.isNotEmpty())) recycleBinLoadRevision++
+                if (removed.isNotEmpty() || alreadyRestored > 0) recycleBinLoadRevision++
                 if (undo != null) {
                     if (restored.isNotEmpty()) {
                         when (currentScreen) {
@@ -2496,17 +2486,18 @@ private fun TabulaApp(
                     Toast.makeText(context, message, Toast.LENGTH_LONG).show()
                     return@launch
                 }
-                val message = buildString {
-                    if (restorable.isNotEmpty()) append("已恢复 ${restorable.size} 张")
-                    if (missing.isNotEmpty()) append(if (isEmpty()) "${missing.size} 张已不在媒体库" else "，${missing.size} 张已不在媒体库")
-                    if (keptUnknown > 0) append(if (isEmpty()) "${keptUnknown} 张状态未核对已保留" else "，${keptUnknown} 张状态未核对已保留")
-                }
+                val message = listOfNotNull(
+                    restored.size.takeIf { it > 0 }?.let { "已恢复 $it 张" },
+                    alreadyRestored.takeIf { it > 0 }?.let { "$it 张已在图库中" },
+                    dropped.size.takeIf { it > 0 }?.let { "$it 张已不在媒体库" },
+                    keptUnknown.takeIf { it > 0 }?.let { "$it 张暂时不可见，已保留记录" }
+                ).joinToString("，")
                 if (images.size > 1 && message.isNotEmpty()) {
                     Toast.makeText(context, message, Toast.LENGTH_LONG).show()
-                } else if (missing.isNotEmpty()) {
+                } else if (dropped.isNotEmpty()) {
                     Toast.makeText(context, "照片已不在媒体库中，已清除对应回收站记录", Toast.LENGTH_LONG).show()
                 } else if (keptUnknown > 0) {
-                    Toast.makeText(context, "照片状态尚未核对，暂不能恢复，请检查照片访问权限或存储卷后重试", Toast.LENGTH_LONG).show()
+                    Toast.makeText(context, "照片暂时不可见，已保留记录。请检查系统回收站或相册权限后重试", Toast.LENGTH_LONG).show()
                 }
             } catch (e: CancellationException) {
                 throw e
