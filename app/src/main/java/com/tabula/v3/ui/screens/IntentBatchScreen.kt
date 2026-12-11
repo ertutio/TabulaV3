@@ -15,6 +15,9 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.WindowInsets
@@ -881,16 +884,13 @@ fun IntentBatchContent(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                item(key = "status") {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            if (reviewingSelection) "待清单 · ${selectedIdentityKeys.size} 张"
-                            else "候选 ${visibleBatch.ordered.size + visibleBatch.uncertain.size} 张",
-                            color = textColor,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
+                if (!reviewingSelection) item(key = "status") {
+                    Text(
+                        "候选 ${visibleBatch.ordered.size + visibleBatch.uncertain.size} 张",
+                        color = textColor,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
                 if (selectedOutsideResult.isNotEmpty()) {
                     item(key = "selected_header") {
@@ -1034,7 +1034,7 @@ fun IntentBatchContent(
                     }
                 } else {
                     val canAct = selectedCount > 0 && !isSaving
-                    Text(
+                    if (!reviewingSelection || isSaving) Text(
                         text = when {
                             isSaving -> "正在移入回收站…"
                             selectedCount > 0 -> "已选 $selectedCount 张"
@@ -1045,7 +1045,7 @@ fun IntentBatchContent(
                         fontWeight = FontWeight.Medium
                     )
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         OutlinedButton(
@@ -1053,7 +1053,7 @@ fun IntentBatchContent(
                             enabled = canAct,
                             shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = textColor),
-                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                            modifier = Modifier.weight(1f).fillMaxHeight().heightIn(min = 48.dp),
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
                         ) {
                             Text("长期保留", fontSize = 14.sp)
@@ -1066,13 +1066,14 @@ fun IntentBatchContent(
                                 contentColor = recycleContent
                             ),
                             shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                            modifier = Modifier.weight(1f).fillMaxHeight().heightIn(min = 48.dp),
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
                         ) {
                             Text(
                                 if (reviewingSelection && selectedCount > 0) "移入回收站（$selectedCount 张）"
                                 else "移入回收站",
-                                fontSize = 14.sp
+                                fontSize = 14.sp,
+                                textAlign = TextAlign.Center
                             )
                         }
                     }

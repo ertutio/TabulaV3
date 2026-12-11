@@ -5,6 +5,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -688,6 +690,7 @@ private fun StagedCleanupSectionHeader(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StagedCleanupDaySection(
     group: StagedCleanupDayGroup,
@@ -708,7 +711,8 @@ private fun StagedCleanupDaySection(
 
     Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
         if (showDateInHeader) {
-            Row(
+            // Keep the day action intact when accessibility fonts leave too little space.
+            FlowRow(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable {
@@ -716,8 +720,7 @@ private fun StagedCleanupDaySection(
                         onToggleGroup(group.images, !allSelected)
                     }
                     .padding(vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
                     text = formatDay(group.dayStartMillis),

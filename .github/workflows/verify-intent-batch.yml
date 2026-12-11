@@ -311,7 +311,7 @@ jobs:
             grep -E 'INSTRUMENTATION_STATUS: test=|INSTRUMENTATION_STATUS_CODE:|OK \(|FAILURES' device-results/instrumentation-page.txt > device-results/summary-page.txt || true
             cat device-results/summary-page.txt
             adb pull /sdcard/Android/data/com.tabula.v3.recyclebin.test/files/batch-undo-evidence device-results/regular-page-ui || true
-            # 27 条：三段扫描期间的后台恢复、分段检查、上一段结果在继续检查时的可见性，以及实际入口的冷暖用时、进度、停止与迟到返回，以及入口、辅助默认关闭、订单截图不进推荐、
+            # 29 条，含首页偏好组合及待复核选择暂停：三段扫描期间的后台恢复、分段检查、上一段结果在继续检查时的可见性，以及实际入口的冷暖用时、进度、停止与迟到返回，以及入口、辅助默认关闭、订单截图不进推荐、
             # 真实交互提交→回收站→大图浮层恢复、三种「世界变了」不得提交、
             # 授权不随批次重建存活、Key 落盘
             #
@@ -324,7 +324,7 @@ jobs:
             # 现在定位改为「只取有可点祖先的列表行缩略图」，并轮询等到
             # 「已选 N 张」真的更新（a11y 快照比状态慢一拍），本机复跑
             # `OK (1 test)` 全链路通过。断言恢复为精确匹配。
-            grep -Fx 'OK (27 tests)' device-results/instrumentation-page.txt
+            grep -Fx 'OK (29 tests)' device-results/instrumentation-page.txt
             grep -E 'IntentBatchCache.*prepare thread=.* main=false existing=1199 incoming=8 evicted=7 elapsedUs=[0-9]+' device-results/stdout-page.txt
             grep -E 'IntentBatchCache.*apply thread=main main=true existing=1199 incoming=8 evicted=7 elapsedUs=[0-9]+' device-results/stdout-page.txt
             grep -E 'IntentBatchCache.*prepare thread=.* main=false existing=1200 incoming=24 evicted=16 elapsedUs=[0-9]+' device-results/stdout-page.txt
