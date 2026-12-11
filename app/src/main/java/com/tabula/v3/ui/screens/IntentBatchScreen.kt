@@ -1587,7 +1587,8 @@ internal fun intentCheckLabel(
     progress == IntentBatchProgress.Stopped && summary != null -> "已暂停 · ${summary.label()}"
     assisted && progress is IntentBatchProgress.OrganizingChecked -> "正在准备文字复核"
     total == null -> "已检查 $checked 张"
-    checked + deferred >= total && deferred == 0 && reviewed > 0 -> "本地 $checked 张 · 已复核 $reviewed 张"
+    checked + deferred >= total && deferred == 0 && reviewed > 0 && assisted ->
+        "本地检查完成 · 已复核 $reviewed 张"
     checked + deferred >= total && deferred == 0 -> "本地检查完成 · $checked 张"
     checked + deferred >= total -> "已检查 $checked 张 · 待补扫 $deferred 张"
     deferred > 0 -> "已检查 $checked / $total 张 · 待补扫 $deferred 张"

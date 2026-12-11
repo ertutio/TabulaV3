@@ -13,6 +13,12 @@ class IntentProgressLabelTest {
     }
 
     @Test
+    fun cachedServiceCountsDoNotImplyAnActiveReviewAfterReturningToLocalMode() {
+        assertEquals("本地检查完成 · 25 张", intentCheckLabel(null, null, 25, 0, 25, false, 1))
+        assertEquals("本地检查完成 · 已复核 1 张", intentCheckLabel(null, null, 25, 0, 25, true, 1))
+    }
+
+    @Test
     fun remoteQueueAndPauseAreNotReportedAsLocalCompletion() {
         val review = IntentBatchProgress.ReviewingText(1, 2, setOf("primary|1"), failed = 0)
         assertEquals("文字复核 1 / 2 张", intentCheckLabel(review, review, 50, 0, 50, true, 1))
