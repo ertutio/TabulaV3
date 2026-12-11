@@ -274,12 +274,6 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
                 }
             }
 
-            // 创建一个占位文件确保文件夹存在
-            val placeholder = File(albumFolder, ".tabula_album")
-            if (!placeholder.exists()) {
-                placeholder.createNewFile()
-            }
-
             Log.d(TAG, "Created system album: ${albumFolder.absolutePath}")
             albumFolder.absolutePath
         } catch (e: CancellationException) {
@@ -296,18 +290,7 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
     suspend fun deleteSystemAlbum(albumName: String): Boolean = withContext(Dispatchers.IO) {
         try {
             val albumFolder = getAlbumFolder(albumName)
-            if (albumFolder.exists()) {
-                val placeholder = File(albumFolder, ".tabula_album")
-                if (placeholder.exists()) {
-                    placeholder.delete()
-                }
-
-                if (albumFolder.listFiles()?.isEmpty() == true) {
-                    albumFolder.delete()
-                    Log.d(TAG, "Deleted system album: ${albumFolder.absolutePath}")
-                }
-            }
-            true
+            deleteEmptyAlbumDirectory(getTabulaAlbumsRoot(), albumFolder)
         } catch (e: Exception) {
             Log.e(TAG, "Error deleting system album: $albumName", e)
             false
@@ -325,34 +308,8 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
     suspend fun deleteBucket(relativePath: String): Boolean = withContext(Dispatchers.IO) {
         try {
             val externalStorage = Environment.getExternalStorageDirectory()
-            val albumFolder = File(externalStorage, relativePath)
-            
-            if (!albumFolder.exists()) {
-                Log.w(TAG, "Bucket folder does not exist: $relativePath")
-                return@withContext false
-            }
-            
-            // 检查文件夹是否为空（忽略隐藏文件如 .nomedia）
-            val files = albumFolder.listFiles() ?: emptyArray()
-            val nonHiddenFiles = files.filter { !it.name.startsWith(".") }
-            
-            if (nonHiddenFiles.isNotEmpty()) {
-                Log.w(TAG, "Cannot delete non-empty bucket: $relativePath (${nonHiddenFiles.size} files)")
-                return@withContext false
-            }
-            
-            // 删除隐藏文件
-            files.forEach { it.delete() }
-            
-            // 删除文件夹
-            val deleted = albumFolder.delete()
-            if (deleted) {
-                Log.d(TAG, "Deleted empty bucket: $relativePath")
-            } else {
-                Log.e(TAG, "Failed to delete bucket: $relativePath")
-            }
-            
-            return@withContext deleted
+            val root = File(externalStorage, "${Environment.DIRECTORY_PICTURES}/$TABULA_ALBUMS_FOLDER")
+            deleteEmptyAlbumDirectory(root, File(externalStorage, relativePath))
         } catch (e: Exception) {
             Log.e(TAG, "Error deleting bucket: $relativePath", e)
             false
@@ -1534,4 +1491,15 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
         }
         return null
     }
+}
+
+/** Zero MediaStore rows does not guarantee an empty directory. Never delete its contents. */
+internal fun deleteEmptyAlbumDirectory(root: File, album: File): Boolean {
+    if (!album.isDirectory || album.name == "." || album.name == "..") return false
+    // The empty-album action only owns a direct child of Pictures/Tabula.
+    if (album.parentFile != root || java.nio.file.Files.isSymbolicLink(root.toPath())) return false
+    if (album.canonicalFile != File(root.canonicalFile, album.name)) return false
+    if (album.listFiles()?.isEmpty() != true) return false
+    // A concurrent new file causes directory deletion to fail. Leave it in place.
+    return album.isDirectory && album.delete()
 }
