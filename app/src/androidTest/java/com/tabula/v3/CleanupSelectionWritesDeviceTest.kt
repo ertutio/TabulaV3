@@ -114,6 +114,15 @@ class CleanupSelectionWritesDeviceTest {
         it.getString(0)
     }
 
+    // API 36 may keep the old button text in the accessibility cache after a successful
+    // deselection. Refresh the tree on both sides, without tapping a row a second time.
+    private fun awaitCount(label: String) {
+        ui.await(label, {
+            if (android.os.Build.VERSION.SDK_INT >= 33) ins.uiAutomation.clearCache()
+            ui.find(ins.uiAutomation.rootInActiveWindow, label) != null
+        })
+    }
+
     private fun current() = ui.waitFor("当前候选 checked-")
     private fun name() = current().contentDescription.toString().substringAfter("当前候选 ")
 
@@ -180,7 +189,7 @@ class CleanupSelectionWritesDeviceTest {
                     val action = card.actionList.single { it.label?.toString() == "加入待清" }
                     val started = time()
                     check(card.performAction(action.id))
-                    ui.waitFor("待清单 · ${picked.size} 张")
+                    awaitCount("待清单 · ${picked.size} 张")
                     ui.await("next card", { name() != file })
                     uiTimes += time() - started
                     val cursor = identity.getValue(name())
@@ -189,7 +198,7 @@ class CleanupSelectionWritesDeviceTest {
                 }
                 val cursor = identity.getValue(name())
                 ui.tap("待清单 · 10 张")
-                ui.waitFor("移入回收站（10 张）")
+                awaitCount("移入回收站（10 张）")
                 repeat(2) {
                     val remaining = identity.filterValues { it in picked }.keys
                     ui.await("visible selected row", { firstSelectedRow(remaining) != null })
@@ -197,7 +206,7 @@ class CleanupSelectionWritesDeviceTest {
                     check(picked.remove(identity.getValue(file)))
                     val started = time()
                     ui.clickNode(row, "uncheck")
-                    ui.waitFor("移入回收站（${picked.size} 张）")
+                    awaitCount("移入回收站（${picked.size} 张）")
                     uiTimes += time() - started
                     ui.await("deselection", { db.picks() == picked })
                     persistedTimes += time() - started
