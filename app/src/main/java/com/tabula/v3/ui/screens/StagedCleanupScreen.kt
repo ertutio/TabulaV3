@@ -136,7 +136,7 @@ fun StagedCleanupSourcePickerContent(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("优先展示整理建议", color = textColor, fontSize = 14.sp, modifier = Modifier.weight(1f))
+            Text("首页优先显示建议", color = textColor, fontSize = 14.sp, modifier = Modifier.weight(1f))
             Switch(checked = preferIntentRanking, onCheckedChange = onPreferIntentRankingChange)
         }
 

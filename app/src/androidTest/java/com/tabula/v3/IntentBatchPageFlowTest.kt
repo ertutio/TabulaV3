@@ -2098,6 +2098,8 @@ class IntentBatchPageFlowTest {
         stageSegmentImages(fixture, count = 27)
         val previousRanking = prefs.preferHomeIntentRanking
         val previousHomeContinuation = prefs.continueIntentOnHome
+        prefs.continueIntentOnHome = false
+        prefs.preferHomeIntentRanking = false
         val requests = AtomicInteger()
         val ocrCalls = AtomicInteger()
         val first = CountDownLatch(1)
@@ -2133,10 +2135,21 @@ class IntentBatchPageFlowTest {
             openIntentBatch()
             waitForTextContaining("已检查 24 / 27 张")
             tap("整理选项")
-            tap("把筛选结果推送到主页")
-            assertTrue("首页续跑开关应已保存", prefs.continueIntentOnHome)
-            assertTrue("主页应优先显示筛选结果", prefs.preferHomeIntentRanking)
-            shell("input keyevent KEYCODE_BACK")
+            tap("首页设置")
+            fun assertHomeOptions(continuing: Boolean, ranking: Boolean) {
+                val saved = AppPreferences(ctx)
+                assertEquals(continuing, saved.continueIntentOnHome)
+                assertEquals(ranking, saved.preferHomeIntentRanking)
+            }
+            assertHomeOptions(false, false)
+            tap("首页优先显示建议")
+            assertHomeOptions(false, true)
+            tap("回首页继续检查")
+            assertHomeOptions(true, true)
+            tap("首页优先显示建议")
+            assertHomeOptions(true, false)
+            assertEquals(0, requests.get())
+            tap("完成")
             assertTrue(tapAssistSwitch())
             if (screenTexts().any { it.contains("开启前请确认") }) {
                 assertTrue(tapByBounds("明白，本批次开启", timeout = 10000))

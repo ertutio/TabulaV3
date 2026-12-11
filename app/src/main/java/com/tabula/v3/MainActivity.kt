@@ -3931,10 +3931,13 @@ private fun TabulaApp(
                     }
                 )
             },
-            continueOnHome = continueIntentOnHome && preferHomeIntentRanking,
+            continueOnHome = continueIntentOnHome,
             onContinueOnHomeChange = { value ->
                 preferences.continueIntentOnHome = value
                 continueIntentOnHome = value
+            },
+            preferHomeRanking = preferHomeIntentRanking,
+            onPreferHomeRankingChange = { value ->
                 preferences.preferHomeIntentRanking = value
                 preferHomeIntentRanking = value
             },

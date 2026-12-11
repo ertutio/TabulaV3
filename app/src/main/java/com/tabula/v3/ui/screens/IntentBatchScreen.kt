@@ -2,6 +2,8 @@ package com.tabula.v3.ui.screens
 
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.selection.toggleable
@@ -190,7 +192,9 @@ fun IntentBatchContent(
     providerCompletedCount: Int = 0,
     providerPendingCount: Int = 0,
     continueOnHome: Boolean = false,
-    onContinueOnHomeChange: (Boolean) -> Unit = {}
+    onContinueOnHomeChange: (Boolean) -> Unit = {},
+    preferHomeRanking: Boolean = false,
+    onPreferHomeRankingChange: (Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
     val isDark = LocalIsDarkTheme.current
@@ -285,6 +289,24 @@ fun IntentBatchContent(
     var showFastScreeningNotice by remember { mutableStateOf(false) }
     var showAssistNotice by remember { mutableStateOf(false) }
     var showOptions by remember { mutableStateOf(false) }
+    var showHomeOptions by remember { mutableStateOf(false) }
+    if (showHomeOptions) AlertDialog(
+        onDismissRequest = { showHomeOptions = false },
+        title = { Text("首页设置") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                HomeReviewSwitch(
+                    "回首页继续检查", "返回首页后继续当前任务，切到后台仍会暂停。",
+                    continueOnHome, onContinueOnHomeChange
+                )
+                HomeReviewSwitch(
+                    "首页优先显示建议", "下一批优先展示已有建议，不会启动新检查。",
+                    preferHomeRanking, onPreferHomeRankingChange
+                )
+            }
+        },
+        confirmButton = { TextButton(onClick = { showHomeOptions = false }) { Text("完成") } }
+    )
     var showCheckDetails by remember { mutableStateOf(false) }
     var showAssistOptions by remember { mutableStateOf(false) }
     var showLocalOptions by remember { mutableStateOf(false) }
@@ -322,18 +344,6 @@ fun IntentBatchContent(
                         onDismissRequest = ::dismissOptions,
                         containerColor = cardColor
                     ) {
-                        Row(
-                            modifier = Modifier.width(288.dp)
-                                .toggleable(continueOnHome, role = Role.Switch, onValueChange = onContinueOnHomeChange)
-                                .padding(horizontal = 16.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
-                                Text("把筛选结果推送到主页", color = textColor, fontSize = 14.sp)
-                                Text("回主页继续筛选，下组照片优先显示清理建议", color = secondary, fontSize = 12.sp)
-                            }
-                            Switch(checked = continueOnHome, onCheckedChange = null)
-                        }
                         if (swipeStyle != null) {
                             DropdownMenuItem(
                                 text = {
@@ -358,6 +368,10 @@ fun IntentBatchContent(
                                 },
                             enabled = !isSaving,
                             onClick = { dismissOptions(); showReviewMode = true }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("首页设置", color = textColor) },
+                            onClick = { dismissOptions(); showHomeOptions = true }
                         )
                         DropdownMenuItem(
                             text = {
@@ -1091,6 +1105,27 @@ private fun ColumnScope.IntentBatchSettlePlaceholder(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun HomeReviewSwitch(
+    title: String,
+    description: String,
+    checked: Boolean,
+    onChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth()
+            .toggleable(checked, role = Role.Switch, onValueChange = onChange)
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f).padding(end = 8.dp)) {
+            Text(title, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Text(description, fontSize = 13.sp)
+        }
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
 
