@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import com.tabula.v3.data.cleanup.cleanupIdentityKey
 import com.tabula.v3.data.intent.ExpiryState
+import com.tabula.v3.data.intent.IntentAssistService
 import com.tabula.v3.data.intent.IntentCandidate
 import com.tabula.v3.data.intent.IntentCategory
 import com.tabula.v3.data.intent.IntentOcrCache
@@ -149,5 +150,35 @@ class IntentScanSessionTest {
         assertNull(session.pausedIntentScan)
         assertFalse(session.select(checks.last(), toggle = true))
         runtime.persistence.exclusive { Unit }
+    }
+
+    @Test
+    fun changingServiceOrPausingUsesTheSameSelectionAndNeverGrantsANewProvider() = runBlocking {
+        prefs.intentAssistService = IntentAssistService.DEEPSEEK
+        assertTrue(db.activate(source))
+        assertTrue(db.save(source, checks, emptyMap(), null, engine))
+        val session = open()
+        val review = session.review
+        assertTrue(session.select(checks.first(), toggle = false))
+        val chosen = setOf(cleanupIdentityKey(original.first()))
+        review.acknowledge()
+        assertTrue(review.toggle(true)) // No key, only the settings prompt is allowed.
+        assertFalse(review.start(runtime.generation.get(), retry = false).first.allowed)
+        assertTrue(review.select(IntentAssistService.OPENCODE_GO).orEmpty().contains("已关闭"))
+        assertFalse(review.acknowledged)
+        assertFalse(review.enabled)
+        assertEquals(chosen, session.intentBatchSelectedKeys)
+        val before = runtime.generation.get()
+        assertNull(review.select(IntentAssistService.OPENCODE_GO))
+        review.setPersistent(IntentAssistService.DEEPSEEK, true)
+        review.detail(IntentAssistService.DEEPSEEK, true)
+        assertEquals(before, runtime.generation.get())
+        assertFalse(review.persistent)
+        assertFalse(review.detailed)
+        review.pause(fromHome = false)
+        assertEquals(chosen, session.intentBatchSelectedKeys)
+        assertEquals(checks, session.intentScan?.checked)
+        runtime.persistence.exclusive { Unit }
+        assertEquals(chosen, db.restore(source, original, engine, System.currentTimeMillis())?.selections?.keys)
     }
 }

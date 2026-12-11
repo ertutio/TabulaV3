@@ -75,7 +75,7 @@ internal fun IntentScanSession.runIntentBatchAnalysis(
         intentBatch = null
         intentBatchStatus = ""
     }
-    if (revokeAssist) beginIntentAssistBatch()
+    if (revokeAssist) review.reset(restorePersistent = true)
 
     intentBatchProgress = if (checkpoint == null) IntentBatchProgress.Preparing
     else IntentBatchProgress.Checking(
@@ -84,19 +84,12 @@ internal fun IntentScanSession.runIntentBatchAnalysis(
     intentBatchEngineNote = null
     val generationAtStart = runtime.generation.get()
     val reviewSource = intentReviewSource
-    val assistService = intentAssistService
-    val assistKeyStore = intentAssistKeyStores.getValue(assistService)
-    val reviewProvider = assistService.reviewCachePrefix()
-    val detailed = detailedReviewProvider == assistService
+    val (request, assistant) = review.start(generationAtStart, retryInterruptedReview)
+    val reviewProvider = request.service.reviewCachePrefix()
+    val detailed = request.detailed
+    val allowAssist = request.allowed
     val aggressive = aggressiveRules
     val changedMedia = changedIntentMediaKeys
-
-    // 辅助授权和在途请求绑定当前服务、批次和有效密钥。
-    val allowAssist = (intentAssistAuth.effective || detailed || retryInterruptedReview) && assistKeyStore.hasKey()
-    val assistant = if (allowAssist) {
-        assistService.createAssistant(context, runtime.generation)
-    } else null
-    intentBatchAssistant = assistant
 
     // 已完整检查的本地结果可以直接复用。
     if (refreshAssist && !allowAssist && checkpoint != null && checkpoint.processedCount == checkpoint.images.size) {
@@ -182,9 +175,7 @@ internal fun IntentScanSession.runIntentBatchAnalysis(
                         detailedReview = detailed,
                         canContinueTextReview = {
                             withContext(Dispatchers.Main.immediate) {
-                                canRunIntentHere() && intentScopeIsCurrent(reviewSource) &&
-                                    intentAssistService == assistService &&
-                                    runtime.generation.get() == generationAtStart
+                                review.current(request, reviewSource)
                             }
                         },
                         isTextReviewPhotoEligible = { photo ->
@@ -239,7 +230,7 @@ internal fun IntentScanSession.runIntentBatchAnalysis(
                                         reused = segmentStart.cacheHits + (progress.reused ?: 0)
                                     )
                                 } else progress
-                                if (progress is IntentBatchProgress.ReviewingText) intentReviewSummary = progress
+                                if (progress is IntentBatchProgress.ReviewingText) review.summary = progress
                             }
                         }
                     }
@@ -274,14 +265,14 @@ internal fun IntentScanSession.runIntentBatchAnalysis(
             } while (scanAll && scan.processedCount < scan.images.size &&
                 runtime.generation.get() == generationAtStart && intentMediaReady())
             if (reviewSource != null && scan.processedCount == scan.images.size) {
-                val reviews = refreshIntentReviewCounts(
+                val reviews = review.refresh(
                     reviewSource, reviewProvider, generationAtStart, scan.nowMillis
                 )
                 if (!allowAssist && reviews != null) {
-                    recoveredIntentVerdicts = reviews.mapNotNull { (key, review) ->
+                    review.recovered = reviews.mapNotNull { (key, review) ->
                         review.verdict?.let { key to it }
                     }.toMap()
-                    val visible = applyRecoveredIntentReviews(scan.checked, recoveredIntentVerdicts)
+                    val visible = applyRecoveredIntentReviews(scan.checked, review.recovered)
                     val selectable = visible.filter { it.verdict.isSelectable }
                         .mapTo(mutableSetOf(), ::intentIdentityOf)
                     intentBatchSelectedKeys = intentBatchSelectedKeys.intersect(selectable)
@@ -313,8 +304,8 @@ private fun IntentScanSession.publish(
     segmentStart: IntentScan,
     firstSegmentOcrRemaining: Int? = null
 ): IntentScan {
-    val visibleChecks = if (allowAssist || recoveredIntentVerdicts.isEmpty()) analysis.checkedCandidates
-    else applyRecoveredIntentReviews(analysis.checkedCandidates, recoveredIntentVerdicts)
+    val visibleChecks = if (allowAssist || review.recovered.isEmpty()) analysis.checkedCandidates
+    else applyRecoveredIntentReviews(analysis.checkedCandidates, review.recovered)
     val selection = scan.resolveSelections(visibleChecks, intentBatchSelectedKeys)
     val updatedScan = scan.copy(
         checked = visibleChecks,
@@ -343,6 +334,6 @@ private fun IntentScanSession.publish(
         Log.i("IntentBatchBenchmark", "publication=${updatedScan.ocrAttempts} " +
             "selectable=$selectable early=${firstSegmentOcrRemaining != null}")
     }
-    if (!allowAssist || intentReviewSummary == null) persistIntentReview()
+    if (!allowAssist || review.summary == null) persistIntentReview()
     return updatedScan
 }

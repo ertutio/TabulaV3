@@ -2,14 +2,12 @@ package com.tabula.v3
 
 import com.tabula.v3.data.intent.IntentSelectionSnapshot
 import com.tabula.v3.data.intent.applyRecoveredIntentReviews
-import com.tabula.v3.data.intent.reviewCachePrefix
 import com.tabula.v3.data.intent.intentIdentityOf
 import com.tabula.v3.data.intent.IntentScanDebug
 import com.tabula.v3.ui.cleanup.IntentScanSession
 import com.tabula.v3.ui.cleanup.IntentScanRuntime
 import com.tabula.v3.ui.cleanup.manualIntentSegments
 import com.tabula.v3.ui.cleanup.reconcilePublishedIntentScan
-import com.tabula.v3.ui.cleanup.restoreCurrentLocalChecks
 import android.graphics.Color as AndroidColor
 import android.app.Activity
 import android.content.Intent
@@ -764,20 +762,10 @@ private fun TabulaApp(
     LaunchedEffect(context) {
         cleanup.fastScreeningInstalled = FastTextScreening.isInstalled(context)
     }
-    // Key 状态的快照 + 版本号。
-    //
-    // 为什么快照：`hasKey()` / `describeState()` 都是读文件，直接在组合里逐次调用就是
-    // 「每帧几次主线程 IO」。为什么需要版本号：文件变化不在 Compose 的观察范围内，
-    // 保存/删除后必须显式 +1，否则界面显示的是上一个服务的 Key 状态。
-    var intentAssistKeyRevision by remember { mutableIntStateOf(0) }
-    val intentAssistKeyStates = remember(intentAssistKeyRevision) {
-        cleanup.intentAssistKeyStores.mapValues { it.value.hasKey() }
+    val textReview = cleanup.review
+    fun showReviewMessage(message: String?) {
+        if (message != null) Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
     }
-    val intentAssistKeyDescriptions = remember(intentAssistKeyRevision) {
-        cleanup.intentAssistKeyStores.mapValues { it.value.describeState() }
-    }
-    // 当前服务的 Key 存储。
-    fun currentIntentAssistKeyStore() = cleanup.intentAssistKeyStores.getValue(cleanup.intentAssistService)
 
     var isDeletingRecycleBin by remember { mutableStateOf(false) }
     var recycleBinLoadError by remember { mutableStateOf(false) }
@@ -2022,25 +2010,7 @@ private fun TabulaApp(
             },
             onPauseHomeIntent = if (cleanup.intentOnHome && cleanup.intentBatchProgress != null &&
                 cleanup.intentBatchProgress != IntentBatchProgress.Stopped
-            ) ({
-                if (cleanup.intentOnHome && currentScreen == AppScreen.DECK) {
-                    val stoppedReview = cleanup.intentReviewSummary
-                    cleanup.recoveredIntentVerdicts = cleanup.recoveredIntentVerdicts + cleanup.intentScan?.checked.orEmpty()
-                        .filter { it.verdict.assistantUsed && isCurrentHomeReviewPhoto(it.image) }
-                        .associate { intentIdentityOf(it) to it.verdict }
-                    cleanup.cancelIntentAnalysis()
-                    cleanup.restoreCurrentLocalChecks(keepLocalScan = true, preserveRecoveredReviews = true)
-                    cleanup.persistIntentReview()
-                    cleanup.intentReviewSummary = stoppedReview
-                    cleanup.intentBatchProgress = IntentBatchProgress.Stopped
-                    val source = cleanup.intentReviewSource
-                    val provider = cleanup.intentAssistService.reviewCachePrefix()
-                    val generation = intentRuntime.generation.get()
-                    if (source != null) scope.launch {
-                        cleanup.refreshIntentReviewCounts(source, provider, generation, System.currentTimeMillis())
-                    }
-                }
-            }) else null,
+            ) ({ textReview.pause(fromHome = true) }) else null,
             homeIntentReasons = homeIntentReasons,
             onOpenHomeIntent = if (cleanup.intentOnHome) ({ openIntentBatch() }) else null,
             // 推荐算法回调 - 使用 RecommendationEngine
@@ -2049,7 +2019,7 @@ private fun TabulaApp(
                 // SimilarGroup 记下来交给 DeckScreen；不再让 UI 猜组。
                 val sourceKeys = preferences.stagedCleanupSourceKeys
                 val mediaAtRequest = cleanup.intentMediaRevision
-                val provider = cleanup.intentAssistService.reviewCachePrefix()
+                val provider = textReview.provider
                 val useAggressive = cleanup.aggressiveRules
                 val rankedCandidates = if (preferHomeIntentRanking && cleanup.intentMediaReady() && sourceKeys.isNotEmpty()) {
                     val now = System.currentTimeMillis()
@@ -2060,7 +2030,7 @@ private fun TabulaApp(
                         activeProvider = provider, aggressive = useAggressive
                     )
                     if (!preferHomeIntentRanking || !cleanup.intentMediaReady() || sourceKeys != preferences.stagedCleanupSourceKeys ||
-                        provider != cleanup.intentAssistService.reviewCachePrefix() || useAggressive != cleanup.aggressiveRules
+                        provider != textReview.provider || useAggressive != cleanup.aggressiveRules
                     ) emptyList()
                     else {
                         val savedChecks = saved?.checked.orEmpty().associateBy(::intentIdentityOf)
@@ -2098,7 +2068,7 @@ private fun TabulaApp(
                     val currentSnapshot = mediaAtRequest == cleanup.intentMediaRevision && cleanup.intentMediaReady()
                     if (!currentSnapshot) emptyList()
                     else if (!preferHomeIntentRanking || sourceKeys != preferences.stagedCleanupSourceKeys ||
-                        provider != cleanup.intentAssistService.reviewCachePrefix() || useAggressive != cleanup.aggressiveRules
+                        provider != textReview.provider || useAggressive != cleanup.aggressiveRules
                     ) {
                         homeIntentReasons = emptyMap()
                         recommendationEngine.getRecommendedBatchWithGroup(
@@ -2987,14 +2957,14 @@ private fun TabulaApp(
         val visibleKeys = cleanup.intentBatch?.let { batch ->
             (batch.ordered + batch.uncertain).mapTo(mutableSetOf(), ::intentIdentityOf)
         }.orEmpty()
-        val restoredUnfinished = cleanup.recoveredReviewCounts[cleanup.intentAssistService.reviewCachePrefix()]?.unfinished ?: 0
+        val restoredUnfinished = textReview.currentCounts?.unfinished ?: 0
         val publishedSelectionKeys = cleanup.intentBatchSelectedKeys
         val reviewProgress = cleanup.intentBatchProgress
         val waitingSelectedCount = when {
             reviewProgress == null || reviewProgress == IntentBatchProgress.Stopped -> 0
             reviewProgress is IntentBatchProgress.ReviewingText ->
                 publishedSelectionKeys.count { it in reviewProgress.waitingIdentities }
-            !cleanup.intentAssistAuth.effective && cleanup.detailedReviewProvider != cleanup.intentAssistService -> 0
+            !textReview.enabled && !textReview.detailed -> 0
             else -> cleanup.intentScan?.checked.orEmpty().count {
                 it.verdict.recommendation == com.tabula.v3.data.intent.IntentRecommendation.UNCERTAIN &&
                     intentIdentityOf(it) in publishedSelectionKeys
@@ -3067,49 +3037,17 @@ private fun TabulaApp(
             onFastScreeningChange = ::setFastScreeningEnabled,
             onCancelFastScreeningDownload = { fastScreeningDownloadJob?.cancel() },
             assistAvailable = cleanup.intentReviewSource != null,
-            persistentAssistAuthorized =
-                preferences.hasPersistentIntentAssistPermission(cleanup.intentAssistService).also { cleanup.intentAssistRevision },
-            onPersistentAssistChange = { provider, allowed ->
-                if (provider != cleanup.intentAssistService || intentBatchSaving ||
-                    (allowed && (cleanup.intentReviewSource == null || !cleanup.intentMediaReady() ||
-                        !cleanup.intentAssistKeyStores.getValue(provider).hasKey()))
-                ) return@IntentBatchContent
-                preferences.setPersistentIntentAssistPermission(provider, allowed)
-                if (allowed) cleanup.intentAssistAuth.acknowledgeNotice()
-                cleanup.detailedReviewProvider = null
-                cleanup.intentAssistAuth.onUserToggle(allowed)
-                cleanup.intentAssistRevision++
-                if (!allowed) cleanup.cancelIntentAnalysis()
-                cleanup.reanalyzeCurrentBatch()
-            },
-            assistKeyConfigured = intentAssistKeyStates[cleanup.intentAssistService] == true,
-            // 两个服务各自的 Key 状态：界面据此显示「哪家已配 Key」，也让对话框并列展示。
-            assistKeyConfiguredByService = intentAssistKeyStates,
-            assistService = cleanup.intentAssistService,
-            onSelectAssistService = { service ->
-                if (!intentBatchSaving && cleanup.intentMediaReady()) cleanup.selectIntentAssistService(service)
-            },
-            // 单一事实来源：直接读授权状态机。cleanup.intentAssistRevision 让重组能观察到变化。
-            assistEnabledForBatch = cleanup.intentAssistAuth.granted.also { cleanup.intentAssistRevision },
-            // NOTE: `cleanup.intentAssistRevision` 只是读取以建立 Compose 依赖关系；值本身不参与渲染。
-            assistNoticeAcknowledged = cleanup.intentAssistAuth.noticeAcknowledged.also { cleanup.intentAssistRevision },
-            onAcknowledgeAssistNotice = { cleanup.intentAssistAuth.acknowledgeNotice() },
+            persistentAssistAuthorized = textReview.persistent,
+            onPersistentAssistChange = textReview::setPersistent,
+            assistKeyConfigured = textReview.configured[textReview.service] == true,
+            assistKeyConfiguredByService = textReview.configured,
+            assistService = textReview.service,
+            onSelectAssistService = { showReviewMessage(textReview.select(it)) },
+            assistEnabledForBatch = textReview.enabled,
+            assistNoticeAcknowledged = textReview.acknowledged,
+            onAcknowledgeAssistNotice = textReview::acknowledge,
             onToggleAssistForBatch = { enabled ->
-                if (intentBatchSaving || cleanup.intentReviewSource == null || !cleanup.intentMediaReady()) return@IntentBatchContent
-                // 用户自己的动作：授权随他设置，不当成换批
-                cleanup.detailedReviewProvider = null
-                cleanup.intentAssistAuth.onUserToggle(enabled)
-                cleanup.intentAssistRevision++
-                if (enabled) {
-                    // 用户在本批主动打开：这是他的授权，重算时保留
-                    if (!currentIntentAssistKeyStore().hasKey()) {
-                        showIntentAssistKeyDialog = true
-                    }
-                    cleanup.reanalyzeCurrentBatch()
-                } else {
-                    // 用户在本批主动关闭：停止后续请求 + 作废在途 + 用本地结果重算
-                    cleanup.reanalyzeCurrentBatch()
-                }
+                if (textReview.toggle(enabled)) showIntentAssistKeyDialog = true
             },
             onOpenAssistSettings = { if (!intentBatchSaving) showIntentAssistKeyDialog = true },
             onToggleImage = { candidate -> cleanup.select(candidate, toggle = true) },
@@ -3134,20 +3072,20 @@ private fun TabulaApp(
             reviewSelected = cleanup.intentReviewSelected,
             onReviewSelected = { cleanup.intentReviewSelected = it },
             autoContinueLocal = !cleanup.manualIntentSegments(),
-            textReviewSummary = cleanup.intentReviewSummary,
+            textReviewSummary = textReview.summary,
             localOcrCount = if (!mediaReady) 0 else
                 (reviewProgress as? IntentBatchProgress.Checking)?.ocrAttempts ?: (cleanup.intentScan?.ocrAttempts ?: 0),
             localReuseCount = if (!mediaReady) 0 else
                 cleanup.intentRecoveredCount + ((reviewProgress as? IntentBatchProgress.Checking)?.reused
                     ?: (cleanup.intentScan?.cacheHits ?: 0)),
             providerCompletedCount = if (!mediaReady) 0 else maxOf(
-                cleanup.recoveredReviewCounts[cleanup.intentAssistService.reviewCachePrefix()]?.completed ?: 0,
-                cleanup.intentReviewSummary?.let { it.completed - it.failed } ?: 0
+                textReview.currentCounts?.completed ?: 0,
+                textReview.summary?.let { it.completed - it.failed } ?: 0
             ),
             providerPendingCount = if (!mediaReady) 0 else
                 if (reviewProgress is IntentBatchProgress.ReviewingText) {
                     reviewProgress.total - reviewProgress.completed + reviewProgress.failed
-                } else maxOf(restoredUnfinished, cleanup.intentReviewSummary?.failed ?: 0),
+                } else maxOf(restoredUnfinished, textReview.summary?.failed ?: 0),
             submitUnavailable = !mediaReady || batchUndoInFlight,
             onConfirm = {
                 if (intentBatchSaving || batchUndoInFlight || !cleanup.intentMediaReady() || waitingSelectedCount > 0) {
@@ -3318,89 +3256,24 @@ private fun TabulaApp(
             restoredUnfinishedReviews = restoredUnfinished,
             aggressiveRules = cleanup.aggressiveRules,
             onAggressiveRulesChange = cleanup::changeRules,
-            detailedReviewEnabled = cleanup.detailedReviewProvider == cleanup.intentAssistService,
-            onDetailedReviewChange = { provider, enabled ->
-                if (provider != cleanup.intentAssistService || !cleanup.intentMediaReady() || cleanup.intentReviewSource == null ||
-                    intentBatchSaving || (enabled && !cleanup.intentAssistKeyStores.getValue(provider).hasKey())
-                ) return@IntentBatchContent
-                cleanup.detailedReviewProvider = provider.takeIf { enabled }
-                if (!enabled) {
-                    cleanup.intentAssistAuth.onUserToggle(false)
-                    cleanup.cancelIntentAnalysis()
-                }
-                cleanup.intentAssistRevision++
-                cleanup.reanalyzeCurrentBatch()
-            },
-            onRetryTextReview = {
-                if (intentBatchSaving || !cleanup.intentMediaReady() || cleanup.intentReviewSource == null ||
-                    !cleanup.intentAssistKeyStores.getValue(cleanup.intentAssistService).hasKey()
-                ) return@IntentBatchContent
-                cleanup.detailedReviewProvider = null
-                cleanup.reanalyzeCurrentBatch(retryInterruptedReview = true)
-            },
-            onStopAnalysis = {
-                if (!cleanup.intentMediaReady() || intentBatchSaving) return@IntentBatchContent
-                val stoppedReview = cleanup.intentReviewSummary
-                cleanup.cancelIntentAnalysis()
-                cleanup.restoreCurrentLocalChecks(keepLocalScan = true)
-                cleanup.persistIntentReview()
-                cleanup.intentReviewSummary = stoppedReview
-                cleanup.intentBatchProgress = IntentBatchProgress.Stopped
-                val source = cleanup.intentReviewSource ?: return@IntentBatchContent
-                val provider = cleanup.intentAssistService.reviewCachePrefix()
-                val generation = intentRuntime.generation.get()
-                scope.launch {
-                    cleanup.refreshIntentReviewCounts(source, provider, generation, System.currentTimeMillis())
-                }
-            },
+            detailedReviewEnabled = textReview.detailed,
+            onDetailedReviewChange = textReview::detail,
+            onRetryTextReview = textReview::retry,
+            onStopAnalysis = { textReview.pause(fromHome = false) },
             onNavigateBack = { handleIntentBatchSystemBack() }
         )
         if (showIntentAssistKeyDialog) {
             IntentAssistKeyDialog(
-                currentState = intentAssistKeyDescriptions[cleanup.intentAssistService] ?: "未配置",
-                // 逐服务：对话框里可以切着看/改，两个 Key 文件互不影响。
-                service = cleanup.intentAssistService,
-                serviceStates = intentAssistKeyDescriptions,
-                onSave = { key ->
-                    if (!currentIntentAssistKeyStore().write(key)) {
-                        Toast.makeText(context, "Key 未能保存", Toast.LENGTH_SHORT).show()
-                    }
-                    intentAssistKeyRevision++
-                },
-                onSaveForService = { service, key ->
-                    val store = cleanup.intentAssistKeyStores.getValue(service)
-                    if (!store.write(key)) {
-                        Toast.makeText(context, "Key 未能保存", Toast.LENGTH_SHORT).show()
-                    } else if (service != cleanup.intentAssistService) {
-                        // 存的是另一家的 Key：本批不受影响（当前实例仍用当前服务的 Key）
-                        Toast.makeText(context, "${service.displayName} 的 Key 已保存", Toast.LENGTH_SHORT).show()
-                    }
-                    // 文件变化不在 Compose 的观察范围内：显式让界面重读状态
-                    intentAssistKeyRevision++
-                },
-                onDelete = {
-                    currentIntentAssistKeyStore().delete()
-                    preferences.setPersistentIntentAssistPermission(cleanup.intentAssistService, false)
-                    intentAssistKeyRevision++
-                    // 删除凭据后撤销授权，继续保留有效的本地检查。
-                    cleanup.resumeLocalAfterChange()
-                },
-                onDeleteForService = { service ->
-                    cleanup.intentAssistKeyStores.getValue(service).delete()
-                    preferences.setPersistentIntentAssistPermission(service, false)
-                    intentAssistKeyRevision++
-                    // 只有删的是当前服务的 Key 才影响本批；另一家的 Key 删了不影响外发
-                    if (service == cleanup.intentAssistService) {
-                        cleanup.resumeLocalAfterChange()
-                    }
-                },
+                currentState = textReview.descriptions[textReview.service] ?: "未配置",
+                service = textReview.service,
+                serviceStates = textReview.descriptions,
+                onSave = { showReviewMessage(textReview.saveKey(textReview.service, it)) },
+                onSaveForService = { service, key -> showReviewMessage(textReview.saveKey(service, key)) },
+                onDelete = { textReview.deleteKey(textReview.service) },
+                onDeleteForService = textReview::deleteKey,
                 onDismiss = { showIntentAssistKeyDialog = false },
-                // 「使用此服务」：这是**切换外发对象**的唯一界面入口。
-                // 与「编辑 Key」分开：编辑只影响文件，这里才改这一批用谁。
-                // 走 cleanup.selectIntentAssistService（吊销本批授权 + 作废在途 + 关闭态重算），
-                // 没有长期授权的服务仍需主动开启。
-                activeService = cleanup.intentAssistService,
-                onUseService = { service -> cleanup.selectIntentAssistService(service) }
+                activeService = textReview.service,
+                onUseService = { showReviewMessage(textReview.select(it)) }
             )
         }
     }

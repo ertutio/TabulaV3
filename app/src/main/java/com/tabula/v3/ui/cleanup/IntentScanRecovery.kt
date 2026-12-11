@@ -61,7 +61,6 @@ internal fun IntentScanSession.restoreLocalIntentBatch(
     intentBatchStatus = "已恢复 ${checked.size} 张检查结果"
 }
 
-
 internal fun IntentScanSession.restoreCurrentLocalChecks(
     preserveRecoveredReviews: Boolean = false,
     keepLocalScan: Boolean = preserveRecoveredReviews
@@ -75,8 +74,8 @@ internal fun IntentScanSession.restoreCurrentLocalChecks(
         key.takeUnless { former.dateAdded == current.dateAdded && IntentSelectionSnapshot(former).matches(current) }
     }
     changedIntentMediaKeys = changedIntentMediaKeys + changedKeys
-    recoveredIntentVerdicts = if (preserveRecoveredReviews) {
-        recoveredIntentVerdicts.filter { (key, review) ->
+    review.recovered = if (preserveRecoveredReviews) {
+        review.recovered.filter { (key, review) ->
             key in currentImages && key !in changedIntentMediaKeys && key !in retainedKeys() &&
                 (review.expiry != com.tabula.v3.data.intent.ExpiryState.STILL_VALID ||
                     review.deadlineMillis?.let { it > now } != false) &&
@@ -87,7 +86,7 @@ internal fun IntentScanSession.restoreCurrentLocalChecks(
     if (checked.isEmpty()) return false
     val selections = selectionSnapshots()
     restoreLocalIntentBatch(
-        checked, fresh, selections, now, recoveredIntentVerdicts,
+        checked, fresh, selections, now, review.recovered,
         priorLocalScan = intentScan?.takeIf { keepLocalScan }
     )
     return true
