@@ -117,16 +117,21 @@ class CleanupSelectionWritesDeviceTest {
     private fun current() = ui.waitFor("当前候选 checked-")
     private fun name() = current().contentDescription.toString().substringAfter("当前候选 ")
 
-    private fun firstCheckbox(): Pair<AccessibilityNodeInfo, String>? {
-        fun walk(node: AccessibilityNodeInfo?, checkbox: AccessibilityNodeInfo?): Pair<AccessibilityNodeInfo, String>? {
+    // Compose exposes the checkbox as a sibling of the filename, not a named parent.
+    private fun firstSelectedRow(allowed: Set<String>): Pair<AccessibilityNodeInfo, String>? {
+        fun walk(node: AccessibilityNodeInfo?): Pair<AccessibilityNodeInfo, String>? {
             if (node == null || !node.isVisibleToUser) return null
-            val row = if (node.isCheckable && node.isChecked) node else checkbox
-            val name = node.contentDescription.toString()
-            if (row != null && name.startsWith("checked-") && name.endsWith(".png")) return row to name
-            for (i in 0 until node.childCount) walk(node.getChild(i), row)?.let { return it }
+            if (node.isClickable) {
+                val labels = (0 until node.childCount).mapNotNull {
+                    node.getChild(it)?.contentDescription?.toString()
+                }
+                val file = labels.firstOrNull { it in allowed }
+                if (file != null && "已选中" in labels) return node to file
+            }
+            for (i in 0 until node.childCount) walk(node.getChild(i))?.let { return it }
             return null
         }
-        return walk(ins.uiAutomation.rootInActiveWindow, null)
+        return walk(ins.uiAutomation.rootInActiveWindow)
     }
 
     @Test
@@ -186,8 +191,9 @@ class CleanupSelectionWritesDeviceTest {
                 ui.tap("待清单 · 10 张")
                 ui.waitFor("移入回收站（10 张）")
                 repeat(2) {
-                    ui.await("visible selected row", { firstCheckbox() != null })
-                    val (row, file) = checkNotNull(firstCheckbox())
+                    val remaining = identity.filterValues { it in picked }.keys
+                    ui.await("visible selected row", { firstSelectedRow(remaining) != null })
+                    val (row, file) = checkNotNull(firstSelectedRow(remaining))
                     check(picked.remove(identity.getValue(file)))
                     val started = time()
                     ui.clickNode(row, "uncheck")
