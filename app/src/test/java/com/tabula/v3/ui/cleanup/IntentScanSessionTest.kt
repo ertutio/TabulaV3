@@ -1,0 +1,129 @@
+package com.tabula.v3.ui.cleanup
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
+import com.tabula.v3.data.cleanup.cleanupIdentityKey
+import com.tabula.v3.data.intent.ExpiryState
+import com.tabula.v3.data.intent.IntentCandidate
+import com.tabula.v3.data.intent.IntentCategory
+import com.tabula.v3.data.intent.IntentOcrCache
+import com.tabula.v3.data.intent.IntentRecommendation
+import com.tabula.v3.data.intent.IntentReviewPersistence
+import com.tabula.v3.data.intent.IntentReviewSessionStore
+import com.tabula.v3.data.intent.IntentTesseractFactory
+import com.tabula.v3.data.intent.IntentVerdict
+import com.tabula.v3.data.intent.IntentVerdictCache
+import com.tabula.v3.data.intent.OcrResult
+import com.tabula.v3.data.intent.TextRecognizer
+import com.tabula.v3.data.model.ImageFile
+import com.tabula.v3.data.preferences.AppPreferences
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+/** No Activity, composable or UI driver is required to operate a scan session. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], manifest = Config.NONE)
+class IntentScanSessionTest {
+    private val ctx: Context = RuntimeEnvironment.getApplication()
+    private val prefs = AppPreferences(ctx)
+    private val source = setOf("external_primary|dcim/test")
+    private val engine = "test-local"
+    private val original = (1L..3L).map { id ->
+        ImageFile(id, Uri.parse("content://media/external_primary/images/media/$id"), "sample-$id",
+            dateModified = 10, dateAdded = 20, width = 128, height = 128, size = 123,
+            bucketDisplayName = "test", volumeName = "external_primary", relativePath = "DCIM/test/")
+    }
+    private var available = original
+    private var current = true
+    private var saving = false
+    private val local = IntentVerdict(IntentCategory.EXPIRED_COUPON, IntentRecommendation.RECOMMEND,
+        ExpiryState.EXPIRED, "已过期")
+    private val checks = original.map { IntentCandidate(it, local, it.dateAdded) }
+    private val db = IntentReviewSessionStore(ctx)
+    private val runtime = IntentScanRuntime(
+        IntentVerdictCache(ctx.getSharedPreferences("test", Context.MODE_PRIVATE)),
+        IntentOcrCache(ctx), db, IntentReviewPersistence()
+    )
+
+    private suspend fun CoroutineScope.open(): IntentScanSession {
+        prefs.hasStagedCleanupSourceChoice = true
+        prefs.stagedCleanupSourceKeys = source
+        IntentTesseractFactory.override(object : TextRecognizer {
+            override val engineId = engine
+            override val isAvailable = true
+            override suspend fun recognize(bitmap: Bitmap): OcrResult = error("Unexpected OCR")
+            override fun close() = Unit
+        })
+        val session = IntentScanSession(
+            ctx, this, prefs, runtime, 7, { it == 7 && current }, { available }, { emptySet() },
+            { it in available }, { true }, { false }, { saving }
+        )
+        session.open()
+        session.intentBatchJob?.join()
+        return session
+    }
+
+    @After
+    fun close() {
+        IntentTesseractFactory.shutdown()
+        runtime.ocrCache.close()
+        db.close()
+    }
+
+    @Test
+    fun onlyOneSelectionSetSurvivesTogglingAndReopeningWithoutAnyOcr() = runBlocking {
+        assertTrue(db.activate(source))
+        assertTrue(db.save(source, checks, emptyMap(), null, engine))
+        val first = open()
+        assertEquals(3, first.intentRecoveredCount)
+        assertTrue(first.select(checks.first(), toggle = false))
+        assertTrue(first.select(checks[1], toggle = true))
+        assertTrue(first.select(checks.first(), toggle = true))
+        val cursor = cleanupIdentityKey(original.last())
+        first.viewCard(cursor)
+        first.leaveIntentBatch()
+        assertTrue(first.intentBatchSelectedKeys.isEmpty())
+        assertNull(first.intentScan)
+        val second = open()
+        assertEquals(setOf(cleanupIdentityKey(original[1])), second.intentBatchSelectedKeys)
+        assertEquals(cursor, second.restoredIntentCardKey)
+        assertEquals(checks, second.intentScan?.checked)
+    }
+
+    @Test
+    fun revokedOrChangedPhotosCannotBePickedFromStaleCallbacks() = runBlocking {
+        assertTrue(db.activate(source))
+        assertTrue(db.save(source, checks, emptyMap(), null, engine))
+        val session = open()
+        current = false
+        assertFalse(session.select(checks.first(), toggle = true))
+        current = true
+        saving = true
+        assertFalse(session.select(checks.first(), toggle = true))
+        saving = false
+        assertTrue(session.select(checks.first(), toggle = true))
+        assertTrue(session.select(checks[1], toggle = true))
+        available = listOf(original[1], original[2].copy(size = 456))
+        session.reconcilePublishedIntentScan()
+        assertEquals(setOf(cleanupIdentityKey(original[1])), session.intentBatchSelectedKeys)
+        assertEquals(listOf(checks[1]), session.intentScan?.checked)
+        assertFalse(session.select(checks.first(), toggle = false))
+        assertFalse(session.select(checks[2], toggle = false))
+        assertTrue(session.intentSelectionNotice.orEmpty().contains("1 张"))
+        session.background()
+        runtime.persistence.exclusive { Unit }
+        val restored = requireNotNull(db.restore(source, available, engine, System.currentTimeMillis()))
+        assertEquals(setOf(cleanupIdentityKey(original[1])), restored.selections.keys)
+    }
+}
