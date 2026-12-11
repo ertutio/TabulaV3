@@ -7,14 +7,16 @@ import com.tabula.v3.data.intent.IntentScanDebug
 import com.tabula.v3.ui.cleanup.IntentScanSession
 import com.tabula.v3.ui.cleanup.IntentScanRuntime
 import com.tabula.v3.ui.cleanup.manualIntentSegments
-import com.tabula.v3.ui.cleanup.reconcilePublishedIntentScan
+import com.tabula.v3.ui.cleanup.BatchRecycleUndo
+import com.tabula.v3.ui.cleanup.IntentCommitController
+import com.tabula.v3.ui.cleanup.logIntentUndoTiming
+import com.tabula.v3.ui.cleanup.waitingSelectedCount
 import android.graphics.Color as AndroidColor
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.util.Log
-import android.os.Looper
 import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONObject
@@ -552,28 +554,6 @@ class MainActivity : ComponentActivity() {
  *
  * 包含路由管理和预测性返回动画
  */
-private class BatchRecycleUndo(
-    val records: List<ImageFile>,
-    val source: AppScreen,
-    val groupId: String? = null,
-    val report: String = ""
-) {
-    fun canShowOn(screen: AppScreen): Boolean =
-        screen == source || (source == AppScreen.BURST_SELECTION && screen == AppScreen.DECK) ||
-            (source == AppScreen.INTENT_BATCH && (screen == AppScreen.STAGED_CLEANUP || screen == AppScreen.DECK))
-}
-
-// A claimed commit can finish after the permission gate disposes TabulaApp.
-private var intentBatchSaving by mutableStateOf(false)
-private var intentCommitRevision by mutableIntStateOf(0)
-internal fun logIntentUndoTiming(phase: String, receipt: Long, at: Long = SystemClock.elapsedRealtime()) {
-    Log.i("SubmitUndoBenchmark", JSONObject()
-        .put("phase", phase).put("receipt", receipt).put("atElapsedMs", at)
-        .put("mainThread", Looper.myLooper() == Looper.getMainLooper()).toString())
-}
-
-private var intentCommitUndos by mutableStateOf<List<BatchRecycleUndo>>(emptyList())
-
 @Composable
 private fun TabulaApp(
     preferences: AppPreferences,
@@ -756,7 +736,7 @@ private fun TabulaApp(
                 currentScreen == AppScreen.DECK && continueIntentOnHome &&
                     activityLifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
             },
-            saving = { intentBatchSaving }
+            saving = { IntentCommitController.saving }
         )
     }
     LaunchedEffect(context) {
@@ -1165,7 +1145,7 @@ private fun TabulaApp(
     }
 
     fun setFastScreeningEnabled(enabled: Boolean) {
-        if (!cleanup.fastScreeningSupported || fastScreeningDownloadReceived != null || intentBatchSaving) return
+        if (!cleanup.fastScreeningSupported || fastScreeningDownloadReceived != null || IntentCommitController.saving) return
         fastScreeningDownloadFailed = false
         if (!enabled || cleanup.fastScreeningInstalled) {
             preferences.intentFastScreeningEnabled = enabled
@@ -1218,7 +1198,7 @@ private fun TabulaApp(
         if (currentScreen != AppScreen.INTENT_BATCH) return false
         if (cleanup.intentReviewSelected) {
             cleanup.intentReviewSelected = false
-        } else if (continueIntentOnHome && !intentBatchSaving &&
+        } else if (continueIntentOnHome && !IntentCommitController.saving &&
             cleanup.intentScopeIsCurrent(cleanup.intentReviewSource) && cleanup.intentScan != null
         ) {
             cleanup.persistIntentReview()
@@ -1249,7 +1229,7 @@ private fun TabulaApp(
             Toast.makeText(context, "正在刷新图库，请稍后再试", Toast.LENGTH_SHORT).show()
             return
         }
-        if (intentBatchSaving) {
+        if (IntentCommitController.saving) {
             Toast.makeText(context, "正在保存回收站，请稍后再试", Toast.LENGTH_SHORT).show()
             return
         }
@@ -1274,11 +1254,11 @@ private fun TabulaApp(
         deletionRecoveryRevision,
         deletePermissionInFlight,
         recycleBinLoadRevision,
-        intentCommitRevision,
+        IntentCommitController.revision,
         isDeletingRecycleBin
     ) {
         val loadRevision = recycleBinLoadRevision
-        val commitRevision = intentCommitRevision
+        val commitRevision = IntentCommitController.revision
         val intentMediaChanged = cleanup.intentMediaRevision != mediaAccessRevision
         if (intentMediaChanged) cleanup.beforeMediaRefresh()
         if (isDeletingRecycleBin) return@LaunchedEffect
@@ -1298,7 +1278,7 @@ private fun TabulaApp(
             onFinally = { isLoading = false },
             onLibraryLoaded = (intentRuntime.ocrCache::retainAccessible).takeIf { ocrCacheMediaRevision != mediaAccessRevision },
             apply = applySnapshot@{ projected, deleted ->
-                if (loadRevision != recycleBinLoadRevision || commitRevision != intentCommitRevision ||
+                if (loadRevision != recycleBinLoadRevision || commitRevision != IntentCommitController.revision ||
                     !isMediaSnapshotCurrent(mediaAccessRevision)
                 ) return@applySnapshot
                 ocrCacheMediaRevision = mediaAccessRevision
@@ -1735,14 +1715,14 @@ private fun TabulaApp(
     LaunchedEffect(currentScreen) {
         pendingBatchUndos = pendingBatchUndos.filter { it.canShowOn(currentScreen) }
     }
-    val currentBatchUndo = (pendingBatchUndos + intentCommitUndos).firstOrNull { it.canShowOn(currentScreen) }
+    val currentBatchUndo = (pendingBatchUndos + IntentCommitController.undos).firstOrNull { it.canShowOn(currentScreen) }
         ?.takeUnless { batchUndoInFlight }
     // Keep a receipt's timeout attached to that receipt when the burst picker closes.
     LaunchedEffect(currentBatchUndo) {
         if (currentBatchUndo != null) {
             kotlinx.coroutines.delay(UNDO_SNACKBAR_DURATION_MS)
             pendingBatchUndos -= currentBatchUndo
-            intentCommitUndos -= currentBatchUndo
+            IntentCommitController.dismiss(currentBatchUndo)
         }
     }
     val batchUndoContent: @Composable (Modifier) -> Unit = { modifier ->
@@ -1755,10 +1735,10 @@ private fun TabulaApp(
                     undo.records.firstOrNull()?.deletedAt
                 } else null
                 val onUndoButtonLayout: (() -> Unit)? = receipt?.let { id ->
-                    val canUndo = (undo in pendingBatchUndos || undo in intentCommitUndos) &&
+                    val canUndo = (undo in pendingBatchUndos || undo in IntentCommitController.undos) &&
                         undo.canShowOn(currentScreen) &&
                         !batchUndoInFlight && !isDeletingRecycleBin && !deletePermissionInFlight &&
-                        !intentBatchSaving && !burstCommitting
+                        !IntentCommitController.saving && !burstCommitting
                     val observed = remember { booleanArrayOf(false, false) }
                     SideEffect {
                         if (canUndo && !observed[0]) {
@@ -1783,16 +1763,16 @@ private fun TabulaApp(
                     },
                     undoText = if (isOnDeck) "撤销整批" else "撤销",
                     onUndo = {
-                        val pending = undo in pendingBatchUndos || undo in intentCommitUndos
+                        val pending = undo in pendingBatchUndos || undo in IntentCommitController.undos
                         val accepted = pending && undo.canShowOn(currentScreen) &&
                             !batchUndoInFlight && !isDeletingRecycleBin && !deletePermissionInFlight &&
-                            !intentBatchSaving && !burstCommitting
+                            !IntentCommitController.saving && !burstCommitting
                         if (isBurst) BurstCommitTestHook.traceUndo {
                             "undo-click accepted=$accepted receipt=${undo.records.first().deletedAt} " +
                                 "keys=${undo.records.map { it.mediaIdentityKey() }} " +
                                 "screen=$currentScreen pending=$pending undoInFlight=$batchUndoInFlight " +
                                 "deleting=$isDeletingRecycleBin permissionInFlight=$deletePermissionInFlight " +
-                                "intentSaving=$intentBatchSaving burstCommitting=$burstCommitting"
+                                "intentSaving=${IntentCommitController.saving} burstCommitting=$burstCommitting"
                         }
                         if (accepted) {
                             if (BuildConfig.DEBUG && receipt != null) {
@@ -1804,7 +1784,7 @@ private fun TabulaApp(
                                     .toString())
                             }
                             pendingBatchUndos -= undo
-                            intentCommitUndos -= undo
+                            IntentCommitController.dismiss(undo)
                             restoreImagesInOneTransaction(undo.records, undo)
                         }
                     },
@@ -2939,7 +2919,7 @@ private fun TabulaApp(
                 onNavigateBack = { currentScreen = AppScreen.DECK },
                 onChangeSources = { stagedCleanupSourceDraft = preferences.stagedCleanupSourceKeys },
                 onOpenIntentBatch = { openIntentBatch() },
-                intentBatchOpeningEnabled = !intentBatchSaving && cleanup.intentMediaReady(),
+                intentBatchOpeningEnabled = !IntentCommitController.saving && cleanup.intentMediaReady(),
                 batchUndo = { modifier ->
                     if (currentScreen == AppScreen.STAGED_CLEANUP) batchUndoContent(modifier)
                 },
@@ -2960,16 +2940,7 @@ private fun TabulaApp(
         val restoredUnfinished = textReview.currentCounts?.unfinished ?: 0
         val publishedSelectionKeys = cleanup.intentBatchSelectedKeys
         val reviewProgress = cleanup.intentBatchProgress
-        val waitingSelectedCount = when {
-            reviewProgress == null || reviewProgress == IntentBatchProgress.Stopped -> 0
-            reviewProgress is IntentBatchProgress.ReviewingText ->
-                publishedSelectionKeys.count { it in reviewProgress.waitingIdentities }
-            !textReview.enabled && !textReview.detailed -> 0
-            else -> cleanup.intentScan?.checked.orEmpty().count {
-                it.verdict.recommendation == com.tabula.v3.data.intent.IntentRecommendation.UNCERTAIN &&
-                    intentIdentityOf(it) in publishedSelectionKeys
-            }
-        }
+        val waitingSelectedCount = cleanup.waitingSelectedCount()
         IntentBatchContent(
             batchUndo = { modifier ->
                 if (currentScreen == AppScreen.INTENT_BATCH) batchUndoContent(modifier)
@@ -2979,7 +2950,7 @@ private fun TabulaApp(
                 StagedCleanupTabs(
                     intentSelected = true,
                     onSelectByAge = {
-                        if (!intentBatchSaving) {
+                        if (!IntentCommitController.saving) {
                             cleanup.leaveIntentBatch()
                             currentScreen = AppScreen.STAGED_CLEANUP
                         }
@@ -3025,7 +2996,7 @@ private fun TabulaApp(
             },
             selectedIdentityKeys = publishedSelectionKeys,
             analysisProgress = if (mediaReady) cleanup.intentBatchProgress else IntentBatchProgress.Preparing,
-            isSaving = intentBatchSaving,
+            isSaving = IntentCommitController.saving,
             engineNote = cleanup.intentBatchEngineNote.takeIf { mediaReady },
             statusLine = if (mediaReady) cleanup.intentBatchStatus else "正在刷新图库",
             fastScreeningSupported = cleanup.fastScreeningSupported,
@@ -3049,10 +3020,10 @@ private fun TabulaApp(
             onToggleAssistForBatch = { enabled ->
                 if (textReview.toggle(enabled)) showIntentAssistKeyDialog = true
             },
-            onOpenAssistSettings = { if (!intentBatchSaving) showIntentAssistKeyDialog = true },
+            onOpenAssistSettings = { if (!IntentCommitController.saving) showIntentAssistKeyDialog = true },
             onToggleImage = { candidate -> cleanup.select(candidate, toggle = true) },
             onRetainSelected = {
-                if (intentBatchSaving || !cleanup.intentMediaReady()) return@IntentBatchContent
+                if (IntentCommitController.saving || !cleanup.intentMediaReady()) return@IntentBatchContent
                 val keys = cleanup.intentScan?.checked.orEmpty()
                     .filter { it.verdict.isSelectable && intentIdentityOf(it) in cleanup.intentBatchSelectedKeys }
                     .map { intentIdentityOf(it) }
@@ -3088,168 +3059,21 @@ private fun TabulaApp(
                 } else maxOf(restoredUnfinished, textReview.summary?.failed ?: 0),
             submitUnavailable = !mediaReady || batchUndoInFlight,
             onConfirm = {
-                if (intentBatchSaving || batchUndoInFlight || !cleanup.intentMediaReady() || waitingSelectedCount > 0) {
-                    return@IntentBatchContent
-                }
-                val selected = cleanup.intentScan?.checked.orEmpty().filter {
-                    val key = intentIdentityOf(it)
-                    it.verdict.isSelectable &&
-                        key in publishedSelectionKeys && key in cleanup.intentBatchSelectedKeys
-                }
-                if (selected.isEmpty()) return@IntentBatchContent
-
-                // Freeze the checked selection and prevent an in-flight segment from publishing.
-                cleanup.cancelIntentAnalysis()
-                val commitGeneration = intentRuntime.generation.get()
-                val selectedByIdentity = selected.associateBy(::intentIdentityOf)
-                intentBatchSaving = true
-                scope.launch {
-                    try {
-                        // ---------- 1. 提交前复核 ----------
-                        // 分析是过去某一刻做的：这期间用户可能滚到别的 App 改了图、
-                        // 在别处标了长期保留、或权限被收窄。因此**按当前快照重查一遍**，
-                        // 不拿分析那一刻的列表直接写回收站。
-                        val reviewStart = if (BuildConfig.DEBUG) SystemClock.elapsedRealtime() else 0L
-                        val latest = LocalImageRepository(context).loadAllData().allImages
-                        val galleryLoaded = if (BuildConfig.DEBUG) SystemClock.elapsedRealtime() else 0L
-                        val latestRecycled = recycleBinManager.readRecycleBinForReview()
-                        if (BuildConfig.DEBUG) {
-                            val end = SystemClock.elapsedRealtime()
-                            Log.i("SubmitUndoBenchmark", JSONObject()
-                                .put("phase", "submit-review")
-                                .put("atElapsedMs", end)
-                                .put("libraryRows", latest.size)
-                                .put("loadAllDataMs", galleryLoaded - reviewStart)
-                                .put("loadRecycleBinMs", end - galleryLoaded)
-                                .put("binRows", latestRecycled.size)
-                                .put("selectedIdentityKeys", JSONArray(selected.map { it.image.mediaIdentityKey() }.sorted()))
-                                .toString())
-                        }
-                        val retainedNow = preferences.stagedCleanupRetainedIdentityKeys
-                        val recycledNow = latestRecycled.map { cleanupIdentityKey(it) }.toSet()
-                        val sourceKeysNow = preferences.stagedCleanupSourceKeys
-
-                        val report = IntentCommitGuard.review(
-                            selected = selected.map { it.image },
-                            currentLibrary = latest,
-                            retainedIdentityKeys = retainedNow,
-                            recycledIdentityKeys = recycledNow,
-                            stagedSourceKeys = sourceKeysNow,
-                            // 保护规则再看一遍：图没变但用户可能刚把它归到保护类场景
-                            protectCandidate = { candidate ->
-                                selectedByIdentity[cleanupIdentityKey(candidate)]?.verdict?.isSelectable != true
-                            }
-                        )
-
-                        if (intentRuntime.generation.get() != commitGeneration) {
-                            Toast.makeText(context, "图库访问范围或批次已变化，本次未提交", Toast.LENGTH_LONG).show()
-                            return@launch
-                        }
-                        if (report.eligible.isEmpty()) {
-                            Toast.makeText(
-                                context,
-                                "没有可移入的照片：" + report.describe(),
-                                Toast.LENGTH_LONG
-                            ).show()
-                            cleanup.clearSelection()
-                            cleanup.intentSelectionNotice = report.describe()
-                            recomputeStagedCleanupSelection {
-                                if (currentScreen == AppScreen.INTENT_BATCH) cleanup.resumeLocalAfterChange()
-                            }
-                            return@launch
-                        }
-
-                        // A claimed write must publish its accounting even if this composition is disposed.
-                        withContext(NonCancellable) {
-                            // ---------- 2. 只写通过复核的那些 ----------
-                            val binWriteStart = if (BuildConfig.DEBUG) SystemClock.elapsedRealtime() else 0L
-                            val addition = recycleBinManager.addBatchToRecycleBin(report.eligible.toList()) {
-                                synchronized(intentRuntime.verdictCache) {
-                                    intentRuntime.generation.get() == commitGeneration
-                                }
-                            }
-                            if (BuildConfig.DEBUG) {
-                                val end = SystemClock.elapsedRealtime()
-                                Log.i("SubmitUndoBenchmark", JSONObject()
-                                    .put("phase", "submit-bin-write")
-                                    .put("atElapsedMs", end)
-                                    .put("binWriteMs", end - binWriteStart)
-                                    .put("addedRows", addition.added.size)
-                                    .put("receipt", addition.added.firstOrNull()?.deletedAt)
-                                    .put("addedIdentityKeys", JSONArray(addition.added.map { it.mediaIdentityKey() }.sorted()))
-                                    .toString())
-                            }
-                            if (addition.stale) {
-                                Toast.makeText(context, "图库访问范围或批次已变化，本次未提交", Toast.LENGTH_LONG).show()
-                                return@withContext
-                            }
-
-                            // ---------- 3. 按本次实际新增的记录更新状态 ----------
-                            val confirmed = addition.added
-                            val undoReceipt = if (BuildConfig.DEBUG) confirmed.firstOrNull()?.deletedAt else null
-                            if (undoReceipt != null) logIntentUndoTiming("intent-postwrite-main-start", undoReceipt)
-                            val confirmedKeys = confirmed.map { cleanupIdentityKey(it) }.toSet()
-                            val notConfirmed = report.eligible.count { cleanupIdentityKey(it) !in confirmedKeys }
-                            allImages = allImages.filterNot { cleanupIdentityKey(it) in confirmedKeys }
-                            imagesForSorting = imagesForSorting.filterNot { cleanupIdentityKey(it) in confirmedKeys }
-                            deletedImages = addition.records
-                            if (confirmed.isNotEmpty()) intentCommitRevision++
-                            preferences.totalReviewedCount += confirmed.size
-                            preferences.totalDeletedCount += confirmed.size
-                            recommendationEngine.invalidateSimilarGroupCache()
-
-                            val stillCurrent = intentRuntime.generation.get() == commitGeneration
-                            if (stillCurrent) {
-                                cleanup.clearSelection()
-                                cleanup.intentSelectionNotice = report.describe().takeIf { it.isNotEmpty() }
-                            }
-                            recomputeStagedCleanupSelection(undoReceipt) {
-                                if (currentScreen == AppScreen.INTENT_BATCH && cleanup.intentMediaReady()) {
-                                    if (stillCurrent && intentRuntime.generation.get() == commitGeneration) {
-                                        cleanup.resumeLocalAfterChange(undoReceipt)
-                                    } else {
-                                        cleanup.removeSubmitted(confirmedKeys)
-                                        cleanup.reconcilePublishedIntentScan()
-                                    }
-                                }
-                            }
-
-                            // ---------- 4. 部分成功分别说明 ----------
-                            val skippedText = report.describe()
-                            val message = listOfNotNull(
-                                notConfirmed.takeIf { it > 0 }?.let { "$it 张未能移入回收站" },
-                                skippedText.takeIf { it.isNotEmpty() }?.let { "跳过 ${report.skipped.size} 张：$it" }
-                            ).joinToString("，")
-                            if (confirmed.isNotEmpty()) {
-                                intentCommitUndos += BatchRecycleUndo(
-                                    confirmed, AppScreen.INTENT_BATCH, report = message
-                                )
-                                if (undoReceipt != null) {
-                                    Log.i("SubmitUndoBenchmark", JSONObject()
-                                        .put("phase", "intent-undo-published").put("receipt", undoReceipt)
-                                        .put("atElapsedMs", SystemClock.elapsedRealtime())
-                                        .put("identityKeys", JSONArray(confirmed.map { it.mediaIdentityKey() }.sorted()))
-                                        .toString())
-                                }
-                            } else if (message.isNotEmpty()) {
-                                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
-                            }
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Log.e("TabulaApp", "Intent batch could not reach the recycle bin", e)
-                        val failure = "未能保存回收站记录，照片未移入；请重试"
-                        if (intentRuntime.generation.get() == commitGeneration) cleanup.intentSelectionNotice = failure
-                        Toast.makeText(context, failure, Toast.LENGTH_LONG).show()
-                    } finally {
-                        intentBatchSaving = false
-                    }
-                }
+                IntentCommitController.submit(
+                    cleanup, publishedSelectionKeys, batchUndoInFlight, recycleBinManager,
+                    applyReceipt = { receipt ->
+                        allImages = allImages.filterNot { cleanupIdentityKey(it) in receipt.confirmedKeys }
+                        imagesForSorting = imagesForSorting.filterNot { cleanupIdentityKey(it) in receipt.confirmedKeys }
+                        deletedImages = receipt.addition.records
+                        recommendationEngine.invalidateSimilarGroupCache()
+                    },
+                    refresh = ::recomputeStagedCleanupSelection,
+                    notify = { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
+                )
             },
-            onAnalyze = { if (!intentBatchSaving) cleanup.rebuildIntentBatch() },
+            onAnalyze = { if (!IntentCommitController.saving) cleanup.rebuildIntentBatch() },
             onResumeAnalysis = {
-                if (!intentBatchSaving) {
+                if (!IntentCommitController.saving) {
                     cleanup.reanalyzeCurrentBatch()
                 }
             },

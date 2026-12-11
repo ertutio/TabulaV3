@@ -21,7 +21,6 @@ import com.tabula.v3.data.intent.intentBenchmarkCandidateDigest
 import com.tabula.v3.data.intent.intentIdentityOf
 import com.tabula.v3.data.intent.resolveSelections
 import com.tabula.v3.data.intent.reviewCachePrefix
-import com.tabula.v3.logIntentUndoTiming
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
