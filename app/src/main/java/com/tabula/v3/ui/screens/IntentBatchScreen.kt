@@ -614,7 +614,7 @@ fun IntentBatchContent(
         // 同样的 32dp 边距、同样的文字层级（标题 14sp / 说明 12sp / 可选操作按钮）。
         // 照片列表是页面主体，只在真正有候选时才换成列表。
         val remaining = totalCount?.minus(checkedCount + deferredCount)?.coerceAtLeast(0)
-        val hasPublishedResult = batch != null
+        val hasPublishedResult = batch != null && (totalCount != null && totalCount > 0 || !batch.isEmpty)
         val checking = analysisProgress != null && analysisProgress != IntentBatchProgress.Stopped
         if (fastScreeningSupported && fastScreeningDownloadReceived != null) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {

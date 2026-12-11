@@ -2093,6 +2093,58 @@ class IntentBatchPageFlowTest {
     }
 
     @Test
+    fun selectedPendingReviewBlocksOnlyUntilTheUserPausesIt() {
+        MainActivity.manualIntentSegmentsForDebugTest = false
+        val fixture = UUID.randomUUID().toString().take(8)
+        val name = stageSegmentImages(fixture, count = 1).keys.single()
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        val requests = AtomicInteger()
+        IntentTesseractFactory.override(segmentRecognizer(fixture) {
+            OcrResult.Success(listOf("某视频平台", "复制链接", "扫码观看"), 0.95f)
+        })
+        val remote = object : com.tabula.v3.data.intent.AssistTransport {
+            override fun post(url: String, body: String, authHeader: String, timeoutMillis: Int, headers: Map<String, String>): String {
+                requests.incrementAndGet()
+                started.countDown()
+                try {
+                    check(release.await(60, TimeUnit.SECONDS))
+                    return """{"choices":[{"message":{"content":"KEEP ORDER"}}]}"""
+                } finally {
+                    finished.countDown()
+                }
+            }
+        }
+        com.tabula.v3.data.intent.DeepSeekTextAssist.overrideTransportForDebugTest(remote)
+        try {
+            assertTrue(IntentAssistKeyStore(ctx).write("sk-synthetic-pause-test"))
+            startApp()
+            openStagedCleanupCandidates(hasSelectedSource = true)
+            openIntentBatch()
+            waitForTextContaining("本地检查完成")
+            assertTrue(tapIntentThumb(name, expectedSelected = 1))
+            assertTrue(tapAssistSwitch())
+            assertTrue(tapByBounds("明白，本批次开启", timeout = 10000))
+            assertTrue(started.await(25, TimeUnit.SECONDS))
+            waitForTextContaining("1 张已选照片等待文字结果")
+            assertEquals(false, submitButtonState()?.enabled)
+            tap("暂停复核")
+            assertTrue(waitForEnabledSubmit()?.enabled == true)
+            release.countDown()
+            assertTrue(finished.await(15, TimeUnit.SECONDS))
+            waitForTextContaining("已选 1 张")
+            assertEquals(true, submitButtonState()?.enabled)
+            assertTrue(runBlocking { RecycleBinManager.getInstance(ctx).loadRecycleBin().isEmpty() })
+            assertEquals(1, requests.get())
+        } finally {
+            release.countDown()
+            com.tabula.v3.data.intent.DeepSeekTextAssist.overrideTransportForDebugTest(null)
+            IntentTesseractFactory.override(null)
+        }
+    }
+
+    @Test
     fun homeContinuationPausesSameAuthorizedReview() {
         val fixture = UUID.randomUUID().toString().take(8)
         stageSegmentImages(fixture, count = 27)
