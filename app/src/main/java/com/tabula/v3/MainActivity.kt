@@ -1,5 +1,18 @@
 package com.tabula.v3
 
+import com.tabula.v3.data.intent.MAX_INTENT_BATCH
+import com.tabula.v3.data.intent.INTENT_SCAN_OCR_BUDGET
+import com.tabula.v3.data.intent.INTENT_FIRST_PUBLICATION_OCR_ATTEMPTS
+import com.tabula.v3.data.intent.IntentSelectionSnapshot
+import com.tabula.v3.data.intent.PausedIntentScan
+import com.tabula.v3.data.intent.IntentScan
+import com.tabula.v3.data.intent.applyRecoveredIntentReviews
+import com.tabula.v3.data.intent.reviewCachePrefix
+import com.tabula.v3.data.intent.intentBenchmarkCandidateDigest
+import com.tabula.v3.data.intent.selectionImages
+import com.tabula.v3.data.intent.intentIdentityOf
+import com.tabula.v3.data.intent.resolveSelections
+import com.tabula.v3.data.intent.IntentScanDebug
 import android.graphics.Color as AndroidColor
 import android.app.Activity
 import android.content.Intent
@@ -215,96 +228,6 @@ import com.tabula.v3.data.intent.IntentVerdict
 private const val MAX_DEFAULT_STAGED_SOURCES = 3
 
 /**
- * 「按整理目的凑一批」一次凑多少张。
- *
- * 与卡片的批次大小无关：这个数只用来决定「最多给多少张高置信候选」，
- * 高置信不够时不凑满（见 IntentBatch.shortOfLimit）。
- */
-private const val MAX_INTENT_BATCH = 10
-
-private const val INTENT_SCAN_OCR_BUDGET = 24
-private const val INTENT_FIRST_PUBLICATION_OCR_ATTEMPTS = 8
-
-private data class IntentSelectionSnapshot(
-    val contentDigest: String,
-    val dateAdded: Long
-) {
-    constructor(image: ImageFile) : this(IntentCommitGuard.contentDigest(image), image.dateAdded)
-
-    fun matches(image: ImageFile): Boolean =
-        contentDigest == IntentCommitGuard.contentDigest(image) && dateAdded == image.dateAdded
-}
-
-private data class PausedIntentScan(
-    val sourceKeys: Set<String>,
-    val checked: List<IntentCandidate>,
-    val selections: Map<String, IntentSelectionSnapshot>
-)
-
-private data class IntentScan(
-    val images: List<ImageFile>,
-    val nowMillis: Long,
-    val timeZone: java.util.TimeZone,
-    val retainedKeys: Set<String>,
-    val usedTextAssist: Boolean,
-    val cacheReader: ((String, String, String, String, Long) -> IntentVerdict?)?,
-    val checked: List<IntentCandidate> = emptyList(),
-    val pendingSelections: Map<String, IntentSelectionSnapshot> = emptyMap(),
-    val deferredImageKeys: Set<String> = emptySet(),
-    val scanWithoutPrefilter: Boolean = false,
-    val ocrAttempts: Int = 0,
-    val cacheHits: Int = 0,
-    val elapsedMillis: Long = 0,
-    val firstSegmentOcrRemaining: Int? = null,
-    val benchmarkCandidateDigest: String? = intentBenchmarkCandidateDigest(images)
-) {
-    val processedCount: Int get() = checked.size + deferredImageKeys.size
-}
-
-private fun applyRecoveredIntentReviews(
-    checks: List<IntentCandidate>,
-    reviews: Map<String, com.tabula.v3.data.intent.IntentVerdict>
-): List<IntentCandidate> = if (reviews.isEmpty()) checks else checks.map { candidate ->
-    val review = reviews[intentIdentityOf(candidate)]
-    if (review != null && candidate.verdict.recommendation == com.tabula.v3.data.intent.IntentRecommendation.UNCERTAIN) {
-        candidate.copy(verdict = review)
-    } else candidate
-}
-
-private fun IntentAssistService.reviewCachePrefix() = when (this) {
-    IntentAssistService.DEEPSEEK -> "assist"
-    IntentAssistService.OPENCODE_GO -> "assist-opencode-go"
-}
-
-private fun intentBenchmarkCandidateDigest(images: List<ImageFile>): String? {
-    if (!BuildConfig.DEBUG || MainActivity.intentVerdictCapacityForBenchmark == null) return null
-    val digest = java.security.MessageDigest.getInstance("SHA-256")
-    images.forEach { image ->
-        val fingerprint = IntentVerdictCache.mediaFingerprint(
-            image.volumeName, image.id, image.size, image.dateModified
-        )
-        digest.update("$fingerprint|${image.dateAdded}\n".toByteArray(Charsets.UTF_8))
-    }
-    return digest.digest().joinToString("") { "%02x".format(it) }
-}
-
-private fun IntentScan.selectionImages(selectedKeys: Set<String>): Map<String, ImageFile> = buildMap {
-    if (pendingSelections.isNotEmpty()) {
-        val imagesByKey = images.associateBy(::cleanupIdentityKey)
-        pendingSelections.forEach { (key, snapshot) ->
-            imagesByKey[key]?.takeIf(snapshot::matches)?.let { put(key, it) }
-        }
-    }
-    checked.forEach { candidate ->
-        val key = intentIdentityOf(candidate)
-        if (key in selectedKeys && candidate.verdict.isSelectable) put(key, candidate.image)
-    }
-}
-
-private fun intentIdentityOf(candidate: IntentCandidate): String =
-    cleanupIdentityKey(candidate.image)
-
-/**
  * T02b 恢复核验决策：未知保留在回收站，缺失清除死记录且不入图库，仅 PRESENT 继续恢复。
  */
 enum class RestoreDecision { PROCEED_RESTORE, KEEP_UNKNOWN, DROP_MISSING }
@@ -403,18 +326,19 @@ internal suspend fun loadAndApplyMediaSnapshot(
 class MainActivity : ComponentActivity() {
 
     companion object {
-        /** Set before launching the activity from the paired Android benchmark. */
-        @Volatile
-        internal var intentVerdictCapacityForBenchmark: Int? = null
-
-        @Volatile
-        internal var intentEarlyPublicationForBenchmark: Boolean? = null
-
-        @Volatile
-        internal var manualIntentSegmentsForDebugTest = false
-
-        @Volatile
-        internal var intentDecisionTimeForBenchmark: Long? = null
+        // Keep the device benchmark entry points compatible with existing fixture APKs.
+        internal var intentVerdictCapacityForBenchmark: Int?
+            get() = IntentScanDebug.verdictCapacity
+            set(value) { IntentScanDebug.verdictCapacity = value }
+        internal var intentEarlyPublicationForBenchmark: Boolean?
+            get() = IntentScanDebug.earlyPublication
+            set(value) { IntentScanDebug.earlyPublication = value }
+        internal var manualIntentSegmentsForDebugTest: Boolean
+            get() = IntentScanDebug.manualSegments
+            set(value) { IntentScanDebug.manualSegments = value }
+        internal var intentDecisionTimeForBenchmark: Long?
+            get() = IntentScanDebug.decisionTime
+            set(value) { IntentScanDebug.decisionTime = value }
 
         private val intentReviewPersistence = IntentReviewPersistence()
     }
@@ -1668,14 +1592,11 @@ private fun TabulaApp(
                 ) {
                     val visibleChecks = if (allowAssist || recoveredIntentVerdicts.isEmpty()) analysis.checkedCandidates
                     else applyRecoveredIntentReviews(analysis.checkedCandidates, recoveredIntentVerdicts)
-                    val checkedByKey = visibleChecks.associateBy(::intentIdentityOf)
-                    val pendingSelections = scan.pendingSelections.filterKeys { key ->
-                        key !in checkedByKey && scan.images.any { cleanupIdentityKey(it) == key }
-                    }
+                    val selection = scan.resolveSelections(visibleChecks, intentBatchSelectedKeys)
                     val updatedScan = scan.copy(
                         checked = visibleChecks,
                         deferredImageKeys = analysis.deferredImageKeys,
-                        pendingSelections = pendingSelections,
+                        pendingSelections = selection.pending,
                         ocrAttempts = segmentStart.ocrAttempts + analysis.ocrAttemptCount,
                         cacheHits = segmentStart.cacheHits + analysis.usedCacheCount,
                         elapsedMillis = segmentStart.elapsedMillis + analysis.elapsedMillis,
@@ -1684,17 +1605,10 @@ private fun TabulaApp(
                     intentBatch = if (visibleChecks === analysis.checkedCandidates) analysis.batch
                     else IntentBatchBuilder.assembleCandidates(visibleChecks, MAX_INTENT_BATCH)
                     intentScan = updatedScan
-                    val validKeys = visibleChecks
-                        .filter { it.verdict.isSelectable }
-                        .mapTo(mutableSetOf(), ::intentIdentityOf)
-                    val restoredKeys = scan.pendingSelections.filter { (key, snapshot) ->
-                        key in validKeys && snapshot.matches(checkedByKey.getValue(key).image)
-                    }.keys
-                    val requestedKeys = intentBatchSelectedKeys + scan.pendingSelections.keys
-                    val selectedKeys = intentBatchSelectedKeys.intersect(validKeys) + restoredKeys
-                    val removed = (requestedKeys - selectedKeys - pendingSelections.keys).size
-                    if (removed > 0) intentSelectionNotice = "$removed 张已选照片无法继续提交，已取消勾选"
-                    intentBatchSelectedKeys = selectedKeys
+                    if (selection.removed > 0) {
+                        intentSelectionNotice = "${selection.removed} 张已选照片无法继续提交，已取消勾选"
+                    }
+                    intentBatchSelectedKeys = selection.keys
                     intentBatchStatus = buildString {
                         append("本地识别 ${updatedScan.ocrAttempts} 张")
                         if (updatedScan.cacheHits > 0) append("，复用缓存 ${updatedScan.cacheHits} 张")
