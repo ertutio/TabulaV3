@@ -120,8 +120,16 @@ class CleanupExperienceDeviceTest {
             ui.tap("设置")
             ui.tap("暂存清理")
             ui.waitFor("换来源")
-            val tab = ui.waitFor(if (old) "按整理目的凑一批" else "按内容")
-            check(tab.isEnabled && tab.isClickable)
+            val label = if (old) "按整理目的凑一批" else "按内容"
+            fun actionableTab(): AccessibilityNodeInfo? {
+                val node = ui.find(ins.uiAutomation.rootInActiveWindow, label)
+                return generateSequence(node) { it.parent }.take(5).firstOrNull {
+                    it.isVisibleToUser && it.isClickable && it.isEnabled
+                }
+            }
+            ui.await("enabled tab", { actionableTab() != null })
+            snapshot("time")
+            val tab = checkNotNull(actionableTab())
             val start = SystemClock.uptimeMillis()
             check(tab.performAction(AccessibilityNodeInfo.ACTION_CLICK))
             if (empty) {
@@ -154,6 +162,7 @@ class CleanupExperienceDeviceTest {
             assertEquals(before, bin.loadRecycleBin())
             assertEquals(counts, prefs.totalReviewedCount to prefs.totalDeletedCount)
         } catch (error: Throwable) {
+            ui.dumpTree("cleanup-failed")
             runCatching { snapshot("failed") }
             throw error
         } finally {

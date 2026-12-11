@@ -49,19 +49,23 @@ for side in old new; do
       "$app.test/androidx.test.runner.AndroidJUnitRunner" | tr -d '\r' | tee "$dir/probe.txt" || fail=1
     if ! grep -Fx 'OK (1 test)' "$dir/probe.txt" || ! grep -Fx 'INSTRUMENTATION_STATUS_CODE: 0' "$dir/probe.txt"; then
       adb logcat -d -t 400 > "$dir/diagnostics.txt" || true
+      adb pull "/sdcard/Android/data/$app/files/cloud-ui-failures" "$dir/" || true
       fail=1
     fi
-    frames=(card review)
+    frames=(time card review)
     if [[ $profile == empty ]]; then frames=(empty); fi
-    for frame in "${frames[@]}" failed; do
+    for frame in "${frames[@]}"; do
       png="$profile-$frame.png"
       if adb shell run-as "$app" test -s "files/cleanup-shots/$side-$png"; then
         adb exec-out run-as "$app" cat "files/cleanup-shots/$side-$png" > "$dir/$png"
         file "$dir/$png" | grep -F 'PNG image data' || fail=1
-      elif [[ "$frame" != failed ]]; then
+      else
         fail=1
       fi
     done
+    if adb shell run-as "$app" test -s "files/cleanup-shots/$side-$profile-failed.png"; then
+      adb exec-out run-as "$app" cat "files/cleanup-shots/$side-$profile-failed.png" > "$dir/failed.png"
+    fi
   done
 done
 exit "$fail"
