@@ -181,4 +181,26 @@ class IntentScanSessionTest {
         runtime.persistence.exclusive { Unit }
         assertEquals(chosen, db.restore(source, original, engine, System.currentTimeMillis())?.selections?.keys)
     }
+
+    @Test
+    fun partialAccessDropsOnlyRevokedPicksAndDoesNotRestoreThemOnRegrant() = runBlocking {
+        assertTrue(db.activate(source))
+        assertTrue(db.save(source, checks, emptyMap(), null, engine))
+        val session = open()
+        assertTrue(session.select(checks.first(), toggle = false))
+        assertTrue(session.select(checks[1], toggle = false))
+        session.beforeMediaRefresh()
+        available = original.take(1)
+        session.afterMediaRefresh(7) { error("Must stay in the same session") }
+        runtime.persistence.exclusive { Unit }
+        val stillSelected = setOf(cleanupIdentityKey(original.first()))
+        assertEquals(stillSelected, session.intentBatchSelectedKeys)
+        assertEquals("1 张已选照片已失效，已取消勾选：sample-2", session.intentSelectionNotice)
+        assertTrue(session.intentScan?.pendingSelections.isNullOrEmpty())
+        assertEquals(stillSelected, db.restore(source, original, engine, System.currentTimeMillis())?.selections?.keys)
+        session.beforeMediaRefresh()
+        available = original
+        session.afterMediaRefresh(7) { error("Must stay in the same session") }
+        assertEquals(stillSelected, session.intentBatchSelectedKeys)
+    }
 }

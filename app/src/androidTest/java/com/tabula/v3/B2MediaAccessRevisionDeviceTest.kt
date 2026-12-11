@@ -574,7 +574,11 @@ class B2MediaAccessRevisionDeviceTest {
         val originalIds = runBlocking { recycleBin.loadRecycleBin().map { it.id } }
         assertTrue("独立验收的回收站初始应为空", originalIds.isEmpty())
         B_NAMES.forEachIndexed { index, name ->
-            ui.clickNode(ui.waitFor(name), "partial-ocr-pick-${index + 1}")
+            // A substring match also finds "预览 <name>", which opens the viewer.
+            val rows = mutableListOf<AccessibilityNodeInfo>()
+            ui.findAll(ui.ins.uiAutomation.rootInActiveWindow, name, rows)
+            val row = rows.single { it.contentDescription?.toString() == name && it.parent?.isClickable == true }
+            ui.clickNode(row, "partial-ocr-pick-${index + 1}")
             ui.waitFor("已选 ${index + 1} 张")
         }
 

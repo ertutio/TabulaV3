@@ -105,6 +105,7 @@ internal class IntentScanSession(
         if (!inBatch()) return
         intentBatchProgress = null
         if (intentReviewSource == null) return reopen()
+        dropInvalidSelectionsOnRefresh()
         if (intentScan?.usedTextAssist != false) return reanalyzeCurrentBatch()
         val interruptedFirstSegment = intentScan?.let {
             it.checked.isEmpty() && it.pendingSelections.isNotEmpty()

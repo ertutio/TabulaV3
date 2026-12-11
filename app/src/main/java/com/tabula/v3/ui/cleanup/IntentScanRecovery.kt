@@ -13,6 +13,26 @@ import com.tabula.v3.data.intent.intentIdentityOf
 import com.tabula.v3.data.intent.resumeLocalIntentChecks
 import com.tabula.v3.data.model.ImageFile
 
+/**
+ * Revoke disappeared or replaced selections before either the local or the assisted resume path.
+ * A later permission grant must not make a formerly inaccessible photo selected again.
+ */
+internal fun IntentScanSession.dropInvalidSelectionsOnRefresh() {
+    val scan = intentScan ?: return
+    if (intentBatchSelectedKeys.isEmpty() && scan.pendingSelections.isEmpty()) return
+    val fresh = currentImages().associateBy(::cleanupIdentityKey)
+    val removed = selectionSnapshots().filterNot { (identity, snapshot) ->
+        fresh[identity]?.let(snapshot::matches) == true
+    }.keys
+    if (removed.isEmpty()) return
+    val names = scan.images.filter { cleanupIdentityKey(it) in removed }.joinToString("、") { it.displayName }
+    intentSelectionNotice = "${removed.size} 张已选照片已失效，已取消勾选：$names"
+    intentBatchSelectedKeys -= removed
+    intentScan = scan.copy(pendingSelections = scan.pendingSelections - removed)
+    localIntentChecks.keys.removeAll(removed)
+    persistIntentReview()
+}
+
 internal fun IntentScanSession.restoreLocalIntentBatch(
     checked: List<IntentCandidate>,
     fresh: List<ImageFile>,

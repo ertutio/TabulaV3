@@ -985,7 +985,7 @@ fun IntentBatchContent(
                             )
                         }
                         if (visibleBatch.shortOfLimit && (remaining == null || remaining == 0) &&
-                            !visibleBatch.isEmpty
+                            visibleBatch.ordered.isNotEmpty()
                         ) {
                             Text(
                                 "只找到 ${visibleBatch.ordered.size} 张符合条件的照片。",
