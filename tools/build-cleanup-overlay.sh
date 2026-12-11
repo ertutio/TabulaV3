@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Build a test-only overlay control and candidate on the same runner / debug certificate.
+set -euo pipefail
+base=da2822cae666c52cc369645fba20307d472752df
+old="$RUNNER_TEMP/cleanup-base"
+probe=app/src/androidTest/java/com/tabula/v3/CleanupOverlayUpgradeTest.kt
+test "$(git rev-parse 'V4.0.10^{commit}')" = "$base"
+test -z "$(git status --porcelain)"
+git worktree add --detach "$old" "$base"
+cp "$probe" "$old/$probe"
+
+mkdir -p device-apks/{old,new} artifacts
+printf 'old=%s\nnew=%s\n' "$base" "$(git rev-parse HEAD)" | tee artifacts/commits.txt
+sha256sum "$probe" | tee artifacts/probe.sha256
+for side in old new; do
+  work=$PWD
+  if [[ "$side" == old ]]; then work="$old"; fi
+  (
+    cd "$work"
+    bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:assembleDebug :app:assembleDebugAndroidTest
+    # The old side differs from the tag only by the added test.
+    git diff --exit-code HEAD
+    test -z "$(git ls-files --others --exclude-standard -- app/src | grep -Fvx "$probe" || true)"
+  )
+  cp "$work/app/build/outputs/apk/debug/app-debug.apk" "device-apks/$side/"
+  cp "$work/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk" "device-apks/$side/"
+done
+sdk="$ANDROID_HOME/build-tools/35.0.0"
+for side in old new; do
+  for kind in app test; do
+    package=com.tabula.v3.recyclebin.test
+    apk=device-apks/$side/app-debug.apk
+    if [[ "$kind" == test ]]; then
+      package+=.test
+      apk=device-apks/$side/app-debug-androidTest.apk
+    fi
+    "$sdk/aapt" dump badging "$apk" > "artifacts/$side-$kind.txt"
+    grep -F "package: name='$package'" "artifacts/$side-$kind.txt"
+    "$sdk/apksigner" verify --print-certs "$apk" | grep -F 'Signer #1 certificate SHA-256 digest:' > "artifacts/$side-$kind.cert"
+    cmp artifacts/old-app.cert "artifacts/$side-$kind.cert"
+  done
+done
+grep -F "versionCode='23'" artifacts/old-app.txt
+sha256sum device-apks/*/*.apk | tee artifacts/SHA256SUMS
