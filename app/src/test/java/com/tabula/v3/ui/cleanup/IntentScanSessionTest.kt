@@ -126,4 +126,28 @@ class IntentScanSessionTest {
         val restored = requireNotNull(db.restore(source, available, engine, System.currentTimeMillis()))
         assertEquals(setOf(cleanupIdentityKey(original[1])), restored.selections.keys)
     }
+
+    @Test
+    fun refreshAndSourceConfirmationCannotCarryAnOldPickToADifferentScope() = runBlocking {
+        assertTrue(db.activate(source))
+        assertTrue(db.save(source, checks, emptyMap(), null, engine))
+        val session = open()
+        assertTrue(session.select(checks.first(), toggle = false))
+        session.beforeMediaRefresh()
+        val generation = runtime.generation.get()
+        session.beforeMediaRefresh()
+        assertEquals(generation, runtime.generation.get())
+        assertFalse(session.intentMediaReady())
+        available = original.drop(1)
+        session.afterMediaRefresh(7) { error("Same scope must resume without reopening") }
+        assertTrue(session.intentMediaReady())
+        assertTrue(session.intentBatchSelectedKeys.isEmpty())
+        assertEquals(checks.drop(1), session.intentScan?.checked)
+        session.changeSources(setOf("external_primary|dcim/other"))
+        assertNull(session.intentScan)
+        assertNull(session.intentReviewSource)
+        assertNull(session.pausedIntentScan)
+        assertFalse(session.select(checks.last(), toggle = true))
+        runtime.persistence.exclusive { Unit }
+    }
 }
