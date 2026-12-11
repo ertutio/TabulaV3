@@ -97,29 +97,11 @@ internal fun IntentBatchCardReview(
         if (enabled && from == card.image) onNavigate(order.index + delta)
     }
     val mark = rememberUpdatedState<(ImageFile) -> Unit> { image ->
-        if (enabled && image == card.image && onMark(card) && order.index < order.keys.lastIndex) {
+        if (enabled && image == card.image && onMark(card)) {
             onNavigate(order.index + 1)
         }
     }
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(
-            "${order.index + 1} / ${order.keys.size} · ${categoryLabel(card.verdict.category)}",
-            color = textColor,
-            fontSize = 13.sp,
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(backgroundColor)
-                .padding(horizontal = 16.dp, vertical = 4.dp)
-                .semantics {
-                    contentDescription = "当前候选 ${card.image.displayName}"
-                    if (enabled && order.keys[order.index] !in selectedKeys) {
-                        customActions = listOf(CustomAccessibilityAction("加入待清") {
-                            mark.value(card.image)
-                            true
-                        })
-                    }
-                }
-        )
         Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
             SwipeableCardStack(
                 images = images,
@@ -147,12 +129,23 @@ internal fun IntentBatchCardReview(
             }
         }
         Text(
-            intentReviewReason(card.verdict),
+            "${order.index + 1} / ${order.keys.size}   " + intentReviewReason(card.verdict),
+            maxLines = 3,
             color = textColor,
             fontSize = 13.sp,
-            maxLines = 2,
-            modifier = Modifier.fillMaxWidth().background(backgroundColor)
-                .padding(horizontal = 16.dp, vertical = 5.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(backgroundColor)
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+                .semantics {
+                    contentDescription = "当前候选 ${card.image.displayName}"
+                    if (enabled && order.keys[order.index] !in selectedKeys) {
+                        customActions = listOf(CustomAccessibilityAction("加入待清") {
+                            mark.value(card.image)
+                            true
+                        })
+                    }
+                }
         )
     }
 }

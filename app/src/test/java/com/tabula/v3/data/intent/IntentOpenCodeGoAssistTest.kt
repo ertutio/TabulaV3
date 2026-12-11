@@ -505,6 +505,7 @@ class IntentOpenCodeGoAssistTest {
                 suggestion.recommendation
             )
             assertFalse("「$label」不是过期，只是失败", suggestion.stale)
+            assertEquals(label == "timeout", suggestion.timedOut)
         }
     }
 

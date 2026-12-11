@@ -239,5 +239,6 @@ data class AssistSuggestion(
     val category: IntentCategory = IntentCategory.UNCERTAIN,
     val usedTokens: Int = 0,
     val stale: Boolean = false,
-    val completed: Boolean = true
+    val completed: Boolean = true,
+    val timedOut: Boolean = false
 )

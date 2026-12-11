@@ -435,7 +435,7 @@ class IntentSubmitUndoBenchmarkTest {
 
     private fun openIntentBatch(): Boolean {
         val bounds = awaitValue(90_000L) {
-            actionable("按整理目的凑一批")?.let { Rect().also(it::getBoundsInScreen) }
+            (actionable("按内容") ?: actionable("按整理目的凑一批"))?.let { Rect().also(it::getBoundsInScreen) }
         } ?: return false
         shell("input tap ${bounds.centerX()} ${bounds.centerY()}")
         val options = awaitValue(90_000L) { actionable("整理选项")?.let { Rect().also(it::getBoundsInScreen) } }

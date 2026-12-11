@@ -4,6 +4,9 @@ set -euo pipefail
 base=da2822cae666c52cc369645fba20307d472752df
 old="$RUNNER_TEMP/cleanup-base"
 probe=app/src/androidTest/java/com/tabula/v3/CleanupOverlayUpgradeTest.kt
+if [[ "${COMPARE_CLEANUP_UI:-false}" == true ]]; then
+  probe=app/src/androidTest/java/com/tabula/v3/CleanupExperienceDeviceTest.kt
+fi
 test "$(git rev-parse 'V4.0.10^{commit}')" = "$base"
 test -z "$(git status --porcelain)"
 git worktree add --detach "$old" "$base"

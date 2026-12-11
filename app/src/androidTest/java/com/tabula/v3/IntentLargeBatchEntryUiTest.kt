@@ -243,7 +243,7 @@ internal class IntentBatchPageBenchmark {
             if (label?.startsWith("本地识别") == true || label == "查看检查详情") status = label
             if (label != null) progressPattern.find(label)?.let { progress = it }
             if (label != null) selectablePattern.matchEntire(label)?.let { selectableCount = it.groupValues[1].toInt() }
-            if (label == "本地检查完成" || label == "全部检查完成") complete = true
+            if (label?.startsWith("本地检查完成") == true || label == "全部检查完成") complete = true
             if (label == "停止") scanning = true
             val nextSegment = label == "扫描下一段" || label == "继续扫描" // 已冻结的基线 APK 使用旧标签
             if (nextSegment || label == "扫完剩余照片" || label == "继续扫完") {
@@ -271,7 +271,7 @@ internal class IntentBatchPageBenchmark {
     private fun awaitEntryTarget(): Rect? {
         val deadline = now() + 30_000L
         while (now() < deadline) {
-            val target = find("按整理目的凑一批")
+            val target = find("按内容") ?: find("按整理目的凑一批")
             if (target?.isVisibleToUser == true && target.isEnabled && target.isClickable) {
                 val bounds = Rect().also(target::getBoundsInScreen)
                 if (!bounds.isEmpty) return bounds

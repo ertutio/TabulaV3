@@ -273,7 +273,7 @@ internal fun StagedCleanupTabs(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).selectableGroup(),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        listOf("按存入天数" to onSelectByAge, "按整理目的凑一批" to onSelectIntent)
+        listOf("按时间" to onSelectByAge, "按内容" to onSelectIntent)
             .forEachIndexed { index, (label, onSelect) ->
                 val selected = (index == 1) == intentSelected
                 val enabled = index == 0 || intentEnabled

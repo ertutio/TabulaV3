@@ -129,7 +129,7 @@ class DeepSeekTextAssist(
             throw e
         } catch (e: IOException) {
             lastFailure = "network"
-            return EMPTY
+            return if (e is java.net.SocketTimeoutException) EMPTY.copy(timedOut = true) else EMPTY
         } catch (e: Throwable) {
             lastFailure = "unexpected"
             return EMPTY

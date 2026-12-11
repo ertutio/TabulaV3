@@ -28,7 +28,9 @@ sealed interface IntentBatchProgress {
         val total: Int,
         val waitingIdentities: Set<String>,
         val failed: Int,
-        val requests: Int = 0
+        val requests: Int = 0,
+        val timedOut: Int = 0,
+        val writeFailures: Int = 0
     ) : IntentBatchProgress
     data object Stopped : IntentBatchProgress
 }
@@ -414,6 +416,8 @@ class IntentBatchAnalyzer(
             }
             var completed = 0
             var failed = 0
+            var timedOut = 0
+            var writeFailures = 0
             reviewed.forEachIndexed { index, candidate ->
                 ensureActive()
                 if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
@@ -508,7 +512,9 @@ class IntentBatchAnalyzer(
                 if (batchGeneration() != startedGeneration) return
                 val snapshot = result(emptyList(), reviewed.toList())
                 publishResult(snapshot, emptyList(), onPartialResult)
-                onProgress?.invoke(IntentBatchProgress.ReviewingText(completed, total, pending.keys.toSet(), failed, assistCount))
+                onProgress?.invoke(IntentBatchProgress.ReviewingText(
+                    completed, total, pending.keys.toSet(), failed, assistCount, timedOut, writeFailures
+                ))
             }
 
             fun storeReviewState(candidate: IntentCandidate, verdict: IntentVerdict, tag: String): Boolean {
@@ -540,6 +546,7 @@ class IntentBatchAnalyzer(
                     continue
                 }
                 if (!persistReview(candidate.image, null, retryPending = retryInterruptedReview)) {
+                    writeFailures++
                     // Without a durable marker we cannot safely distinguish a sent request after reopening.
                     if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
                     pending.remove(identity)
@@ -587,9 +594,11 @@ class IntentBatchAnalyzer(
                         } else {
                             storage = "rejected"
                             if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
+                            writeFailures++
                             failed++
                         }
                     } else {
+                        if (suggestion.timedOut) timedOut++
                         failed++
                     }
                 } catch (error: CancellationException) {

@@ -486,7 +486,7 @@ class IntentBatchPageFlowTest {
     private fun awaitIntentBatchEntry(): AccessibilityNodeInfo {
         val deadline = now() + 30000
         while (now() < deadline) {
-            val target = find("按整理目的凑一批")
+            val target = find("按内容")
             if (target?.isVisibleToUser == true && target.isEnabled && target.isClickable &&
                 !android.graphics.Rect().also(target::getBoundsInScreen).isEmpty
             ) return target
@@ -1375,10 +1375,10 @@ class IntentBatchPageFlowTest {
         fun counts() = prefs.totalReviewedCount to prefs.totalDeletedCount
         fun openAndPick() {
             val deadline = now() + 15000
-            while (now() < deadline && find("按整理目的凑一批")?.isEnabled != true) {
+            while (now() < deadline && find("按内容")?.isEnabled != true) {
                 android.os.SystemClock.sleep(150)
             }
-            assertTrue("暂存清理的批次入口必须恢复可用", find("按整理目的凑一批")?.isEnabled == true)
+            assertTrue("暂存清理的批次入口必须恢复可用", find("按内容")?.isEnabled == true)
             openIntentBatch()
             waitForTextContaining("候选 1 张")
             assertTrue("夹具候选必须可以勾选", tapIntentThumb(name, expectedSelected = 1))
@@ -1390,7 +1390,7 @@ class IntentBatchPageFlowTest {
             val back = nodes.last { it.contentDescription?.toString() == "返回" }
             PartialSelectionUi.clickNode(back, "intent-recycle-back-to-staged")
             waitForTextContaining("换来源")
-            waitForTextContaining("按整理目的凑一批")
+            waitForTextContaining("按内容")
             assertFalse(screenTexts().any { it == "仅本地" })
         }
         fun assertNoSuccessOrUndo() {
@@ -1424,7 +1424,7 @@ class IntentBatchPageFlowTest {
             backToStaged()
             backgroundAndResumeApp()
             waitForTextContaining("换来源")
-            waitForTextContaining("按整理目的凑一批")
+            waitForTextContaining("按内容")
             assertEquals(initialCounts, counts())
             assertEquals(initialWrites, writes.get())
             releaseWrite.countDown()
@@ -1526,7 +1526,7 @@ class IntentBatchPageFlowTest {
         // 入口只在暂存清理页出现（不是设置页、不是主界面）
         assertTrue(
             "暂存清理候选页应显示新入口（屏幕：${screenTexts()}）",
-            screenTexts().any { it.contains("按整理目的凑一批") }
+            screenTexts().any { it.contains("按内容") }
         )
 
         openIntentBatch()
@@ -1541,8 +1541,8 @@ class IntentBatchPageFlowTest {
             texts.any { it.contains("本地识别") }
         )
         assertTrue(tapByBounds("收起检查详情"))
-        assertTrue(tapByBounds("按存入天数"))
-        assertTrue(screenTexts().any { it.contains("按整理目的凑一批") })
+        assertTrue(tapByBounds("按时间"))
+        assertTrue(screenTexts().any { it.contains("按内容") })
         openIntentBatch()
         waitForTextContaining("本地检查完成")
         assertTrue("未选中照片时不得提交", submitButtonState()?.enabled == false)
@@ -2164,7 +2164,7 @@ class IntentBatchPageFlowTest {
             waitForTextContaining("本批已暂停")
             releaseSecond.countDown()
             tap("返回本批")
-            waitForTextContaining("按整理目的凑一批")
+            waitForTextContaining("按内容")
             assertFalse("暂停并返回本批后不得发送第三个请求", unexpectedRequest.await(2, TimeUnit.SECONDS))
             assertEquals(2, requests.get())
             assertEquals("返回时复用已完成的本地检查", 27, ocrCalls.get())

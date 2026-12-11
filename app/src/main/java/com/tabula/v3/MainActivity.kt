@@ -3919,7 +3919,7 @@ private fun TabulaApp(
             batchUndo = { modifier ->
                 if (currentScreen == AppScreen.INTENT_BATCH) batchUndoContent(modifier)
             },
-            title = "按整理目的凑一批",
+            title = "凑一批",
             navigationTabs = {
                 StagedCleanupTabs(
                     intentSelected = true,

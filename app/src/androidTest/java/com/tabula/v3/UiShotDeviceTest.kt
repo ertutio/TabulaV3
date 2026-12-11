@@ -232,7 +232,7 @@ class UiShotDeviceTest {
         shot("04-staged-candidates.png")
 
         // 进凑一批
-        if (tap("按整理目的凑一批")) {
+        if (tap("按内容")) {
             waitText("仅本地", 20000)
             android.os.SystemClock.sleep(1500)
             shot("05-intent-batch.png")

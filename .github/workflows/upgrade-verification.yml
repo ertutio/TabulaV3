@@ -3,6 +3,10 @@ name: Verify overlay upgrade recovery
 on:
   workflow_dispatch:
     inputs:
+      compare_cleanup_ui:
+        type: boolean
+        default: false
+        description: 'Compare the same synthetic card, selection and empty results in V4.0.10 and this ref'
       legacy_t13:
         type: boolean
         default: false
@@ -26,6 +30,8 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && !inputs.legacy_t13
     runs-on: ubuntu-24.04
     timeout-minutes: 50
+    env:
+      COMPARE_CLEANUP_UI: ${{ inputs.compare_cleanup_ui }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -57,7 +63,7 @@ jobs:
           disk-size: 8G
           emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
           disable-animations: true
-          script: bash tools/run-cleanup-overlay.sh
+          script: bash tools/${{ inputs.compare_cleanup_ui && 'run-cleanup-experience.sh' || 'run-cleanup-overlay.sh' }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

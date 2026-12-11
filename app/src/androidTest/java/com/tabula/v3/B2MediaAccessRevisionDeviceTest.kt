@@ -529,13 +529,17 @@ class B2MediaAccessRevisionDeviceTest {
         assertTrue(
             "暂存清理候选页必须能打开凑一批",
             ui.tapAnyScrollableToMarker(
-                candidates = listOf("按整理目的凑一批"),
-                verifyMarker = "仅本地",
+                candidates = listOf("按内容"),
+                verifyMarker = "整理选项",
                 tag = "partial-ocr-open-batch"
             )
         )
+        ui.tap("整理选项")
+        ui.tap("切换到列表浏览")
         ui.waitFor("本地检查完成", timeoutMs = 60000)
+        ui.tap("查看检查详情")
         ui.waitFor("本地识别 2 张")
+        ui.tap("收起检查详情")
         ui.waitFor("候选 2 张")
         B_NAMES.forEach { ui.waitFor(it) }
 
@@ -576,7 +580,7 @@ class B2MediaAccessRevisionDeviceTest {
 
         narrowSelectionToB1("partial-ocr-narrow")
         ui.launch()
-        ui.waitFor("仅本地")
+        ui.waitFor("整理选项")
         assertEquals("收窄授权后必须返回同进程的批次页", pid, appPid())
         ui.waitFor("本地检查完成")
         ui.waitFor("候选 1 张")
