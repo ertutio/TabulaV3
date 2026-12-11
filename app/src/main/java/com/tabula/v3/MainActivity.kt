@@ -1428,7 +1428,7 @@ private fun TabulaApp(
             }
             scan.checked.forEach { candidate ->
                 val key = intentIdentityOf(candidate)
-                if (key in intentBatchSelectedKeys && candidate.verdict.recommendation.isCleanable) {
+                if (key in intentBatchSelectedKeys && candidate.verdict.isSelectable) {
                     put(key, candidate.image)
                 }
             }
@@ -1658,7 +1658,7 @@ private fun TabulaApp(
                     else IntentBatchBuilder.assembleCandidates(visibleChecks, MAX_INTENT_BATCH)
                     intentScan = updatedScan
                     val validKeys = visibleChecks
-                        .filter { it.verdict.recommendation.isCleanable }
+                        .filter { it.verdict.isSelectable }
                         .mapTo(mutableSetOf(), ::intentIdentityOf)
                     val restoredKeys = scan.pendingSelections.filter { (key, snapshot) ->
                         key in validKeys && snapshot.matches(checkedByKey.getValue(key).image)
@@ -1716,7 +1716,7 @@ private fun TabulaApp(
                     // Local scans allow deferral after publishing a candidate in a prior segment.
                     // Assisted scans can publish that first candidate inside the analyzer.
                     val prefilterAllowed = !segmentStart.scanWithoutPrefilter &&
-                        (allowAssist || segmentStart.checked.any { it.verdict.recommendation.isCleanable }) &&
+                        (allowAssist || segmentStart.checked.any { it.verdict.isSelectable }) &&
                         (!BuildConfig.DEBUG || MainActivity.intentEarlyPublicationForBenchmark == null)
                     // Keep the next segment waiting until any canceled native call has returned.
                     val analysis = intentAnalysisMutex.withLock {
@@ -1838,7 +1838,7 @@ private fun TabulaApp(
                             review.verdict?.let { key to it }
                         }.toMap()
                         val visible = applyRecoveredIntentReviews(scan.checked, recoveredIntentVerdicts)
-                        val selectable = visible.filter { it.verdict.recommendation.isCleanable }
+                        val selectable = visible.filter { it.verdict.isSelectable }
                             .mapTo(mutableSetOf(), ::intentIdentityOf)
                         intentBatchSelectedKeys = intentBatchSelectedKeys.intersect(selectable)
                         intentScan = scan.copy(checked = visible)
@@ -1873,7 +1873,7 @@ private fun TabulaApp(
         val visibleChecks = applyRecoveredIntentReviews(checked, reviews)
         val checkedKeys = checked.mapTo(mutableSetOf(), ::intentIdentityOf)
         intentBatchSelectedKeys = visibleChecks.filter { candidate ->
-            candidate.verdict.recommendation.isCleanable &&
+            candidate.verdict.isSelectable &&
                 selections[intentIdentityOf(candidate)]?.matches(candidate.image) == true
         }.mapTo(mutableSetOf(), ::intentIdentityOf)
         val priorDeferred = priorLocalScan?.images.orEmpty().mapNotNull { image ->
@@ -2091,6 +2091,9 @@ private fun TabulaApp(
             intentCardKey = saved?.cursor
             restoredIntentCardKey = saved?.cursor
             intentRecoveredCount = checked.size
+            intentSelectionNotice = saved?.protectedSelectionCount?.takeIf { it > 0 }?.let {
+                "$it 张照片仍需保留，已从待清单移除"
+            }
             changedIntentMediaKeys = saved?.changedMediaKeys.orEmpty()
             recoveredReviewCounts = saved?.reviewCounts.orEmpty()
             recoveredIntentVerdicts = saved?.completedReviews?.get(intentAssistService.reviewCachePrefix()).orEmpty()
@@ -3954,7 +3957,7 @@ private fun TabulaApp(
             } else null,
             onMarkImage = { candidate ->
                 if (intentBatchSaving || !intentMediaReady() || candidate !in intentScan?.checked.orEmpty() ||
-                    !candidate.verdict.recommendation.isCleanable
+                    !candidate.verdict.isSelectable
                 ) {
                     false
                 } else {
@@ -4042,7 +4045,7 @@ private fun TabulaApp(
             onOpenAssistSettings = { if (!intentBatchSaving) showIntentAssistKeyDialog = true },
             onToggleImage = { candidate ->
                 if (intentBatchSaving || !intentMediaReady() || candidate !in intentScan?.checked.orEmpty() ||
-                    !candidate.verdict.recommendation.isCleanable
+                    !candidate.verdict.isSelectable
                 ) return@IntentBatchContent
                 val key = intentIdentityOf(candidate)
                 intentBatchSelectedKeys = if (key in intentBatchSelectedKeys) {
@@ -4055,7 +4058,7 @@ private fun TabulaApp(
             onRetainSelected = {
                 if (intentBatchSaving || !intentMediaReady()) return@IntentBatchContent
                 val keys = intentScan?.checked.orEmpty()
-                    .filter { it.verdict.recommendation.isCleanable && intentIdentityOf(it) in intentBatchSelectedKeys }
+                    .filter { it.verdict.isSelectable && intentIdentityOf(it) in intentBatchSelectedKeys }
                     .map { intentIdentityOf(it) }
                 if (keys.isNotEmpty()) {
                     preferences.retainStagedCleanupImages(keys)
@@ -4094,7 +4097,7 @@ private fun TabulaApp(
                 }
                 val selected = intentScan?.checked.orEmpty().filter {
                     val key = intentIdentityOf(it)
-                    it.verdict.recommendation.isCleanable &&
+                    it.verdict.isSelectable &&
                         key in publishedSelectionKeys && key in intentBatchSelectedKeys
                 }
                 if (selected.isEmpty()) return@IntentBatchContent
@@ -4138,7 +4141,7 @@ private fun TabulaApp(
                             stagedSourceKeys = sourceKeysNow,
                             // 保护规则再看一遍：图没变但用户可能刚把它归到保护类场景
                             protectCandidate = { candidate ->
-                                selectedByIdentity[cleanupIdentityKey(candidate)]?.verdict?.category?.isProtected == true
+                                selectedByIdentity[cleanupIdentityKey(candidate)]?.verdict?.isSelectable != true
                             }
                         )
 

@@ -137,7 +137,7 @@ class IntentRulesTest {
         val verdict = classify("满199减30", "有效期至 2026-12-31")
         assertEquals(IntentCategory.EXPIRED_COUPON, verdict.category)
         assertEquals(ExpiryState.STILL_VALID, verdict.expiry)
-        assertEquals(IntentRecommendation.LOWER_PRIORITY, verdict.recommendation)
+        assertEquals(IntentRecommendation.KEEP, verdict.recommendation)
     }
 
     @Test
@@ -316,7 +316,7 @@ class IntentRulesTest {
         assertTrue(past.reason.contains("2026-11-12"))
         val future = classify("优惠券", "活动截止 2026-11-12", "有效期至 2026-12-31", "活动已结束")
         assertEquals(ExpiryState.STILL_VALID, future.expiry)
-        assertEquals(IntentRecommendation.LOWER_PRIORITY, future.recommendation)
+        assertEquals(IntentRecommendation.KEEP, future.recommendation)
     }
 
     @Test

@@ -273,7 +273,7 @@ class IntentBatchAnalyzer(
         }
 
         publishChecked(previouslyChecked.size, initial = true)
-        var firstLocalCandidatePublished = previouslyChecked.any { it.verdict.recommendation.isCleanable }
+        var firstLocalCandidatePublished = previouslyChecked.any { it.verdict.isSelectable }
         var nextLocalPreview = publishLocalBeforeAssist
 
         suspend fun checkpointLatest() {
@@ -288,7 +288,7 @@ class IntentBatchAnalyzer(
             if (assistEnabled && !firstLocalCandidatePublished && previewAt != null && inputs.size >= previewAt) {
                 classifiedPrefix += classify(fromIndex = classifiedPrefix.size)
                 nextLocalPreview = previewAt + publishLocalBeforeAssist!!
-                if (classifiedPrefix.any { it.verdict.recommendation.isCleanable }) {
+                if (classifiedPrefix.any { it.verdict.isSelectable }) {
                     publishResult(result(classifiedPrefix), emptyList(), onPartialResult)
                     firstLocalCandidatePublished = true
                 }
@@ -380,7 +380,7 @@ class IntentBatchAnalyzer(
                 ensureActive()
                 if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
                 classifiedPrefix = classify(fromIndex = 0)
-                if (classifiedPrefix.any { it.verdict.recommendation.isCleanable }) {
+                if (classifiedPrefix.any { it.verdict.isSelectable }) {
                     val partial = result(classifiedPrefix)
                     publishResult(partial, classifiedPrefix, onPartialResult)
                 }

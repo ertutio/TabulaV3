@@ -26,7 +26,8 @@ class IntentReviewSessionStore internal constructor(context: Context) {
         val cursor: String?,
         val reviewCounts: Map<String, ReviewCounts>,
         val changedMediaKeys: Set<String>,
-        val completedReviews: Map<String, Map<String, IntentVerdict>>
+        val completedReviews: Map<String, Map<String, IntentVerdict>>,
+        val protectedSelectionCount: Int = 0
     )
 
     data class ReviewCounts(val completed: Int = 0, val unfinished: Int = 0)
@@ -105,7 +106,7 @@ class IntentReviewSessionStore internal constructor(context: Context) {
                 if (image.deletedAt != 0L || candidate.verdict.assistantUsed || !savedKeys.add(key)) {
                     return@forEachIndexed
                 }
-                val selected = candidate.verdict.isSelectable() && selections[key]?.let {
+                val selected = candidate.verdict.isSelectable && selections[key]?.let {
                     it.dateAdded == image.dateAdded && mediaFingerprint(it) == mediaFingerprint(image)
                 } == true
                 db.insertLocal(image, ordinal, selected, candidate.verdict)
@@ -145,13 +146,15 @@ class IntentReviewSessionStore internal constructor(context: Context) {
             arrayOf(sourceFingerprint(sourceKeys))
         ).use { row ->
             if (!row.moveToFirst()) return@onDisk null
-            row.getString(0) to (row.getString(1) == engineId && row.getInt(2) == localRulesVersion(aggressive))
+            val version = if (aggressive) -row.getInt(2) else row.getInt(2)
+            row.getString(0) to (row.getString(1) == engineId && IntentRules.canReuseEvidence(version))
         }
         val accessible = accessibleImages(images)
         val checked = mutableListOf<IntentCandidate>()
         val selections = mutableMapOf<String, ImageFile>()
         var cursor: String? = null
         val changedMediaKeys = mutableSetOf<String>()
+        var protectedSelectionCount = 0
         db.rawQuery(
             "SELECT identity, fingerprint, date_added, selected, verdict FROM local_check ORDER BY ordinal",
             null
@@ -164,9 +167,11 @@ class IntentReviewSessionStore internal constructor(context: Context) {
                     continue
                 }
                 val verdict = decodeVerdict(rows.getString(4))
-                if (verdict?.isSelectable() != false) {
+                if (verdict?.isSelectable != false) {
                     if (rows.getInt(3) == 1) selections[key] = image
                     if (session.first == key) cursor = key
+                } else if (rows.getInt(3) == 1) {
+                    protectedSelectionCount++
                 }
                 if (session.second && verdict?.isFresh(nowMillis) == true && !verdict.assistantUsed) {
                     checked += IntentCandidate(image, verdict, image.dateAdded)
@@ -192,12 +197,12 @@ class IntentReviewSessionStore internal constructor(context: Context) {
                     completedReviews.getOrPut(provider) { mutableMapOf() }[key] = verdict
                 }
             }
-            if (provider == activeProvider && verdict?.isSelectable() == false) {
-                selections.remove(key)
+            if (provider == activeProvider && verdict?.isSelectable == false) {
+                if (selections.remove(key) != null) protectedSelectionCount++
                 if (cursor == key) cursor = null
             }
         }
-        Saved(checked, selections, cursor, counts, changedMediaKeys, completedReviews)
+        Saved(checked, selections, cursor, counts, changedMediaKeys, completedReviews, protectedSelectionCount)
     }
 
     suspend fun readReview(
@@ -337,8 +342,6 @@ class IntentReviewSessionStore internal constructor(context: Context) {
         return Review(verdict, interrupted = isNull(6))
     }
 
-    private fun IntentVerdict.isSelectable() = recommendation.isCleanable && !category.isExcluded
-
     private fun IntentVerdict.isFresh(nowMillis: Long): Boolean =
         (expiry != ExpiryState.STILL_VALID || deadlineMillis?.let { it > nowMillis } != false) &&
             recheckAtMillis?.let { it > nowMillis } != false
@@ -397,7 +400,7 @@ class IntentReviewSessionStore internal constructor(context: Context) {
                 deadlineMillis = json.takeUnless { it.isNull("deadline") }?.getLong("deadline"),
                 assistantUsed = json.getBoolean("assisted"),
                 recheckAtMillis = json.takeUnless { it.isNull("recheck") }?.getLong("recheck")
-            )
+            ).withCurrentProtection()
         } catch (error: JSONException) {
             null
         } catch (error: IllegalArgumentException) {

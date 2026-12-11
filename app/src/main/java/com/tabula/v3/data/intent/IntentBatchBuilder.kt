@@ -65,7 +65,7 @@ object IntentBatchBuilder {
                 aggressive = aggressive
             )
         }
-        Classified(input, verdict)
+        Classified(input, verdict.withCurrentProtection())
     }
 
     /**
@@ -97,6 +97,7 @@ object IntentBatchBuilder {
     }
 
     internal fun applyAssist(verdict: IntentVerdict, suggestion: AssistSuggestion): IntentVerdict {
+        if (!verdict.isSelectable) return verdict.withCurrentProtection()
         if (suggestion.stale || !suggestion.completed) return verdict
         return when (suggestion.recommendation) {
             IntentRecommendation.KEEP -> verdict.copy(
@@ -129,7 +130,9 @@ object IntentBatchBuilder {
         val uncertain = mutableListOf<IntentCandidate>()
         val protected = mutableListOf<IntentCandidate>()
 
-        candidates.forEach { candidate ->
+        candidates.forEach { item ->
+            val verdict = item.verdict.withCurrentProtection()
+            val candidate = if (verdict === item.verdict) item else item.copy(verdict = verdict)
             when (candidate.verdict.recommendation) {
                 IntentRecommendation.RECOMMEND -> recommended += candidate
                 IntentRecommendation.LOWER_PRIORITY -> lower += candidate
@@ -172,6 +175,7 @@ object IntentBatchBuilder {
         compareByDescending<IntentCandidate> { evidenceStrength(it.verdict) }
             .thenByDescending { it.savedAtMillis }
             .thenByDescending { it.image.id }
+            .thenBy { it.image.volumeName }
 
     /** 证据强度 0~2：仅用于同档内排序，不改变档位。 */
     private fun evidenceStrength(verdict: IntentVerdict): Int = when {
@@ -186,7 +190,7 @@ object IntentBatchBuilder {
 /**
  * 组批输入：一张候选图 + 它的 OCR 文本。
  *
- * OCR 文本只在这一层流转，不落盘、不进缓存（缓存只存分类与脱敏理由）。
+ * 判定缓存只存分类与脱敏理由。可复用的本地识别文字由独立的 OCR 缓存管理。
  */
 data class IntentCandidateInput(
     val image: ImageFile,

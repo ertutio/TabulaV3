@@ -217,34 +217,14 @@ fun IntentBatchContent(
     }
     var cardOrder by remember { mutableStateOf(IntentCardOrder()) }
     val published = remember(batch) { batch?.let { it.ordered + it.uncertain }.orEmpty() }
-    val cardCandidates = remember(checkedCards, published) {
-        (checkedCards + published).filter { it.verdict.recommendation.isCleanable }.associateBy(::intentIdentity)
-    }
+    val pool = remember(checkedCards, published) { IntentCardPool(published + checkedCards) }
+    val cardCandidates = pool.byKey
     var showAggressiveConsent by remember { mutableStateOf(false) }
     var showDetailedConsent by remember(assistService) { mutableStateOf(false) }
     var showRetryConsent by remember(assistService) { mutableStateOf(false) }
-    val priorityCandidates = cardCandidates.values.filter {
-        it.verdict.recommendation == IntentRecommendation.RECOMMEND ||
-            it.verdict.recommendation == IntentRecommendation.LOWER_PRIORITY
-    }.sortedBy { it.verdict.recommendation != IntentRecommendation.RECOMMEND }
-    val priorityPending = priorityCandidates.isNotEmpty()
-    val eligibleKeys = cardCandidates.filterValues {
-        !priorityPending || it.verdict.recommendation != IntentRecommendation.UNCERTAIN
-    }.keys
     var resumeHandled by remember(resumeCardKey) { mutableStateOf(resumeCardKey == null) }
-    val currentOrder = remember(cardOrder, eligibleKeys, published, priorityCandidates, batch, resumeCardKey, resumeHandled) {
-        if (batch == null) cardOrder else {
-            val restored = resumeCardKey?.takeIf { !resumeHandled && it in eligibleKeys }
-            val seed = if (restored != null && restored !in cardOrder.keys) {
-                cardOrder.copy(keys = cardOrder.keys + restored)
-            } else cardOrder
-            val updated = seed.update(
-                eligibleKeys,
-                published.map(::intentIdentity).filter { it in eligibleKeys },
-                priorityCandidates.map(::intentIdentity).filter { it in eligibleKeys }
-            )
-            if (restored != null) updated.copy(index = updated.keys.indexOf(restored)) else updated
-        }
+    val currentOrder = remember(cardOrder, pool, batch, resumeCardKey, resumeHandled) {
+        if (batch == null) cardOrder else pool.publish(cardOrder, resumeCardKey.takeUnless { resumeHandled })
     }
     SideEffect {
         if (cardOrder != currentOrder) cardOrder = currentOrder
@@ -783,7 +763,7 @@ fun IntentBatchContent(
                     onNavigate = { index ->
                         if (index in currentOrder.keys.indices && index != currentOrder.index) {
                             resumeHandled = true
-                            cardOrder = currentOrder.copy(index = index)
+                            cardOrder = currentOrder.moveTo(index)
                         }
                     },
                     onMark = onMarkImage,

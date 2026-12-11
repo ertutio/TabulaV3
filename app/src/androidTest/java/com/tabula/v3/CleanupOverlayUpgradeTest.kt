@@ -58,7 +58,9 @@ class CleanupOverlayUpgradeTest {
         override val engineId = engine
         override suspend fun recognize(bitmap: Bitmap): OcrResult {
             recognitions++
-            return OcrResult.Success(listOf("周末散步随手拍下的湖畔风景照片"), 0.99f)
+            val lines = if (recognitions == 7) listOf("满199减30", "有效期至 2099-12-31")
+                else listOf("周末散步随手拍下的湖畔风景照片")
+            return OcrResult.Success(lines, 0.99f)
         }
         override fun close() = Unit
     }
@@ -132,7 +134,7 @@ class CleanupOverlayUpgradeTest {
         val local = analysis.checkedCandidates.first().verdict
         assertEquals(IntentRecommendation.UNCERTAIN, local.recommendation)
         store.save(
-            source, analysis.checkedCandidates, listOf(photos[4], photos[11]).associateBy(::cleanupIdentityKey),
+            source, analysis.checkedCandidates, listOf(photos[4], photos[6], photos[11]).associateBy(::cleanupIdentityKey),
             cleanupIdentityKey(photos[15]), engine
         )
         val completed = local.copy(
@@ -143,10 +145,10 @@ class CleanupOverlayUpgradeTest {
         check(store.writeReview(source, photos[1], engine, go, null) { true })
         check(store.writeReview(source, photos[1], engine, direct, completed) { true })
         verifySaved(photos)
-        println("overlay seed checked=48 chosen=2 retained=1 recycled=1 completed=2 pending=1")
+        println("overlay seed checked=48 chosen=3 retained=1 recycled=1 completed=2 pending=1")
     }
 
-    private suspend fun verifySaved(photos: List<ImageFile>): IntentReviewSessionStore.Saved {
+    private suspend fun verifySaved(photos: List<ImageFile>, upgraded: Boolean = false): IntentReviewSessionStore.Saved {
         assertEquals(52, photos.size)
         assertTrue(preferences.hasStagedCleanupSourceChoice)
         assertEquals(source, preferences.stagedCleanupSourceKeys)
@@ -159,7 +161,12 @@ class CleanupOverlayUpgradeTest {
         assertEquals(cleanupIdentityKey(photos[51]), cleanupIdentityKey(bin.loadRecycleBin().single()))
         val saved = requireNotNull(store.restore(source, photos.take(50), engine, System.currentTimeMillis(), go))
         assertEquals(photos.take(48).map(::cleanupIdentityKey), saved.checked.map { cleanupIdentityKey(it.image) })
-        assertEquals(setOf(photos[4], photos[11]).map(::cleanupIdentityKey).toSet(), saved.selections.keys)
+        val chosen = if (upgraded) setOf(photos[4], photos[11]) else setOf(photos[4], photos[6], photos[11])
+        assertEquals(chosen.map(::cleanupIdentityKey).toSet(), saved.selections.keys)
+        assertEquals(
+            if (upgraded) IntentRecommendation.KEEP else IntentRecommendation.LOWER_PRIORITY,
+            saved.checked[6].verdict.recommendation
+        )
         assertEquals(cleanupIdentityKey(photos[15]), saved.cursor)
         assertEquals(IntentReviewSessionStore.ReviewCounts(1, 1), saved.reviewCounts[go])
         assertEquals(IntentReviewSessionStore.ReviewCounts(1, 0), saved.reviewCounts[direct])
@@ -174,13 +181,13 @@ class CleanupOverlayUpgradeTest {
     @Test
     fun control() = runBlocking {
         verifySaved(fixtures())
-        println("overlay control checked=48 chosen=2 retained=1 recycled=1 completed=2 pending=1")
+        println("overlay control checked=48 chosen=3 retained=1 recycled=1 completed=2 pending=1")
     }
 
     @Test
     fun resume() = runBlocking {
         val photos = fixtures()
-        val saved = verifySaved(photos)
+        val saved = verifySaved(photos, upgraded = true)
         val analyzer = IntentBatchAnalyzer(
             context, recognizer, verdicts, assistant, assistCachePrefix = go, ocrCache = ocr
         )

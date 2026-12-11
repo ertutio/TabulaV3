@@ -126,9 +126,26 @@ class IntentVerdictCacheTest {
         // 直接写一条旧版本记录（模拟升级后读到旧的缓存）
         val raw = prefs.getString("intent_verdict_external_primary|7", null)!!
         val parts = raw.split('\u0001').toMutableList()
-        parts[10] = (IntentRules.RULES_VERSION - 1).toString()
+        parts[10] = "2" // Only the 4.0.10 (v3) eligibility change is safe to adapt.
         prefs.edit().putString("intent_verdict_external_primary|7", parts.joinToString("\u0001")).apply()
         assertNull(cache.read("external_primary|7", "fp1", "engine-v1", "assist-off"))
+    }
+
+    @Test
+    fun v3ValidCouponIsRecheckedWithoutLosingOtherCachedEvidence() {
+        val key = "external_primary|9"
+        val deadline = now + 1000
+        val old = verdict.copy(
+            category = IntentCategory.EXPIRED_COUPON, expiry = ExpiryState.STILL_VALID,
+            recommendation = IntentRecommendation.LOWER_PRIORITY, deadlineMillis = deadline
+        )
+        cache.write(key, old, "fp1", "engine-v1", "off")
+        val raw = prefs.getString("intent_verdict_$key", null)!!.split('\u0001').toMutableList()
+        raw[10] = "3"
+        prefs.edit().putString("intent_verdict_$key", raw.joinToString("\u0001")).apply()
+        assertEquals(IntentRecommendation.KEEP, cache.read(key, "fp1", "engine-v1", "off", now)?.recommendation)
+        assertNull(cache.read(key, "fp1", "engine-v1", "off", deadline))
+        assertNull(cache.read(key, "fp2", "engine-v1", "off", now))
     }
 
     @Test

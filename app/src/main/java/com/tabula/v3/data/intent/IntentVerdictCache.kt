@@ -91,7 +91,7 @@ class IntentVerdictCache(
             cached.deadlineMillis != null && cached.deadlineMillis <= nowMillis
         val recheckIsDue = cached.recheckAtMillis != null && cached.recheckAtMillis <= nowMillis
         val fresh = !deadlineHasPassed && !recheckIsDue && cached.mediaFingerprint == mediaFingerprint &&
-            cached.rulesVersion == IntentRules.RULES_VERSION &&
+            IntentRules.canReuseEvidence(cached.rulesVersion) &&
             cached.engineId == engineId &&
             cached.assistTag == assistTag
         return if (fresh) {
@@ -105,7 +105,7 @@ class IntentVerdictCache(
                 deadlineMillis = cached.deadlineMillis,
                 assistantUsed = cached.assistantUsed,
                 recheckAtMillis = cached.recheckAtMillis
-            )
+            ).withCurrentProtection()
         } else {
             null
         }
