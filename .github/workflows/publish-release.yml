@@ -1,179 +1,64 @@
-name: Build signed release candidate
+name: Attach verified 4.1.0 packages to the draft
 
 on:
   workflow_dispatch:
-    inputs:
-      version_name:
-        description: Exact version name recorded in the selected source
-        type: string
-        required: true
-      version_code:
-        description: Exact Android version code recorded in the selected source
-        type: string
-        required: true
 
 permissions:
   contents: read
 
 jobs:
-  build:
-    if: github.repository == 'ertutio/TabulaV3' && github.ref == 'refs/heads/master'
+  attach:
+    if: github.repository == 'ertutio/TabulaV3' && github.ref == 'refs/heads/ci/attach-4.1.0'
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 8
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_REPO: ertutio/TabulaV3
+      SOURCE: 3f460ffe1936f667c4bb9c12349450f8a498d736
+      RUN: '48937244813'
+      DRAFT: '479200473'
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
-        with:
-          distribution: temurin
-          java-version: '17'
-          cache: gradle
-      - run: bash tools/prefetch-robolectric-jar.sh
-        continue-on-error: true
-      - run: bash tools/run-ci-gradle.sh --no-daemon :app:testReleaseUnitTest :app:assembleRelease
-      - name: Collect optimized universal APK and test counts
-        run: |
-          set -euo pipefail
-          test -s app/build/outputs/mapping/release/mapping.txt
-          python3 - <<'PY'
-          from pathlib import Path
-          import xml.etree.ElementTree as ET
-          suites = [ET.parse(p).getroot() for p in Path('app/build/test-results/testReleaseUnitTest').glob('TEST-*.xml')]
-          counts = {k:sum(int(s.get(k, 0)) for s in suites) for k in ('tests','failures','errors','skipped')}
-          print(counts)
-          assert counts['tests'] > counts['skipped'] and counts['errors'] == counts['failures'] == 0
-          PY
-          mkdir unsigned
-          cp app/build/outputs/apk/release/app-release-unsigned.apk unsigned/universal.apk
-          cp app/build/outputs/mapping/release/mapping.txt mapping.txt
-      - name: Build optimized arm64-v8a APK
-        run: |
-          set -euo pipefail
-          bash tools/run-ci-gradle.sh --no-daemon :app:assembleRelease -Ptabula.abiFilters=arm64-v8a
-          cp app/build/outputs/apk/release/app-release-unsigned.apk unsigned/arm64-v8a.apk
-      - name: Verify unsigned APK contents
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from zipfile import ZipFile
-
-          expected_abis = {
-              'universal': {'arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64'},
-              'arm64-v8a': {'arm64-v8a'},
-          }
-          required_entries = {
-              'AndroidManifest.xml',
-              'classes.dex',
-              'resources.arsc',
-              'assets/ocr/chi_sim.traineddata',
-              'assets/ocr/chi_sim.traineddata.sha256',
-          }
-          for variant, expected in expected_abis.items():
-              with ZipFile(f'unsigned/{variant}.apk') as apk:
-                  names = [entry.filename for entry in apk.infolist() if not entry.is_dir()]
-              entries = set(names)
-              if len(names) != len(entries):
-                  raise SystemExit(f'{variant}: duplicate ZIP entries')
-              missing = required_entries - entries
-              if missing:
-                  raise SystemExit(f'{variant}: missing entries {sorted(missing)}')
-              actual = {name.split('/')[1] for name in entries if name.startswith('lib/')}
-              if actual != expected:
-                  raise SystemExit(f'{variant}: found ABIs {sorted(actual)}, expected {sorted(expected)}')
-              print(f'{variant}: {", ".join(sorted(actual))}')
-          PY
-          python3 tools/apk-abi-probe/compare_entry_hashes.py \
-            unsigned/universal.apk unsigned/arm64-v8a.apk entry-hashes.txt
-          (cd unsigned && sha256sum universal.apk arm64-v8a.apk > SHA256SUMS.txt)
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: unsigned-stable
-          path: unsigned/
-          if-no-files-found: error
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: stable-build-reports
-          path: |
-            app/build/test-results/testReleaseUnitTest/
-            mapping.txt
-            entry-hashes.txt
-  sign:
-    if: github.repository == 'ertutio/TabulaV3' && github.ref == 'refs/heads/master'
-    needs: build
-    runs-on: ubuntu-24.04
-    environment: release-signing
-    timeout-minutes: 15
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: unsigned-stable
-          path: unsigned
-      - name: Install signing tools
-        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0"'
-      - name: Verify APK metadata before signing
+      - name: Check the signed master build and attach only its four verified files
         env:
-          VERSION_NAME: ${{ inputs.version_name }}
-          VERSION_CODE: ${{ inputs.version_code }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tools="$ANDROID_HOME/build-tools/35.0.0"
-          [[ "$VERSION_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-preview|-rc\.[1-9][0-9]*)?$ ]]
-          [[ "$VERSION_CODE" =~ ^[1-9][0-9]*$ ]]
-          cd unsigned
-          sha256sum --strict -c SHA256SUMS.txt
-          for apk in universal.apk arm64-v8a.apk; do
-            "$tools/aapt" dump badging "$apk" > "$apk.badging.txt"
-            grep -F "package: name='com.tabula.v3' versionCode='$VERSION_CODE' versionName='$VERSION_NAME'" "$apk.badging.txt"
-            if grep -q '^application-debuggable' "$apk.badging.txt"; then
-              echo "::error::$apk is debuggable"
-              exit 1
-            fi
-          done
-      - name: Sign and verify both release APKs
-        env:
-          VERSION_NAME: ${{ inputs.version_name }}
-          VERSION_CODE: ${{ inputs.version_code }}
-          TABULA_KEYSTORE_BASE64: ${{ secrets.TABULA_KEYSTORE_BASE64 }}
-          TABULA_STORE_PASSWORD: ${{ secrets.TABULA_STORE_PASSWORD }}
-          TABULA_KEY_ALIAS: ${{ secrets.TABULA_KEY_ALIAS }}
-          TABULA_KEY_PASSWORD: ${{ secrets.TABULA_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          umask 077
-          tools="$ANDROID_HOME/build-tools/35.0.0"
-          keystore=$(mktemp "$RUNNER_TEMP/tabula.XXXXXX")
-          trap 'rm -f "$keystore"' EXIT
-          printf '%s' "$TABULA_KEYSTORE_BASE64" | base64 --decode > "$keystore"
-          unset TABULA_KEYSTORE_BASE64
-          mkdir signed
-          base="TabulaV3-$VERSION_NAME-code$VERSION_CODE-signed"
-          universal="$base.apk"
-          arm64="$base-arm64-v8a.apk"
-          for variant in universal arm64-v8a; do
-            if [[ "$variant" == universal ]]; then
-              output="$universal"
-              receipt=signature.txt
+          repo="repos/$GH_REPO"
+          test "$(gh api "$repo/branches/master" --jq .commit.sha)" = "$SOURCE"
+          gh api "$repo/actions/runs/$RUN" | jq -e --arg src "$SOURCE" '
+            .head_sha == $src and .head_branch == "master" and .run_attempt == 1 and
+            .conclusion == "success" and .event == "workflow_dispatch" and
+            .path == ".github/workflows/publish-release.yml"'
+          gh run download "$RUN" -n signed-stable -D candidate
+          cd candidate
+          sha256sum --strict --check SHA256SUMS.txt
+          universal=TabulaV3-4.1.0-code24-signed.apk
+          arm=TabulaV3-arm64-v8a-4.1.0-code24-signed.apk
+          mv TabulaV3-4.1.0-code24-signed-arm64-v8a.apk "$arm"
+          sha256sum "$universal" "$arm" > PUBLISH-SHA256SUMS.txt
+          sha256sum --strict --check - <<'SUMS'
+          296ead6bb9a661ef07b0d88010e9fc8f21cebe1683493965142a23b99ec68278  TabulaV3-4.1.0-code24-signed.apk
+          a7943eb7a5fa4e44b4238137f24ae8033d8ad731d0f0da2cd1594243839b0eb8  TabulaV3-arm64-v8a-4.1.0-code24-signed.apk
+          e96d2edc7b266ff6992092b50c8d2ad452fa571891059282483387a0400af7e8  BUILD.txt
+          7fec757c2f6743a96f10d9dee98cba8fd76a37ec6b7c2c742d0c198b9a00fb98  PUBLISH-SHA256SUMS.txt
+          SUMS
+          verify_draft() {
+            gh api "$repo/releases/$DRAFT" | jq -e --arg src "$SOURCE" '
+              .draft and (.prerelease | not) and .target_commitish == $src and .tag_name == "V4.1.0"'
+          }
+          verify_draft
+          test "$(gh api "$repo/releases?per_page=50" --jq ' .[]|select(.tag_name == "V4.1.0")|.id')" = "$DRAFT"
+          for f in "$universal" "$arm" PUBLISH-SHA256SUMS.txt BUILD.txt; do
+            verify_draft
+            digest="sha256:$(sha256sum "$f" | cut -d ' ' -f 1)"
+            found="$(gh api "$repo/releases/$DRAFT" | jq -r --arg f "$f" '.assets[] | select(.name == $f) | .digest')"
+            if [[ -z "$found" ]]; then
+              gh release upload V4.1.0 "$f"
             else
-              output="$arm64"
-              receipt=signature-arm64-v8a.txt
+              test "$found" = "$digest"
             fi
-            "$tools/apksigner" sign --ks "$keystore" --ks-key-alias "$TABULA_KEY_ALIAS" \
-              --ks-pass env:TABULA_STORE_PASSWORD --key-pass env:TABULA_KEY_PASSWORD \
-              --v3-signing-enabled true --out "signed/$output" "unsigned/$variant.apk"
-            "$tools/apksigner" verify --verbose --print-certs "signed/$output" > "signed/$receipt"
-            grep -Fx 'Signer #1 certificate SHA-256 digest: d483b29a8f509b6f9d70d48f459da319a0395a59ba8cf451c155cef46f0e301b' "signed/$receipt"
-            grep -Fx 'Verified using v3 scheme (APK Signature Scheme v3): true' "signed/$receipt"
-            "$tools/zipalign" -c -P 16 4 "signed/$output"
-            printf 'APK: %s\nZIP alignment: 16 KiB for uncompressed native libraries\n' "$output" >> "signed/$receipt"
+            gh api "$repo/releases/$DRAFT" | jq -e --arg f "$f" --arg hash "$digest" '
+              .draft and any(.assets[]; .name == $f and .state == "uploaded" and .digest == $hash)'
           done
-          cd signed
-          sha256sum "$universal" "$arm64" > SHA256SUMS.txt
-          printf 'Source: %s\nRun: %s\nAttempt: %s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > BUILD.txt
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: signed-stable
-          path: |
-            signed/*.apk
-            signed/*.txt
-          if-no-files-found: error
