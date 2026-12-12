@@ -1,0 +1,25 @@
+diff --git a/app/src/main/java/com/tabula/v3/ui/screens/StagedCleanupScreen.kt b/app/src/main/java/com/tabula/v3/ui/screens/StagedCleanupScreen.kt
+index 86e821be..6547f069 100644
+--- a/app/src/main/java/com/tabula/v3/ui/screens/StagedCleanupScreen.kt
++++ b/app/src/main/java/com/tabula/v3/ui/screens/StagedCleanupScreen.kt
+@@ -22,0 +23 @@ import androidx.compose.foundation.lazy.LazyColumn
++import androidx.compose.foundation.lazy.LazyListState
+@@ -49,0 +51 @@ import androidx.compose.runtime.remember
++import androidx.compose.runtime.snapshots.Snapshot
+@@ -502,0 +505 @@ fun StagedCleanupCandidateContent(
++                                    listState = listState,
+@@ -769,0 +773 @@ private fun StagedCleanupPhotoRow(
++    listState: LazyListState,
+@@ -851,4 +855,8 @@ private fun StagedCleanupPhotoRow(
+-                        model = ImageRequest.Builder(context)
+-                            .data(image.uri)
+-                            .crossfade(STAGED_CLEANUP_THUMBNAIL_CROSSFADE_MS)
+-                            .build(),
++                        model = remember(context, image.uri, listState) {
++                            // Pick the transition once. Scrolling must not restart visible requests.
++                            val moving = Snapshot.withoutReadObservation { listState.isScrollInProgress }
++                            ImageRequest.Builder(context)
++                                .data(image.uri)
++                                .crossfade(if (moving) 0 else STAGED_CLEANUP_THUMBNAIL_CROSSFADE_MS)
++                                .build()
++                        },

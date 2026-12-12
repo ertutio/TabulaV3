@@ -10,27 +10,34 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
+          ref: 0b854c8041c353d67b947e728c84eb12d5ed0bf1
+          fetch-depth: 0
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: StagedCleanup-device-apks
-          github-token: ${{ github.token }}
-          run-id: 48951621006
-          path: before/
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: StagedCleanup-device-apks
-          github-token: ${{ github.token }}
-          run-id: 48957086010
-          path: after/
-      - name: Require the original application and test APKs
+      - uses: ./.github/actions/android-build
+      - name: Prepare the comparison on the pinned UI commit
         run: |
-          sha256sum -c - <<'EOF'
-          e467b5bfbb77cf08b8ac4eb162e2cdbf24209b7cf14eeceb5aaebdbeed39a07a  before/app-debug-androidTest.apk
-          4506529a3920a8887255033a521e3e658ac1ea539290ad2c846ec1cf85f20956  before/app-debug.apk
-          d4a000a214daec3c55f2d3d411c25266acbebaa5c0e4691bf34597bc84ff2b7d  after/app-debug-androidTest.apk
-          2d18808c1059f998d911ab6dbd44874b8c4c3d0d0e330d4e95421470ba053b45  after/app-debug.apk
-          EOF
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"
+          test "$(git rev-parse HEAD)" = 0b854c8041c353d67b947e728c84eb12d5ed0bf1
+          git show "$GITHUB_SHA:tools/paired-rows.sh" > tools/paired-rows.sh
+          git show "$GITHUB_SHA:tools/scroll-request.patch" > "$RUNNER_TEMP/change.patch"
+          mkdir -p before after paired-rows
+          cp "$RUNNER_TEMP/change.patch" paired-rows/scroll-request.patch
+          git rev-parse HEAD > paired-rows/source.txt
+      - name: Build release-candidate and pilot using identical tests
+        run: |
+          screen=app/src/main/java/com/tabula/v3/ui/screens/StagedCleanupScreen.kt
+          for side in before after; do
+            if [ "$side" = after ]; then
+              git apply --unidiff-zero "$RUNNER_TEMP/change.patch"
+              test "$(git hash-object "$screen")" = 6547f069f3ca9617eed6bb5ec0f4cd53245b99b3
+              test "$(git diff --name-only)" = "$screen"
+            fi
+            git hash-object "$screen" >> paired-rows/source.txt
+            bash tools/run-ci-gradle.sh --stacktrace :app:assembleDebug :app:assembleDebugAndroidTest
+            cp app/build/outputs/apk/debug/app-debug.apk "$side/"
+            cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk "$side/"
+          done
+          cmp before/app-debug-androidTest.apk after/app-debug-androidTest.apk
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -52,6 +59,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: row-comparison-37d9f6f2-f38155c5
+          name: row-transition-comparison-0b854c80
           path: paired-rows/
           if-no-files-found: error
