@@ -3,70 +3,69 @@ on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  release-ui:
-    timeout-minutes: 32
+  cleanup:
     runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      CLEANUP_FROM_410: 'true'
+      COMPARE_CLEANUP_UI: 'false'
+      MEASURE_SELECTION_WRITES: 'false'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 0b854c8041c353d67b947e728c84eb12d5ed0bf1
           persist-credentials: false
+          fetch-depth: 0
+          ref: f1362e1a1e3d53d20ddbb881554141886d892c3e
       - uses: ./.github/actions/android-build
-      - name: Prepare isolated preview from the unmodified 0b854c80 archive
+      - name: Install build SDK
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
+      - name: Build both signed debug pairs and verify identities
+        run: bash tools/build-cleanup-overlay.sh
+      - name: Match V3 and V2 preview signing schemes with one disposable fixture certificate
         run: |
           set -euo pipefail
-          test -z "${TABULA_KEYSTORE_FILE:-}"
-          mkdir release-results
-          git rev-parse HEAD | tee release-results/commit.txt
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"
-          python3 - <<'PY'
-          from pathlib import Path
-          def patch(file,old,new,count=1):
-           p=Path('app')/file
-           body=p.read_bytes()
-           assert body.count(old.encode())==count,(p,old)
-           p.write_bytes(body.replace(old.encode(),new.encode()))
-          patch("build.gradle.kts",'applicationId = "com.tabula.v3"','applicationId = "com.tabula.v3.preview"')
-          patch("build.gradle.kts",'versionName = "4.2.0"','versionName = "4.2.0-preview.3"')
-          patch("build.gradle.kts",'isMinifyEnabled = true','check(releaseKeystore.isNullOrBlank())\n            signingConfig = signingConfigs.getByName("debug")\n            isMinifyEnabled = true')
-          patch("src/main/res/values/strings.xml",'>Tabula<','>清图预览 4.2<')
-          patch("src/main/res/values/strings.xml",'>Tabula 照片整理<','>清图预览 4.2 照片整理<')
-          patch("src/main/res/xml/shortcuts.xml",'android:targetPackage="com.tabula.v3"','android:targetPackage="com.tabula.v3.preview"',3)
-          PY
-          git diff --stat > release-results/packaging.txt
-      - name: Minify with R8, sign only with the ephemeral runner test certificate
-        run: |
-          set -euo pipefail
-          bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:assembleRelease
-          test -s app/build/outputs/mapping/release/mapping.txt
-          apk=app/build/outputs/apk/release/app-release.apk
-          sha256sum "$apk" | tee release-results/apk.txt
-          export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
-          apksigner verify --verbose --print-certs "$apk" > release-results/cert.txt
-          grep -F 'CN=Android Debug' release-results/cert.txt
-          aapt dump badging "$apk" > release-results/manifest.txt
-          grep -F "package: name='com.tabula.v3.preview' versionCode='25' versionName='4.2.0-preview.3'" release-results/manifest.txt
-          grep -F "application-label:'清图预览 4.2'" release-results/manifest.txt
-          if grep -F 'application-debuggable' release-results/manifest.txt; then exit 1; fi
-          python3 - "$apk" <<'PY'
+          # Match only the preview signature schemes. Use an ephemeral non-production key in this isolated job.
+          apktool="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          key="$RUNNER_TEMP/overlay-fixture.p12"
+          export OVERLAY_KEY_PASS
+          OVERLAY_KEY_PASS=$(openssl rand -hex 28)
+          keytool -genkeypair -keystore "$key" -alias fixture -storepass:env OVERLAY_KEY_PASS \
+            -storetype PKCS12 -keyalg RSA -keysize 2048 -validity 3 -dname "CN=Ephemeral AVD test"
+          for side in old new; do
+            v2=false
+            v3=true
+            if [[ "$side" == new ]]; then v2=true; v3=false; fi
+            for kind in app test; do
+              apk=device-apks/$side/app-debug.apk
+              if [[ "$kind" == test ]]; then apk=device-apks/$side/app-debug-androidTest.apk; fi
+              dst="$RUNNER_TEMP/$side-$kind.apk"
+              "$apktool" sign --ks "$key" --ks-key-alias fixture --ks-pass env:OVERLAY_KEY_PASS \
+                --v1-signing-enabled false --v2-signing-enabled "$v2" --v3-signing-enabled "$v3" \
+                --v4-signing-enabled false --out "$dst" "$apk"
+              python3 - "$apk" "$dst" <<'PY'
           import hashlib,sys,zipfile
-          with zipfile.ZipFile(sys.argv[1]) as z,open('release-results/contents.sha256','w') as out:
-              assert z.testzip() is None
-              for name in sorted(z.namelist()):
-                  print(hashlib.sha256(z.read(name)).hexdigest(),name,file=out,sep='  ')
+          def digest(src):
+              with zipfile.ZipFile(src) as z:
+                  assert z.testzip() is None
+                  return {k:hashlib.sha256(z.read(k)).hexdigest() for k in z.namelist()}
+          assert digest(sys.argv[1])==digest(sys.argv[2])
           PY
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          persist-credentials: false
-          path: smoke
-          sparse-checkout-cone-mode: false
-          sparse-checkout: tools/preview-smoke.py
+              cp "$dst" "$apk"
+              out="artifacts/$side-$kind-scheme.txt"
+              "$apktool" verify --verbose --print-certs "$apk" > "$out"
+              grep -F "Verified using v2 scheme (APK Signature Scheme v2): $v2" "$out"
+              grep -F "Verified using v3 scheme (APK Signature Scheme v3): $v3" "$out"
+              grep -F 'Signer #1 certificate SHA-256 digest:' "$out" > "artifacts/$side-$kind.cert"
+              cmp artifacts/old-app.cert "artifacts/$side-$kind.cert"
+            done
+          done
+          sha256sum device-apks/*/*.apk | tee artifacts/SHA256SUMS
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Verify new install and both shortcuts through production UI
+      - name: Exercise cleanup against the selected release on API 36
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: 36
@@ -76,20 +75,14 @@ jobs:
           cores: 2
           ram-size: 3072M
           disk-size: 8G
-          emulator-options: -no-window -gpu lavapipe -no-snapshot -noaudio -no-boot-anim -no-metrics
+          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
           disable-animations: true
-          script: bash -o pipefail -c 'timeout 520s python3 smoke/tools/preview-smoke.py 2>&1 | tee release-results/smoke.txt'
+          script: bash tools/run-cleanup-overlay.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: smoke-minified-0b854c80
-          path: release-results
+          name: cleanup-upgrade-v3-v2-API36
+          path: |
+            artifacts/
+            device-results/
           if-no-files-found: error
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: failure()
-        with:
-          name: CI-emulator-only-ephemeral-cert-not-installable-over-preview
-          path: app/build/outputs/apk/release/app-release.apk
-          retention-days: 1
-          if-no-files-found: ignore
