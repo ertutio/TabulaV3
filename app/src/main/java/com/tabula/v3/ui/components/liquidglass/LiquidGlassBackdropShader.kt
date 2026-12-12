@@ -108,8 +108,7 @@ internal const val LIQUID_GLASS_BACKDROP_SHADER: String = """
 /**
  * 采样层的效果链：先按尺寸建 RuntimeShader，再串一个模糊。
  *
- * 顺序与仓库 `RealLiquidGlass.kt` 一致（模糊在前、折射在后），因为先模糊
- * 才能让边缘取到的是柔和背景而不是原始细节。
+ * 先模糊再折射，让边缘采样柔和的背景。
  */
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
 internal fun createBackdropRenderEffect(

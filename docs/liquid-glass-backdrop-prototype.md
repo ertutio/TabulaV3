@@ -122,8 +122,9 @@ QmDeve/AndroidLiquidGlassView 为 MIT。本 PR 未复制其源码，因此未在
 
 ## 本仓库已有实现（不复用其结构，仅沿用约定）
 
-- `RealLiquidGlass.kt` 的 `createLiquidGlassEffect`：先模糊再折射的效果串联顺序，
-  本原型沿用同样的顺序。
+- [4.1.0 的 RealLiquidGlass.kt](https://github.com/ertutio/TabulaV3/blob/V4.1.0/app/src/main/java/com/tabula/v3/ui/components/RealLiquidGlass.kt)
+  中的 `createLiquidGlassEffect` 采用先模糊再折射的顺序。4.2.0 移除了未接入页面的旧组件，
+  仍由 `LiquidGlassBackdropShader.kt` 保留相同顺序。
 - `PhysicalLiquidGlass.kt` 的 `LIQUID_GLASS_SURFACE_SHADER`：玻璃表面（高光/环带/
   色散/alpha）。本原型不改动它，只在其下增加背景层。
 
