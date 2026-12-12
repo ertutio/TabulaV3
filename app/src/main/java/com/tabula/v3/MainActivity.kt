@@ -956,30 +956,7 @@ private fun TabulaApp(
         // 这个真实存在的窗口里插入后台扫描，验证复核确实核对的是快照。
         withContext(Dispatchers.IO) { DuplicateReverifyTestHook.gateBeforeDigest() }
 
-        // 预先在 suspend 上下文里重算所有涉及照片的摘要（主图 + 提示里的副本），
-        // 再把纯 map 交给同步 seam——避免在普通 lambda 里调 suspend 函数。
-        val involved = buildSet {
-            addAll(toDelete)
-            toDelete.forEach { image ->
-                evidence[image.mediaIdentityKey()]?.let { addAll(it) }
-            }
-        }
-        val versions = mutableMapOf<String, DuplicateRules.ContentVersion?>()
-        involved.forEach { image ->
-            versions[image.mediaIdentityKey()] = when (val result = calculator.digest(image)) {
-                is ContentDigestCalculator.Result.Success -> result.version
-                is ContentDigestCalculator.Result.Failed -> null
-            }
-        }
-        val digestOf: (ImageFile) -> DuplicateRules.ContentVersion? =
-            { image -> versions[image.mediaIdentityKey()] }
-
-        val verdict = DuplicateReverify.verifyAll(
-            toDelete = toDelete,
-            details = evidence,
-            libraryKeys = libraryKeys,
-            digestOf = digestOf
-        )
+        val verdict = DuplicateReverify.verifyFresh(toDelete, evidence, libraryKeys, calculator)
         val updated = duplicateDetails.toMutableMap()
         verdict.invalidatedKeys.forEach { updated.remove(it) }
         duplicateDetails = updated
