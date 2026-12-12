@@ -35,6 +35,42 @@ object DuplicateReverify {
         val invalidatedKeys: Set<String>
     )
 
+    /** Read fresh file contents against the evidence frozen at the delete confirmation. */
+    internal suspend fun verifyFresh(
+        toDelete: List<ImageFile>,
+        evidence: Map<String, List<ImageFile>>,
+        libraryKeys: Set<String>,
+        calculator: ContentDigestCalculator
+    ): Verdict {
+        // A target without a displayed hint has no content claim to recheck. It may
+        // still be someone else's copy, so verifyAll must see the full delete set.
+        val involved = buildSet {
+            toDelete.forEach { image ->
+                val copies = evidence[image.mediaIdentityKey()]
+                if (!copies.isNullOrEmpty()) {
+                    add(image)
+                    addAll(copies)
+                }
+            }
+        }
+        val versions = mutableMapOf<String, DuplicateRules.ContentVersion?>()
+        involved.forEach { image ->
+            versions[image.mediaIdentityKey()] = when (val result = calculator.digest(image)) {
+                is ContentDigestCalculator.Result.Success -> result.version
+                is ContentDigestCalculator.Result.Failed -> null
+            }
+        }
+        val digestOf: (ImageFile) -> DuplicateRules.ContentVersion? =
+            { image -> versions[image.mediaIdentityKey()] }
+
+        return verifyAll(
+            toDelete = toDelete,
+            details = evidence,
+            libraryKeys = libraryKeys,
+            digestOf = digestOf
+        )
+    }
+
     fun verifyAll(
         toDelete: List<ImageFile>,
         details: Map<String, List<ImageFile>>,

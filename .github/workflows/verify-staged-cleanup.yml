@@ -9,7 +9,11 @@ on:
         description: 'Run the standard suite or a focused check on disposable synthetic photos'
         type: choice
         default: standard
-        options: [standard, continuity]
+        options: [standard, continuity, rows]
+      glass_checks:
+        description: 'Also check the glass tray on API 36 and its API 31 fallback'
+        type: boolean
+        default: false
 
 env:
   STAGED_CLEANUP_BASELINE: da503f52fd68bdc0dd74202acd4f9d46316a9aee
@@ -19,7 +23,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: staged-cleanup-${{ github.ref }}
+  group: staged-cleanup-${{ github.ref }}-${{ inputs.cleanup_suite || 'standard' }}
   cancel-in-progress: true
 
 jobs:
@@ -30,20 +34,10 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
-        with:
-          distribution: temurin
-          java-version: '17'
-          cache: gradle
+      - uses: ./.github/actions/android-build
       - name: Install build SDK
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
-      - name: Pre-fetch Robolectric android-all jars
-        timeout-minutes: 3
-        continue-on-error: true
-        run: |
-          # 尽力执行：复用有效缓存 → 临时文件下载 → 校验后移入；
-          # 预取失败只告警，不阻断 Gradle（真正的失败判定留给测试）。
-          bash tools/prefetch-robolectric-jar.sh
+      - uses: ./.github/actions/robolectric
 
       - name: Unit regressions, app APK and instrumented APK
         run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
@@ -60,8 +54,8 @@ jobs:
           source=app/src/test/java/com/tabula/v3/data/cleanup/StagedCleanupPerformanceTest.kt
           cp "$source" "staged-baseline/$source"
           cd staged-baseline
-          bash ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest --tests '*StagedCleanupPerformanceTest'
-          bash ./gradlew --no-daemon --stacktrace :app:assembleDebug
+          bash "$GITHUB_WORKSPACE/tools/run-ci-gradle.sh" --no-daemon --stacktrace :app:testDebugUnitTest --tests '*StagedCleanupPerformanceTest'
+          bash "$GITHUB_WORKSPACE/tools/run-ci-gradle.sh" --no-daemon --stacktrace :app:assembleDebug
       - name: Collect artifacts
         run: |
           mkdir -p device-apks artifacts
@@ -281,7 +275,7 @@ jobs:
           if-no-files-found: warn
 
   focused:
-    if: inputs.cleanup_suite == 'continuity'
+    if: inputs.cleanup_suite == 'continuity' || inputs.cleanup_suite == 'rows'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -321,7 +315,7 @@ jobs:
           if-no-files-found: error
 
   glass-edge:
-    if: github.ref == 'refs/heads/feature/staged-cleanup-glass-live'
+    if: inputs.glass_checks == true || github.ref == 'refs/heads/feature/staged-cleanup-glass-live'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -365,7 +359,9 @@ jobs:
             } > "$output/runner-$1.txt" 2>&1 || true
           }
           runner_state before
-          trap 'runner_state after' EXIT
+          adb logcat -v threadtime -s AndroidRuntime:E ActivityManager:E libc:F OpenGLRenderer:E HWUI:E > "$output/errors.log" 2>&1 &
+          logger_pid=$!
+          trap 'kill "$logger_pid" 2>/dev/null || true; runner_state after' EXIT
           adb install -r device-apks/app-debug.apk
           adb install -r device-apks/app-debug-androidTest.apk
           adb shell getprop ro.build.fingerprint > "$output/build-fingerprint.txt"
@@ -414,7 +410,9 @@ jobs:
           cores: 2
           ram-size: 3072M
           disk-size: 8G
-          emulator-options: -no-window -gpu ${{ matrix.api == 36 && 'swiftshader_indirect' || 'swiftshader' }} -no-snapshot -noaudio -no-boot-anim -no-metrics
+          # SwiftShader lost the API 36 emulator before the first glass assertion.
+          # Lavapipe ran both colour fixtures with the same APKs in run 48953978640.
+          emulator-options: -no-window -gpu ${{ matrix.api == 36 && 'lavapipe' || 'swiftshader' }} -no-snapshot -noaudio -no-boot-anim -no-metrics
           disable-animations: false
           script: bash "$RUNNER_TEMP/staged-cleanup-glass-edge.sh" "${{ matrix.api }}" "${{ matrix.theme }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

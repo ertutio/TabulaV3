@@ -33,21 +33,13 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
-        with:
-          distribution: temurin
-          java-version: '17'
-          cache: gradle
+      - uses: ./.github/actions/android-build
       - name: Install build SDK
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
-      - name: Pre-fetch Robolectric android-all jars
-        run: |
-          # 尽力执行：复用有效缓存 → 临时文件下载 → 校验后移入；
-          # 预取失败只告警，不阻断 Gradle（真正的失败判定留给测试）。
-          bash tools/prefetch-robolectric-jar.sh
+      - uses: ./.github/actions/robolectric
 
       - name: Unit regressions, app APK and instrumented APK
-        run: bash ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
+        run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Collect artifacts
         run: |
           mkdir -p device-apks artifacts

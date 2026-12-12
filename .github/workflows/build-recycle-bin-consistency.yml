@@ -25,11 +25,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
-        with:
-          distribution: temurin
-          java-version: '17'
-          cache: gradle
+      - uses: ./.github/actions/android-build
       - name: Install Android SDK packages
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
       - name: Build isolated restore probe
@@ -62,6 +58,8 @@ jobs:
             cat artifacts/restore.txt
             adb logcat -d -s CloudUiFailure AndroidRuntime > artifacts/diagnostics.txt
             grep -Fx 'OK (4 tests)' artifacts/restore.txt
+      - uses: ./.github/actions/robolectric
+        if: ${{ !inputs.restore_only }}
       - name: Run all functional tests and build release
         if: ${{ !inputs.restore_only }}
         run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:testReleaseUnitTest :app:assembleRelease
@@ -72,7 +70,7 @@ jobs:
           "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" > badging.txt
           grep -F "package: name='com.tabula.v3'" badging.txt
           test -s app/build/outputs/mapping/release/mapping.txt
-          test "$(stat -c %s "$APK")" -lt 35000000
+          python3 tools/check-universal-release.py "$APK" badging.txt
           mkdir -p artifacts
           cp "$APK" artifacts/Tabula-PR5-unsigned.apk
           cp badging.txt artifacts/
