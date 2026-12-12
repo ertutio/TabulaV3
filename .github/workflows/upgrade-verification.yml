@@ -3,6 +3,10 @@ name: Verify overlay upgrade recovery
 on:
   workflow_dispatch:
     inputs:
+      from_410:
+        type: boolean
+        default: false
+        description: 'Verify the current V4.1.0 checkpoint, selections, share marks and album settings after install -r'
       measure_selection_writes:
         type: boolean
         default: false
@@ -35,6 +39,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     env:
+      CLEANUP_FROM_410: ${{ inputs.from_410 }}
       COMPARE_CLEANUP_UI: ${{ inputs.compare_cleanup_ui }}
       MEASURE_SELECTION_WRITES: ${{ inputs.measure_selection_writes }}
     steps:
@@ -52,7 +57,7 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Exercise cleanup against V4.0.10 on API 36
+      - name: Exercise cleanup against the selected release on API 36
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: 36

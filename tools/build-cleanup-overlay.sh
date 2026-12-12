@@ -1,7 +1,18 @@
 #!/usr/bin/env bash
 # Build a test-only overlay control and candidate on the same runner / debug certificate.
 set -euo pipefail
+tag=V4.0.10
+code=23
 base=da2822cae666c52cc369645fba20307d472752df
+if [[ "${CLEANUP_FROM_410:-false}" == true ]]; then
+  test "${MEASURE_SELECTION_WRITES:-false}" != true && test "${COMPARE_CLEANUP_UI:-false}" != true || {
+    echo "Use the V4.1.0 flag only for the recovery probe" >&2
+    exit 2
+  }
+  tag=V4.1.0
+  code=24
+  base=3f460ffe1936f667c4bb9c12349450f8a498d736
+fi
 old="$RUNNER_TEMP/cleanup-base"
 probe=app/src/androidTest/java/com/tabula/v3/CleanupOverlayUpgradeTest.kt
 if [[ "${MEASURE_SELECTION_WRITES:-false}" == true ]]; then
@@ -9,7 +20,7 @@ if [[ "${MEASURE_SELECTION_WRITES:-false}" == true ]]; then
 elif [[ "${COMPARE_CLEANUP_UI:-false}" == true ]]; then
   probe=app/src/androidTest/java/com/tabula/v3/CleanupExperienceDeviceTest.kt
 fi
-test "$(git rev-parse 'V4.0.10^{commit}')" = "$base"
+test "$(git rev-parse "$tag^{commit}")" = "$base"
 test -z "$(git status --porcelain)"
 git worktree add --detach "$old" "$base"
 cp "$probe" "$old/$probe"
@@ -23,10 +34,12 @@ for side in old new; do
   (
     cd "$work"
     bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:assembleDebug :app:assembleDebugAndroidTest
-    # The old side differs from the tag only by the added test.
-    git diff --exit-code HEAD
+    # V4.1.0 already tracked the earlier version of the probe. Verify the copied
+    # file too, and disallow any change outside this single androidTest path.
+    git diff --exit-code HEAD -- . ":(exclude)$probe"
     test -z "$(git ls-files --others --exclude-standard -- app/src | grep -Fvx "$probe" || true)"
   )
+  cmp "$probe" "$work/$probe"
   cp "$work/app/build/outputs/apk/debug/app-debug.apk" "device-apks/$side/"
   cp "$work/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk" "device-apks/$side/"
 done
@@ -45,5 +58,6 @@ for side in old new; do
     cmp artifacts/old-app.cert "artifacts/$side-$kind.cert"
   done
 done
-grep -F "versionCode='23'" artifacts/old-app.txt
+grep -F "versionCode='$code'" artifacts/old-app.txt
+grep -F "versionCode='25'" artifacts/new-app.txt
 sha256sum device-apks/*/*.apk | tee artifacts/SHA256SUMS
