@@ -67,14 +67,17 @@ class CleanupShortcutGateDeviceTest {
         await("还没有通过分享产生的待清记录")
         assertTrue(prefs.hasCompletedOnboarding && prefs.hasAcknowledgedDisclaimer)
         click("返回")
-        await("图库")
+        ui.await("empty deck after shortcut", {
+            visible("没有找到照片") && visible("设置") && !visible("还没有通过分享产生的待清记录")
+        })
         ui.shell("input keyevent 3")
         ui.await("launcher", {
             ui.ins.uiAutomation.rootInActiveWindow?.packageName?.toString()?.let { it != pkg } == true
         })
         ui.shell("am start -W -f 0x30000000 -n $pkg/com.tabula.v3.MainActivity")
-        await("图库")
-        check(!visible("还没有通过分享产生的待清记录"))
+        ui.await("empty deck after shortcut", {
+            visible("没有找到照片") && visible("设置") && !visible("还没有通过分享产生的待清记录")
+        })
         ui.saveScreenshot("shortcut-consumed")
     }
 }
