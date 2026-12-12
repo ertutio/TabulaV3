@@ -1,0 +1,12 @@
+1846386a
+DUP-RECHECK case=mixed selected=100 streams=101 bytes=13238272 stop=false
+DUP-RECHECK case=changed selected=100 streams=101 bytes=13238272 stop=true
+DUP-RECHECK case=both selected=101 streams=101 bytes=13238272 stop=true
+DUP-RECHECK case=withdrawn selected=100 streams=100 bytes=13107200 stop=true
+DUP-RECHECK case=none selected=100 streams=100 bytes=13107200 stop=false
+601672f7
+DUP-RECHECK case=mixed selected=100 streams=2 bytes=262144 stop=false
+DUP-RECHECK case=changed selected=100 streams=2 bytes=262144 stop=true
+DUP-RECHECK case=both selected=101 streams=2 bytes=262144 stop=true
+DUP-RECHECK case=withdrawn selected=100 streams=1 bytes=131072 stop=true
+DUP-RECHECK case=none selected=100 streams=0 bytes=0 stop=false
