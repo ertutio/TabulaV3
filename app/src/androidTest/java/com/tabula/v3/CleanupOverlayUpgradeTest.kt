@@ -23,7 +23,10 @@ import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.data.preferences.AppPreferences
 import com.tabula.v3.data.repository.LocalImageRepository
 import com.tabula.v3.data.repository.RecycleBinManager
+import java.io.File
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -77,6 +80,32 @@ class CleanupOverlayUpgradeTest {
     fun isolatedEmulatorOnly() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("cleanupOverlay") == "true")
         check(BuildConfig.DEBUG && context.packageName == "com.tabula.v3.recyclebin.test")
+        check(PartialSelectionUi.shell("getprop ro.kernel.qemu").trim() == "1")
+    }
+
+    // Count only this test's generated identities. Never export OCR text, image bytes or credentials.
+    private suspend fun record(stage: String, state: IntentReviewSessionStore.Saved) {
+        val fixtures = fixtures().mapTo(mutableSetOf(), ::cleanupIdentityKey)
+        val allowed = fixtures.takeIf { it.size == 52 } ?: error("Unexpected overlay fixtures")
+        fun key(value: String): String = value.also { check(it in allowed) }
+        fun keys(values: Collection<String>) = JSONArray(values.map(::key).sorted())
+        val rows = state.checked.map { candidate ->
+            JSONObject().put("id", key(cleanupIdentityKey(candidate.image)))
+                .put("classification", candidate.verdict.recommendation.name)
+        }
+        val reviews = JSONObject()
+        for (provider in listOf(go, direct)) {
+            val counts = state.reviewCounts.getValue(provider)
+            reviews.put(provider, JSONObject()
+                .put("completed", keys(state.completedReviews[provider].orEmpty().keys))
+                .put("unfinished", counts.unfinished))
+        }
+        val result = JSONObject().put("stage", stage).put("checked", JSONArray(rows))
+            .put("selected", keys(state.selections.keys)).put("cursor", key(checkNotNull(state.cursor)))
+            .put("retained", keys(preferences.stagedCleanupRetainedIdentityKeys))
+            .put("recycled", keys(bin.loadRecycleBin().map(::cleanupIdentityKey)))
+            .put("reviews", reviews).put("recognitions", recognitions).put("requests", requests)
+        File(context.filesDir, "overlay-$stage.json").writeText(result.toString())
     }
 
     private suspend fun fixtures() = gallery.getAllImages().filter {
@@ -144,7 +173,7 @@ class CleanupOverlayUpgradeTest {
         check(store.writeReview(source, photos[0], engine, go, completed) { true })
         check(store.writeReview(source, photos[1], engine, go, null) { true })
         check(store.writeReview(source, photos[1], engine, direct, completed) { true })
-        verifySaved(photos)
+        record("seed", verifySaved(photos))
         println("overlay seed checked=48 chosen=3 retained=1 recycled=1 completed=2 pending=1")
     }
 
@@ -180,7 +209,7 @@ class CleanupOverlayUpgradeTest {
 
     @Test
     fun control() = runBlocking {
-        verifySaved(fixtures())
+        record("control", verifySaved(fixtures()))
         println("overlay control checked=48 chosen=3 retained=1 recycled=1 completed=2 pending=1")
     }
 
@@ -188,6 +217,7 @@ class CleanupOverlayUpgradeTest {
     fun resume() = runBlocking {
         val photos = fixtures()
         val saved = verifySaved(photos, upgraded = true)
+        record("upgraded", saved)
         val analyzer = IntentBatchAnalyzer(
             context, recognizer, verdicts, assistant, assistCachePrefix = go, ocrCache = ocr
         )
@@ -199,6 +229,7 @@ class CleanupOverlayUpgradeTest {
         assertEquals(2, resumed.ocrAttemptCount)
         assertEquals(2, recognitions)
         assertEquals(0, requests)
+        store.save(source, resumed.checkedCandidates, saved.selections, saved.cursor, engine)
         suspend fun review(retry: Boolean) = analyzer.analyze(
             photos.take(2), 10, now, allowTextAssist = true, previouslyChecked = saved.checked.take(2),
             retryInterruptedReview = retry, reviewSession = store, reviewSource = source
@@ -209,8 +240,19 @@ class CleanupOverlayUpgradeTest {
         assertEquals(0, review(false).assistRequestCount)
         assertEquals(1, requests)
         assertEquals(2, recognitions)
-        assertEquals(IntentReviewSessionStore.ReviewCounts(2, 0),
-            store.restore(source, photos.take(50), engine, now, go)?.reviewCounts?.get(go))
+        // Read the completed checkpoint through an independent database handle.
+        val reopened = IntentReviewSessionStore(context)
+        try {
+            val final = checkNotNull(reopened.restore(source, photos.take(50), engine, now, go))
+            assertEquals(photos.take(50).map(::cleanupIdentityKey), final.checked.map { cleanupIdentityKey(it.image) })
+            assertEquals(saved.selections.keys, final.selections.keys)
+            assertEquals(saved.cursor, final.cursor)
+            assertEquals(IntentReviewSessionStore.ReviewCounts(2, 0), final.reviewCounts[go])
+            assertEquals(IntentReviewSessionStore.ReviewCounts(1, 0), final.reviewCounts[direct])
+            record("resume", final)
+        } finally {
+            reopened.close()
+        }
         println("overlay resume checked=50 extraOcr=2 automaticRequests=0 explicitRetries=1 repeatedRequests=0")
     }
 }

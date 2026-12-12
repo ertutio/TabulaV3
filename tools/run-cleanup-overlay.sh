@@ -31,6 +31,10 @@ probe() {
   grep -Fx 'OK (1 test)' "$out"
   grep -F "INSTRUMENTATION_STATUS: test=$stage" "$out"
   adb shell am force-stop "$app"
+  adb exec-out run-as "$app" cat "files/overlay-$stage.json" > "device-results/$stage.json"
+  if [[ "$stage" == resume ]]; then
+    adb exec-out run-as "$app" cat files/overlay-upgraded.json > device-results/upgraded.json
+  fi
 }
 install_pair old
 adb shell pm grant "$app" android.permission.READ_MEDIA_IMAGES
@@ -39,3 +43,27 @@ install_pair old
 probe control
 install_pair new
 probe resume
+python3 - <<'PY'
+import json
+from pathlib import Path
+
+def read(stage):
+    row = json.loads(Path(f"device-results/{stage}.json").read_text())
+    assert row.pop("stage") == stage
+    return row
+
+old, control, upgraded, final = map(read, ["seed", "control", "upgraded", "resume"])
+assert old.pop("recognitions") == 48 and control.pop("recognitions") == 0
+assert old == control
+assert upgraded["recognitions"] == upgraded["requests"] == 0
+assert old["reviews"] == upgraded["reviews"]
+changes = [(a, b) for a, b in zip(old["checked"], upgraded["checked"]) if a != b]
+assert len(old["checked"]) == len(upgraded["checked"]) == 48 and len(changes) == 1
+before, after = changes[0]
+assert before["id"] == after["id"] and before["classification"] == "LOWER_PRIORITY" and after["classification"] == "KEEP"
+assert set(old["selected"]) - {before["id"]} == set(upgraded["selected"]) == set(final["selected"])
+assert final["checked"][:48] == upgraded["checked"] and len(final["checked"]) == 50
+for field in ("cursor", "retained", "recycled"):
+    assert old[field] == upgraded[field] == final[field]
+assert final["recognitions"] == 2 and final["requests"] == 1
+PY
