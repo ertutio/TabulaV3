@@ -73,7 +73,17 @@ object RelayReviewRules {
         library: List<ImageFile>,
         recycleBinKeys: Set<String> = emptySet()
     ): List<ReviewRow> {
-        val byIdentity = library.groupBy { it.mediaIdentityKey() }
+        if (marks.isEmpty()) return emptyList()
+        // Index only the photos the user shared. A repeated identity is ambiguous;
+        // a matching display name never makes it safe to pick one of those rows.
+        val requested = marks.filter { it.isConfirmed }.mapNotNullTo(hashSetOf()) { it.identityKey }
+        val byIdentity = mutableMapOf<String, ImageFile?>()
+        if (requested.isNotEmpty()) library.forEach { image ->
+            val key = image.mediaIdentityKey()
+            if (key in requested && key !in recycleBinKeys) {
+                byIdentity[key] = if (key in byIdentity) null else image
+            }
+        }
         return marks
             .filter { it.state != RelayMarkState.REJECTED }
             .sortedWith(
@@ -83,9 +93,7 @@ object RelayReviewRules {
             .distinctBy { it.identityKey ?: "uri|${it.uriString}" }
             .map { mark ->
                 val key = mark.identityKey
-                // 只按完整身份精确匹配；多值（跨卷同 ID）时取第一个但不是"猜"，
-                // 因为身份键本身已经含卷，命中即唯一
-                val image = key?.let { k -> byIdentity[k]?.firstOrNull() }
+                val image = if (mark.isConfirmed) byIdentity[key] else null
                 // 图库里找不到，但身份键命中回收站 → 写成功、标记移除失败
                 val inBin = key != null && key in recycleBinKeys && image == null
                 ReviewRow(

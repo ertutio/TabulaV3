@@ -68,6 +68,15 @@ class RelayBatchReviewTest {
         assertEquals(listOf(pending), store.load())
     }
 
+    @Test fun ambiguousIdentityOrPendingMarkCannotEnterCards() {
+        val mixed = RelayReviewRules.resolveRows(
+            confirmed + pending,
+            photos + photos.first().copy(displayName = "other.jpg")
+        )
+        assertEquals(listOf(photos.last()), RelayReviewRules.confirmedRows(mixed).map { it.image })
+        assertEquals(2, RelayReviewRules.pendingReviewRows(mixed).size)
+    }
+
     @Test fun ineligibleOrRepeatedRowStopsTheWholeRequest() = runBlocking {
         val tx = transaction()
         val invalid = listOf(

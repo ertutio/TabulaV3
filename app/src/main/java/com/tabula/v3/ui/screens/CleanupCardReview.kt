@@ -89,22 +89,23 @@ internal fun CleanupCardReview(
     enabled: Boolean,
     onToggle: (ImageFile) -> Unit,
     onConfirm: () -> Unit,
-    onExit: () -> Unit
+    onExit: () -> Unit,
+    reviewScope: List<*> = images
 ) {
     val dark = LocalIsDarkTheme.current
     val bg = if (dark) Color.Black else Color(0xFFF2F2F7)
     val text = if (dark) Color.White else Color.Black
     val secondary = if (dark) Color(0xFFB6B6BC) else Color(0xFF545459)
-    val session = remember(images) { CleanupCardSession(images) }
-    var reviewing by remember(images) { mutableStateOf(false) }
-    var preview by remember(images) { mutableStateOf<ViewerState?>(null) }
+    val session = remember(reviewScope) { CleanupCardSession(images) }
+    var reviewing by remember(reviewScope) { mutableStateOf(false) }
+    var preview by remember(reviewScope) { mutableStateOf<ViewerState?>(null) }
     var submitted by remember { mutableStateOf(false) }
     val selected = remember(images, selectedKeys, reviewing) {
         if (reviewing) images.filter { cleanupIdentityKey(it) in selectedKeys } else emptyList()
     }
     LaunchedEffect(enabled, submitted, selectedKeys, images) {
         if (images.isEmpty() || (submitted && enabled && selectedKeys.isEmpty())) onExit()
-        if (enabled) submitted = false
+        if (enabled) submitted = false else preview = null
     }
     val active = enabled && !submitted && preview == null
     val back: () -> Unit = {
@@ -192,7 +193,8 @@ internal fun CleanupCardReview(
                 )
             }
             if (image != null) {
-                Text("左右滑动切换，上滑加入待清", color = secondary, fontSize = 13.sp,
+                Text(if (marked) "已加入待清" else "左右滑动切换，上滑加入待清",
+                    color = secondary, fontSize = 13.sp,
                     modifier = Modifier.padding(horizontal = 16.dp))
             }
             Row(

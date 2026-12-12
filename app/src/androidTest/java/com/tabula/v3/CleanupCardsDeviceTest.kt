@@ -159,7 +159,7 @@ class CleanupCardsDeviceTest {
     @Test fun onlyConfirmedSharesCanBeReviewedAndMovedTogether() {
         check(store.merge(marks + pending) is ShareRelayStore.WriteResult.Ok)
         shortcut("share_pending")
-        visible("已定位原图")
+        visible("已定位原图，可移入回收站")
         click("划卡")
         visible("当前候选 ${photos.first().displayName}")
         click("加入待清")

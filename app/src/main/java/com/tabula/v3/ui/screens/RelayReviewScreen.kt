@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -33,6 +34,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,22 +87,27 @@ fun RelayReviewScreen(
     val confirmed = remember(rows) { RelayReviewRules.confirmedRows(rows) }
     var showCards by remember { mutableStateOf(false) }
     if (showCards) {
-        // Invalidate both the selection and the review if a photo or its share mark changes.
         val byImage = remember(confirmed) { confirmed.associateBy { requireNotNull(it.image) } }
-        var selected by remember(confirmed) { mutableStateOf(emptySet<String>()) }
+        // Keep unaffected picks on resume. A later share, even of the same file, needs a new pick.
+        var picks by remember { mutableStateOf(emptySet<RelayReviewRules.ReviewRow>()) }
+        val selected = remember(confirmed, picks) {
+            picks.filterTo(linkedSetOf()) { it == byImage[it.image] }
+        }
+        LaunchedEffect(confirmed) { if (picks.size != selected.size) picks = selected }
         CleanupCardReview(
             title = "分享待清",
             images = remember(confirmed) { byImage.keys.toList() },
-            selectedKeys = selected,
+            selectedKeys = remember(selected) { selected.mapNotNullTo(hashSetOf()) { it.mark.identityKey } },
+            reviewScope = confirmed,
             caption = { cleanupDateLabel(byImage.getValue(it).mark.markedAt, "分享") },
             swipeStyle = swipeStyle,
             adaptiveCards = adaptiveCards,
             enabled = actionsEnabled,
             onToggle = { image ->
-                val key = image.mediaIdentityKey()
-                selected = if (key in selected) selected - key else selected + key
+                val row = byImage.getValue(image)
+                picks = if (row in selected) selected - row else selected + row
             },
-            onConfirm = { onRecycle(confirmed.filter { it.mark.identityKey in selected }) },
+            onConfirm = { onRecycle(confirmed.filter { it in selected }) },
             onExit = { showCards = false }
         )
         return
@@ -111,13 +118,13 @@ fun RelayReviewScreen(
     // 审计 #85：选中候选 → 展示确认界面 → 用户确认后写入（不直接落库）
     var confirmCandidate by remember { mutableStateOf<Pair<RelayReviewRules.ReviewRow, ImageFile>?>(null) }
 
-    Column(Modifier.fillMaxSize().background(bg).statusBarsPadding()) {
+    Column(Modifier.fillMaxSize().background(bg).statusBarsPadding().navigationBarsPadding()) {
         SubPageHeader(
             title = if (pickingFor != null) "选择原图" else "分享待清",
             subtitle = if (pickingFor != null) {
                 "点一张你确认的就是分享的那张"
             } else {
-                "标记不是删除；撤销不会移动照片"
+                "撤销标记会保留原图"
             },
             textColor = text,
             secondaryTextColor = secondary,
