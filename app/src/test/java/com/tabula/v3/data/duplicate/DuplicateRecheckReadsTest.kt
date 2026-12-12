@@ -8,7 +8,7 @@ import java.io.InputStream
 import java.util.function.Supplier
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -84,7 +84,7 @@ class DuplicateRecheckReadsTest {
         val other = batch.last()
         val pair = evidence + (other.mediaIdentityKey() to listOf(copy))
         val verdict = DuplicateReverify.verifyFresh(batch, pair, library, calculator)
-        assertTrue(!verdict.shouldStop)
+        assertFalse(verdict.shouldStop)
         assertEquals(3, opened.size)
         assertEquals(setOf(main.uri, copy.uri, other.uri), opened.toSet())
     }

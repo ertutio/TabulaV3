@@ -947,7 +947,9 @@ private fun TabulaApp(
         // 但本次删除核对的是**用户当时看到的那份证据**。
         evidence: Map<String, List<ImageFile>> = duplicateDetails
     ): Boolean {
-        val libraryKeys = allImages.map { it.mediaIdentityKey() }.toSet()
+        val libraryKeys = if (toDelete.any { !evidence[it.mediaIdentityKey()].isNullOrEmpty() }) {
+            allImages.mapTo(hashSetOf()) { it.mediaIdentityKey() }
+        } else emptySet()
         val calculator = ContentDigestCalculator(
             context.contentResolver, DuplicateDigestReadProbe.Stage.DELETE_RECHECK
         )

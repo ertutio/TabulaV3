@@ -42,10 +42,15 @@ object DuplicateReverify {
         libraryKeys: Set<String>,
         calculator: ContentDigestCalculator
     ): Verdict {
+        // A target without a displayed hint has no content claim to recheck. It may
+        // still be someone else's copy, so verifyAll must see the full delete set.
         val involved = buildSet {
-            addAll(toDelete)
             toDelete.forEach { image ->
-                evidence[image.mediaIdentityKey()]?.let { addAll(it) }
+                val copies = evidence[image.mediaIdentityKey()]
+                if (!copies.isNullOrEmpty()) {
+                    add(image)
+                    addAll(copies)
+                }
             }
         }
         val versions = mutableMapOf<String, DuplicateRules.ContentVersion?>()
