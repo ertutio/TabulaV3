@@ -82,7 +82,9 @@ jobs:
           cores: 2
           ram-size: 3072M
           disk-size: 8G
-          emulator-options: -no-window -gpu swiftshader ${{ matrix.api == 36 && '-feature -Vulkan' || '' }} -no-snapshot -noaudio -no-boot-anim -no-metrics
+          # SwiftShader lost the API 36 emulator before the first glass assertion.
+          # Lavapipe ran both colour fixtures with the same APKs in run 48953978640.
+          emulator-options: -no-window -gpu ${{ matrix.api == 36 && 'lavapipe' || 'swiftshader' }} -no-snapshot -noaudio -no-boot-anim -no-metrics
           disable-animations: true
           script: bash tools/run-archive-sheet-glass.sh
       - name: Require effective frame rows
