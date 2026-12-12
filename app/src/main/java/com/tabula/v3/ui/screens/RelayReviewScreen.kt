@@ -78,8 +78,8 @@ fun RelayReviewScreen(
     val bg = if (isDark) Color.Black else Color(0xFFF2F2F7)
     val card = if (isDark) Color(0xFF1C1C1E) else Color.White
     val text = if (isDark) Color.White else Color.Black
-    val secondary = Color(0xFF8E8E93)
-    val accent = Color(0xFF007AFF)
+    val secondary = cleanupSecondaryColor(isDark)
+    val accent = cleanupActionColor(isDark)
     val imageLoader = androidx.compose.runtime.remember(context) {
         com.tabula.v3.di.CoilSetup.getImageLoader(context)
     }
@@ -134,8 +134,10 @@ fun RelayReviewScreen(
             trailing = if (pickingFor == null) {
                 {
                     if (!showReviewOnly && confirmed.isNotEmpty()) {
-                        TextButton(enabled = actionsEnabled, onClick = { showCards = true }) {
-                            Text("划卡", color = accent)
+                        TextButton(
+                            enabled = actionsEnabled, colors = cleanupTextButtonColors(), onClick = { showCards = true }
+                        ) {
+                            Text("划卡")
                         }
                     }
                     TextButton(onClick = onToggleReviewOnly) {
@@ -225,7 +227,7 @@ fun RelayReviewScreen(
                         .fillMaxWidth()
                         .navigationBarsPadding()
                         .padding(horizontal = 16.dp, vertical = 12.dp)
-                ) { Text("取消选择", color = Color.White) }
+                ) { Text("取消选择") }
             }
         } else {
             // ===== 记录列表 =====
@@ -344,8 +346,7 @@ private fun ConfirmCandidateDialog(
     val isDark = LocalIsDarkTheme.current
     val cardColor = if (isDark) Color(0xFF1C1C1E) else Color.White
     val textColor = if (isDark) Color.White else Color.Black
-    val secondary = Color(0xFF8E8E93)
-    val accent = Color(0xFF007AFF)
+    val secondary = cleanupSecondaryColor(isDark)
     val context = LocalContext.current
     val imageLoader = androidx.compose.runtime.remember(context) {
         com.tabula.v3.di.CoilSetup.getImageLoader(context)
@@ -387,7 +388,7 @@ private fun ConfirmCandidateDialog(
                     } else {
                         "分享来源已无法读取（临时授权已失效），无法核对内容"
                     },
-                    color = Color(0xFFFF9500), fontSize = 11.sp,
+                    color = cleanupCautionColor(isDark), fontSize = 11.sp,
                     modifier = Modifier.padding(top = 2.dp)
                 )
 
@@ -442,7 +443,7 @@ private fun ConfirmCandidateDialog(
             Button(onClick = {
                 HapticFeedback.lightTap(context)
                 onConfirm()
-            }) { Text("确认关联", color = Color.White) }
+            }) { Text("确认关联") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消", color = secondary) }

@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -51,6 +52,22 @@ import com.tabula.v3.ui.theme.LocalIsDarkTheme
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+// The cleanup pages use fixed surfaces. The glass theme's gold primary is a filled
+// button color, not a readable text color on these light backgrounds.
+internal fun cleanupActionColor(dark: Boolean) =
+    if (dark) Color(0xFF70B8FF) else Color(0xFF005BBF)
+
+internal fun cleanupSecondaryColor(dark: Boolean) =
+    if (dark) Color(0xFFB6B6BC) else Color(0xFF545459)
+
+internal fun cleanupCautionColor(dark: Boolean) =
+    if (dark) Color(0xFFFFC078) else Color(0xFF99520D)
+
+@Composable
+internal fun cleanupTextButtonColors() = ButtonDefaults.textButtonColors(
+    contentColor = cleanupActionColor(LocalIsDarkTheme.current)
+)
 
 /** An in-memory edit history for one stable set of candidates. Nothing is moved by a gesture. */
 internal class CleanupCardSession(private val images: List<ImageFile>) {
@@ -95,7 +112,7 @@ internal fun CleanupCardReview(
     val dark = LocalIsDarkTheme.current
     val bg = if (dark) Color.Black else Color(0xFFF2F2F7)
     val text = if (dark) Color.White else Color.Black
-    val secondary = if (dark) Color(0xFFB6B6BC) else Color(0xFF545459)
+    val secondary = cleanupSecondaryColor(dark)
     val session = remember(reviewScope) { CleanupCardSession(images) }
     var reviewing by remember(reviewScope) { mutableStateOf(false) }
     var preview by remember(reviewScope) { mutableStateOf<ViewerState?>(null) }
@@ -128,7 +145,7 @@ internal fun CleanupCardReview(
             onNavigateBack = back,
             trailing = {
                 if (session.canUndo) {
-                    TextButton(enabled = active, onClick = {
+                    TextButton(enabled = active, colors = cleanupTextButtonColors(), onClick = {
                         session.undo(selectedKeys, onToggle)
                         reviewing = false
                     }) { Text("撤销") }
@@ -156,7 +173,7 @@ internal fun CleanupCardReview(
                             Text(image.displayName, color = text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(caption(image), color = secondary, fontSize = 13.sp)
                         }
-                        TextButton(enabled = active, onClick = {
+                        TextButton(enabled = active, colors = cleanupTextButtonColors(), onClick = {
                             session.change(image, true, onToggle)
                             if (selected.size == 1) reviewing = false
                         }) { Text("取消选择") }
@@ -202,7 +219,7 @@ internal fun CleanupCardReview(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                TextButton(enabled = active, onClick = {
+                TextButton(enabled = active, colors = cleanupTextButtonColors(), onClick = {
                     when {
                         image == null -> session.navigate(0)
                         marked -> session.change(image, true, onToggle)

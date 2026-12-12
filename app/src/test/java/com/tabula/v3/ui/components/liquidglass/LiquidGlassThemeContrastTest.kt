@@ -4,6 +4,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.dp
 import com.tabula.v3.ui.components.compactActionGlassConfig
+import com.tabula.v3.ui.screens.cleanupActionColor
+import com.tabula.v3.ui.screens.cleanupCautionColor
+import com.tabula.v3.ui.screens.cleanupSecondaryColor
 import com.tabula.v3.ui.theme.liquidGlassColorScheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -35,6 +38,25 @@ class LiquidGlassThemeContrastTest {
         }
         assertTrue(light.borderColor.luminance() < dark.borderColor.luminance())
         assertTrue(light.edgeGlowIntensity < dark.edgeGlowIntensity)
+    }
+
+    @Test
+    fun cleanupLabelsStayReadableWithGlassOnOrOff() {
+        for (dark in listOf(false, true)) {
+            val colors = liquidGlassColorScheme(dark)
+            val backgrounds = listOf(
+                if (dark) Color.Black else Color(0xFFF2F2F7),
+                if (dark) Color(0xFF1C1C1E) else Color.White,
+                colors.surface
+            )
+            for (background in backgrounds) {
+                assertContrast(cleanupActionColor(dark), background)
+                assertContrast(cleanupCautionColor(dark), background)
+                assertContrast(cleanupSecondaryColor(dark), background)
+            }
+            assertContrast(if (dark) Color.Black else Color.White, cleanupActionColor(dark))
+            assertContrast(colors.onPrimary, colors.primary)
+        }
     }
 
     private fun assertReadableSettings(darkTheme: Boolean) {

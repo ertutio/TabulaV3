@@ -14,6 +14,7 @@ import com.tabula.v3.data.cleanup.cleanupIdentityKey
 import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.data.preferences.AppPreferences
 import com.tabula.v3.data.preferences.SwipeStyle
+import com.tabula.v3.data.preferences.ThemeMode
 import com.tabula.v3.data.relay.RelayMark
 import com.tabula.v3.data.relay.RelayMarkState
 import com.tabula.v3.data.relay.ShareRelayStore
@@ -35,6 +36,8 @@ class CleanupCardsDeviceTest {
     private val ui = PartialSelectionUi
     private val ctx = ui.ctx
     private val prefs = AppPreferences(ctx)
+    private val initialGlass = prefs.liquidGlassLabEnabled
+    private val initialTheme = prefs.themeMode
     private val bin = RecycleBinManager.getInstance(ctx)
     private val store = ShareRelayStore.getInstance(ctx)
     private val uris = mutableListOf<Uri>()
@@ -73,6 +76,8 @@ class CleanupCardsDeviceTest {
 
     @After fun restore() {
         if (uris.isEmpty()) return
+        prefs.liquidGlassLabEnabled = initialGlass
+        prefs.themeMode = initialTheme
         val activity = runCatching { main() }.getOrNull()
         ui.ins.runOnMainSync { activity?.finishAndRemoveTask() }
         ui.ins.waitForIdleSync()
@@ -124,6 +129,8 @@ class CleanupCardsDeviceTest {
     }
 
     @Test fun chronologicalSwipeUndoAndExplicitMove() {
+        prefs.themeMode = ThemeMode.LIGHT
+        prefs.liquidGlassLabEnabled = true
         shortcut("staged_cleanup")
         visible("2 张 · 全选这天")
         click("划卡")
@@ -157,11 +164,14 @@ class CleanupCardsDeviceTest {
     }
 
     @Test fun onlyConfirmedSharesCanBeReviewedAndMovedTogether() {
+        prefs.themeMode = ThemeMode.DARK
+        prefs.liquidGlassLabEnabled = true
         check(store.merge(marks + pending) is ShareRelayStore.WriteResult.Ok)
         shortcut("share_pending")
         visible("已定位原图，可移入回收站")
         click("划卡")
         visible("当前候选 ${photos.first().displayName}")
+        ui.saveScreenshot("relay-card-dark")
         click("加入待清")
         visible("当前候选 ${photos.last().displayName}")
         click("加入待清")
