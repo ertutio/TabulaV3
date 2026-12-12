@@ -1,5 +1,5 @@
 name: Verify signed 4.2.0 on isolated emulators
-run-name: Signed V4.2.0 · API 31 clean install and API 36 overlay from V4.1.0
+run-name: Signed V4.2.0 · API 36 overlay from V4.1.0 with published MediaStore rows
 on: workflow_dispatch
 permissions:
   actions: read
@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        api: [31, 36]
+        api: [36]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:

@@ -67,6 +67,38 @@ def do_install(path,code,version,overlay=False):
     assert 'Success' in result,result
     print('upgrade' if overlay else 'clean install',version,result,flush=True)
     return app_version(code,version)
+def read_sources(label):
+    cols='_id:_display_name:relative_path:volume_name:width:height:_size:is_pending:is_trashed:mime_type:date_added:owner_package_name'
+    rows=shell('content','query','--uri','content://media/external/images/media','--projection',cols)
+    if label:
+        print(label,rows,flush=True)
+        (e/(label+'.txt')).write_text(rows)
+    return [line for line in rows.splitlines() if line.startswith('Row:') and 'Tabula420-' in line]
+def grants(label):
+    app=shell('dumpsys','package',pkg,limit=42)
+    current=[l.strip() for l in app.splitlines() if 'READ_MEDIA_' in l or 'READ_EXTERNAL_STORAGE' in l]
+    print('PERMISSIONS',label,current,flush=True)
+    if api=='36':
+        ops=shell('cmd','appops','get',pkg,'READ_MEDIA_IMAGES')
+        print('appops',label,ops,flush=True)
+        assert any('READ_MEDIA_IMAGES: granted=true' in x for x in current),current
+def confirm_index(labels,base):
+    rows=read_sources('index-before-request')
+    for name in labels:
+        result=shell('content','call','--uri','content://media/','--method','scan_file','--arg',base+'/'+name)
+        print('scanner',name,result,flush=True)
+    for i in range(26):
+        rows=read_sources('index-after-scan' if i==0 else '')
+        if len(rows)==2 and all(any(name in r for r in rows) for name in labels) and all(
+            all(k in r for k in ['relative_path=Pictures/Screenshots/','is_pending=0','is_trashed=0',
+                                 'width=480','height=800','volume_name=external_primary','mime_type=image/png'])
+            and re.search(r'_size=[1-9]\d+',r) for r in rows):
+            read_sources('index-final')
+            print('2/2 synthetic screenshots indexed and visible in published MediaStore rows',flush=True)
+            return
+        time.sleep(.5)
+    read_sources('index-error')
+    raise AssertionError("MediaStore fixtures never published")
 def fixtures():
     # Two original, temporary screenshots. No private app files or preference injection.
     import struct,zlib
@@ -81,14 +113,9 @@ def fixtures():
         src=Path(name)
         src.write_bytes(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',480,800,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(data))+chunk(b'IEND',b''))
         adb("push",name,base+'/'+name)
-        shell('am','broadcast','-a','android.intent.action.MEDIA_SCANNER_SCAN_FILE','-d','file://'+base+'/'+name)
-    for _ in range(42):
-        images=shell('content','query','--uri','content://media/external/images/media','--projection','_id:_display_name')
-        if all(name in images for name in labels):
-            print('2/2 synthetic screenshots indexed',flush=True)
-            return
-        time.sleep(1)
-    raise AssertionError("MediaStore")
+        print('broadcast',shell('am','broadcast','-a','android.intent.action.MEDIA_SCANNER_SCAN_FILE','-d','file://'+base+'/'+name),flush=True)
+    confirm_index(labels,base)
+    grants('before shortcut')
 try:
     assert shell('getprop','ro.kernel.qemu')=='1'
     api=shell('getprop','ro.build.version.sdk')
@@ -124,8 +151,10 @@ try:
     click(ack[1])
     if before:
         getui('home410',['没有找到照片'])
+        grants('old')
         shell('am','force-stop',pkg)
         new_uid=do_install('candidate/app.apk',25,'4.2.0',overlay=True)
+        grants('upgraded')
         assert new_uid==old_uid
         print('SAME_UID',old_uid,new_uid,flush=True)
         access('SHARE_PENDING')
@@ -140,6 +169,8 @@ try:
     access('STAGED_CLEANUP')
     getui('source-picker',['首页优先显示建议','选择要清理的来源'],['分享待清'])
     if before:
+        grants('source list')
+        read_sources('while-running')
         click(getui('source-ready',['查看 1 个来源的旧图']))
         click(getui('grid',['划卡']))
         getui('card',['待清单 · 0 张'])
@@ -159,6 +190,11 @@ try:
     assert b'Process: com.tabula.v3,' not in out
     print('SIGNED_RELEASE_SMOKE_PASSED',api,flush=True)
 except BaseException:
+    try:
+        logs=adb('logcat','-d','-t','1800').decode('utf-8','replace').splitlines()
+        (e/'context.txt').write_text('\n'.join(l for l in logs if any(s in l for s in ('MediaProvider','ExternalStorage','Tabula','com.tabula.v3','MediaStore','Permission Denial'))))
+        read_sources('failure')
+    except Exception:pass
     try:screenshot('last')
     except Exception:pass
     raise
