@@ -4,117 +4,54 @@ permissions:
   contents: read
   actions: read
 jobs:
-  glass-edge:
+  paired-rows:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        api: [36]
-        theme: [light]
-        gpu: [swangle, host, lavapipe]
-    env:
-      DISPLAY: ':99'
-      LIBGL_ALWAYS_SOFTWARE: '1'
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: StagedCleanup-device-apks
           github-token: ${{ github.token }}
-          run-id: 48952813449
-          path: device-apks/
-      - name: Start a display for software OpenGL
+          run-id: 48951621006
+          path: before/
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: StagedCleanup-device-apks
+          github-token: ${{ github.token }}
+          run-id: 48957086010
+          path: after/
+      - name: Require the original application and test APKs
         run: |
-          Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp > "$RUNNER_TEMP/display.log" 2>&1 &
-          sha256sum device-apks/*.apk
+          sha256sum -c - <<'EOF'
+          e467b5bfbb77cf08b8ac4eb162e2cdbf24209b7cf14eeceb5aaebdbeed39a07a  before/app-debug-androidTest.apk
+          4506529a3920a8887255033a521e3e658ac1ea539290ad2c846ec1cf85f20956  before/app-debug.apk
+          d4a000a214daec3c55f2d3d411c25266acbebaa5c0e4691bf34597bc84ff2b7d  after/app-debug-androidTest.apk
+          2d18808c1059f998d911ab6dbd44874b8c4c3d0d0e330d4e95421470ba053b45  after/app-debug.apk
+          EOF
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Prepare the paired evidence protocol
-        run: |
-          cat > "$RUNNER_TEMP/staged-cleanup-glass-edge.sh" <<'BASH'
-          set -euo pipefail
-          api="$1"
-          theme="$2"
-          app=com.tabula.v3.recyclebin.test
-          test_runner="$app.test/androidx.test.runner.AndroidJUnitRunner"
-          output=device-glass-edge
-          mkdir -p "$output"
-          runner_state() {
-            {
-              date -u
-              timeout 5s adb devices -l
-              ps -eo pid,stat,rss,comm | awk 'NR == 1 || $4 ~ /adb|qemu|emulator/'
-              cat /sys/fs/cgroup/memory.events
-              cat /proc/pressure/memory
-            } > "$output/runner-$1.txt" 2>&1 || true
-          }
-          runner_state before
-          adb logcat -v threadtime -s AndroidRuntime:E ActivityManager:E libc:F OpenGLRenderer:E HWUI:E > "$output/errors.log" 2>&1 &
-          logger_pid=$!
-          trap 'kill "$logger_pid" 2>/dev/null || true; runner_state after' EXIT
-          adb install -r device-apks/app-debug.apk
-          adb install -r device-apks/app-debug-androidTest.apk
-          adb shell getprop ro.build.fingerprint > "$output/build-fingerprint.txt"
-          adb shell wm size > "$output/display.txt"
-          adb shell wm density >> "$output/display.txt"
-          sha256sum device-apks/*.apk > "$output/apk-sha256.txt"
-          printf '%s\n' "424d9c1bd9ab0397edf6fa232927b1c2cdedb26e" > "$output/commit.txt"
-          fixtures=(A)
-          if [[ "$api" -ge 35 ]]; then fixtures+=(B); fi
-          for fixture in "${fixtures[@]}"; do
-            adb shell pm clear "$app"
-            result=0
-            timeout 360s adb shell am instrument -w -r \
-              -e class com.tabula.v3.StagedCleanupGlassEdgeDeviceTest \
-              -e stagedTheme "$theme" -e stagedFixture "$fixture" \
-              "$test_runner" > "$output/$fixture-instrumentation.txt" 2>&1 || result=$?
-            adb pull "/sdcard/Android/data/$app/files/staged-cleanup-glass/." "$output/" || true
-            cat "$output/$fixture-instrumentation.txt"
-            test "$result" -eq 0
-            grep -Fx 'OK (1 test)' "$output/$fixture-instrumentation.txt"
-            test -s "$output/$theme-$fixture-on.png"
-            test -s "$output/$theme-$fixture-off.png"
-            test -s "$output/$theme-$fixture-on-framestats.txt"
-            test -s "$output/$theme-$fixture-off-framestats.txt"
-          done
-          if [[ "$api" -ge 35 ]]; then
-            python3 - "$output" "$theme" <<'PY'
-          import pathlib, re, sys
-          root, theme = pathlib.Path(sys.argv[1]), sys.argv[2]
-          for fixture, direction in (("A", 1), ("B", -1)):
-              audit = (root / f"{theme}-{fixture}-audit.txt").read_text()
-              red, blue = map(int, re.search(r"rgb_mean_red=(\d+) rgb_mean_blue=(\d+)", audit).groups())
-              assert (red - blue) * direction >= 30, (fixture, red, blue)
-              print(f"fixture {fixture}: sampled band mean red={red} blue={blue}")
-          PY
-          fi
-          BASH
-      - name: Verify the real staged cleanup entry and collect paired evidence
+      - name: Run eight paired checks on the same AVD
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
-          api-level: ${{ matrix.api }}
-          emulator-build: ${{ matrix.api == 36 && '16740729' || '' }}
+          api-level: 36
           target: google_apis
           arch: x86_64
           profile: pixel_6
           cores: 2
           ram-size: 3072M
           disk-size: 8G
-          emulator-options: -no-window -gpu ${{ matrix.gpu }} -no-snapshot -noaudio -no-boot-anim -no-metrics
-          disable-animations: false
-          script: bash "$RUNNER_TEMP/staged-cleanup-glass-edge.sh" "${{ matrix.api }}" "${{ matrix.theme }}"
-      - name: Capture relevant kernel and renderer failures
-        if: always()
-        run: |
-          mkdir -p device-glass-edge
-          (sudo dmesg | grep -Ei 'qemu|emulator|segfault|out of memory|oom-kill') > device-glass-edge/kernel.txt || true
-          cat device-glass-edge/kernel.txt
+          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
+          disable-animations: true
+          script: bash tools/paired-rows.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: Renderer-${{ matrix.gpu }}-API-${{ matrix.api }}-${{ matrix.theme }}-${{ github.sha }}
-          path: device-glass-edge/
-          if-no-files-found: warn
+          name: row-comparison-37d9f6f2-f38155c5
+          path: paired-rows/
+          if-no-files-found: error
