@@ -193,6 +193,9 @@ class CleanupCardsDeviceTest {
         click("加入待清")
         visible("待清单 · 1 张")
         ui.shell("input keyevent 3")
+        ui.await("launcher", {
+            ui.ins.uiAutomation.rootInActiveWindow?.packageName?.toString()?.let { it != ctx.packageName } == true
+        })
         shortcut("share_pending")
         visible("指定原图")
         assertSame(existing, main())

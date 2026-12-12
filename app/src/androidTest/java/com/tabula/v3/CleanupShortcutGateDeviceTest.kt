@@ -40,10 +40,11 @@ class CleanupShortcutGateDeviceTest {
         ui.shell("am start -W -f 0x10008000 -a com.tabula.v3.action.SHARE_PENDING -n $pkg/com.tabula.v3.CleanupShortcutActivity")
         await("授权访问照片")
         check(!visible("分享待清"))
-        ui.shell("input keyevent 3")
-        ui.shell("pm grant $pkg $permission")
-        ui.shell("am start -W -f 0x30000000 -n $pkg/com.tabula.v3.MainActivity")
+        click("授权访问照片")
+        ui.tapAny(listOf("Allow all", "Allow full access", "全部允许", "允许全部"), "allow synthetic photos")
         await("欢迎使用 Tabula")
+        assertEquals(PackageManager.PERMISSION_GRANTED, ctx.checkSelfPermission(permission))
+        ui.saveScreenshot("shortcut-onboarding")
         check(!visible("分享待清"))
         val bounds = ctx.resources.displayMetrics
         val w = bounds.widthPixels
@@ -68,6 +69,9 @@ class CleanupShortcutGateDeviceTest {
         click("返回")
         await("图库")
         ui.shell("input keyevent 3")
+        ui.await("launcher", {
+            ui.ins.uiAutomation.rootInActiveWindow?.packageName?.toString()?.let { it != pkg } == true
+        })
         ui.shell("am start -W -f 0x30000000 -n $pkg/com.tabula.v3.MainActivity")
         await("图库")
         check(!visible("还没有通过分享产生的待清记录"))
