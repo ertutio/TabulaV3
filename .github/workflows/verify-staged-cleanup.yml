@@ -1,88 +1,78 @@
-name: Verify staged cleanup on emulator
+name: Verify signed 4.2.0 on isolated emulators
+run-name: Signed V4.2.0 · API 31 clean install and API 36 overlay from V4.1.0
 on: workflow_dispatch
 permissions:
+  actions: read
   contents: read
 jobs:
-  cleanup:
+  smoke:
+    if: github.repository == 'ertutio/TabulaV3' && github.ref == 'refs/heads/ci/4.2-emulator-renderer-check'
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
-    env:
-      CLEANUP_FROM_410: 'true'
-      COMPARE_CLEANUP_UI: 'false'
-      MEASURE_SELECTION_WRITES: 'false'
+    timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [31, 36]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-          fetch-depth: 0
-          ref: f1362e1a1e3d53d20ddbb881554141886d892c3e
-      - uses: ./.github/actions/android-build
-      - name: Install build SDK
-        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
-      - name: Build both signed debug pairs and verify identities
-        run: bash tools/build-cleanup-overlay.sh
-      - name: Match V3 and V2 preview signing schemes with one disposable fixture certificate
+          sparse-checkout-cone-mode: false
+          sparse-checkout: tools/verified-release-smoke.py
+      - name: Retrieve the exact signed application artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 48965328611
+          name: signed-stable
+          path: candidate
+      - name: Retrieve the previous stable as shipped
+        if: matrix.api == 36
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 48937244813
+          name: signed-stable
+          path: old
+      - name: Compare both files with the audited SHA-256 before installing
+        env:
+          VERSION: ${{ matrix.api }}
         run: |
           set -euo pipefail
-          # Match only the preview signature schemes. Use an ephemeral non-production key in this isolated job.
-          apktool="$ANDROID_HOME/build-tools/35.0.0/apksigner"
-          key="$RUNNER_TEMP/overlay-fixture.p12"
-          export OVERLAY_KEY_PASS
-          OVERLAY_KEY_PASS=$(openssl rand -hex 28)
-          keytool -genkeypair -keystore "$key" -alias fixture -storepass:env OVERLAY_KEY_PASS \
-            -storetype PKCS12 -keyalg RSA -keysize 2048 -validity 3 -dname "CN=Ephemeral AVD test"
-          for side in old new; do
-            v2=false
-            v3=true
-            if [[ "$side" == new ]]; then v2=true; v3=false; fi
-            for kind in app test; do
-              apk=device-apks/$side/app-debug.apk
-              if [[ "$kind" == test ]]; then apk=device-apks/$side/app-debug-androidTest.apk; fi
-              dst="$RUNNER_TEMP/$side-$kind.apk"
-              "$apktool" sign --ks "$key" --ks-key-alias fixture --ks-pass env:OVERLAY_KEY_PASS \
-                --v1-signing-enabled false --v2-signing-enabled "$v2" --v3-signing-enabled "$v3" \
-                --v4-signing-enabled false --out "$dst" "$apk"
-              python3 - "$apk" "$dst" <<'PY'
-          import hashlib,sys,zipfile
-          def digest(src):
-              with zipfile.ZipFile(src) as z:
-                  assert z.testzip() is None
-                  return {k:hashlib.sha256(z.read(k)).hexdigest() for k in z.namelist()}
-          assert digest(sys.argv[1])==digest(sys.argv[2])
-          PY
-              cp "$dst" "$apk"
-              out="artifacts/$side-$kind-scheme.txt"
-              "$apktool" verify --verbose --print-certs "$apk" > "$out"
-              grep -F "Verified using v2 scheme (APK Signature Scheme v2): $v2" "$out"
-              grep -F "Verified using v3 scheme (APK Signature Scheme v3): $v3" "$out"
-              grep -F 'Signer #1 certificate SHA-256 digest:' "$out" > "artifacts/$side-$kind.cert"
-              cmp artifacts/old-app.cert "artifacts/$side-$kind.cert"
-            done
-          done
-          sha256sum device-apks/*/*.apk | tee artifacts/SHA256SUMS
+          mkdir release-results
+          (cd candidate && sha256sum --strict -c SHA256SUMS.txt)
+          grep -Fx 'Source: 5c71dc2b0b8e0ca43b02cac3e3f33b444ede0cbd' candidate/BUILD.txt
+          grep -Fx 'Run: 48965328611' candidate/BUILD.txt
+          cp candidate/BUILD.txt release-results/BUILD.txt
+          mv candidate/TabulaV3-4.2.0-code25-signed.apk candidate/app.apk
+          echo '0f5148a9ef26f380d2eba7dfb15507eb34758b6cc0f45f21ce750e3a1923c04f  candidate/app.apk' | tee release-results/install.sha256
+          if [[ "$VERSION" == 36 ]]; then
+            grep -Fx 'Source: 3f460ffe1936f667c4bb9c12349450f8a498d736' old/BUILD.txt
+            mv old/TabulaV3-4.1.0-code24-signed.apk old/app.apk
+            echo '296ead6bb9a661ef07b0d88010e9fc8f21cebe1683493965142a23b99ec68278  old/app.apk' >> release-results/install.sha256
+          fi
+          sha256sum --strict -c release-results/install.sha256
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Exercise cleanup against the selected release on API 36
+      - name: Launch the signed app and inspect both destinations
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
-          api-level: 36
+          api-level: ${{ matrix.api }}
           target: google_apis
           arch: x86_64
           profile: pixel_6
           cores: 2
           ram-size: 3072M
           disk-size: 8G
-          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
+          emulator-options: -no-window -gpu ${{ matrix.api == 36 && 'lavapipe' || 'swiftshader' }} -no-snapshot -noaudio -no-boot-anim -no-metrics
           disable-animations: true
-          script: bash tools/run-cleanup-overlay.sh
+          script: bash -o pipefail -c 'timeout -k 6s 680s python3 tools/verified-release-smoke.py 2>&1 | tee release-results/steps.txt'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: cleanup-upgrade-v3-v2-API36
-          path: |
-            artifacts/
-            device-results/
+          name: smoke-v420-signed-api${{ matrix.api }}
+          path: release-results/
           if-no-files-found: error
