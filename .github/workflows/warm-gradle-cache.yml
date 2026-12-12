@@ -20,6 +20,11 @@ on:
       - 'tools/run-ci-gradle.sh'
       - 'tools/tests/test_run_ci_gradle.sh'
   workflow_dispatch:
+    inputs:
+      offline_only:
+        description: 'Check a restored cache without resolving anything from Maven'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -46,7 +51,15 @@ jobs:
       - name: Install Android SDK packages
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
       - name: Populate Gradle dependency cache
+        if: inputs.offline_only != true
         run: |
           bash tools/run-ci-gradle.sh --no-daemon --stacktrace \
             :app:assembleDebug :app:assembleRelease :app:assembleDebugAndroidTest \
-            :app:compileDebugUnitTestKotlin :app:compileReleaseUnitTestKotlin
+            :app:testDebugUnitTest --tests '*RecentAlbumRulesTest' \
+            :app:testReleaseUnitTest --tests '*RecentAlbumRulesTest'
+      - name: Check restored Debug, Android test and Release classpaths offline
+        run: |
+          bash tools/run-ci-gradle.sh --offline --no-daemon --stacktrace \
+            :app:assembleDebugAndroidTest :app:assembleDebug :app:assembleRelease \
+            :app:testDebugUnitTest --tests '*RecentAlbumRulesTest' \
+            :app:testReleaseUnitTest --tests '*RecentAlbumRulesTest'
