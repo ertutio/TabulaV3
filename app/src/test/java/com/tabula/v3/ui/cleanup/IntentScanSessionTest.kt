@@ -183,6 +183,28 @@ class IntentScanSessionTest {
     }
 
     @Test
+    fun pauseImmediatelyAfterEarlyPublicationKeepsUnusedBudgetAndCounts() = runBlocking {
+        assertTrue(db.activate(source))
+        assertTrue(db.save(source, checks, emptyMap(), null, engine))
+        val session = open()
+        session.intentScan = checkNotNull(session.intentScan).copy(
+            firstSegmentOcrRemaining = 16, ocrAttempts = 8, cacheHits = 1, elapsedMillis = 280
+        )
+        session.review.pause(fromHome = false)
+        runtime.persistence.exclusive { Unit }
+        val paused = checkNotNull(session.intentScan)
+        assertEquals(16, paused.firstSegmentOcrRemaining)
+        assertEquals(8, paused.ocrAttempts)
+        assertEquals(1, paused.cacheHits)
+        assertEquals(280L, paused.elapsedMillis)
+        // A changed set does not carry a stale first-segment budget into a new scope.
+        session.beforeMediaRefresh()
+        available = original.dropLast(1)
+        session.afterMediaRefresh(7) { error("Must stay in the same session") }
+        assertNull(session.intentScan?.firstSegmentOcrRemaining)
+    }
+
+    @Test
     fun losingSeveralSelectionsShowsOneCountInsteadOfAListOfRevokedNames() = runBlocking {
         assertTrue(db.activate(source))
         assertTrue(db.save(source, checks, original.associateBy(::cleanupIdentityKey), null, engine))

@@ -1760,6 +1760,7 @@ private fun TabulaApp(
                         if (isOnDeck && isBurst) append("选片：")
                         append("已移入回收站 ${undo.records.size} 张")
                         if (undo.report.isNotEmpty()) append("\n${undo.report}")
+                        else if (undo.source == AppScreen.INTENT_BATCH) append("，稍后可恢复")
                     },
                     undoText = if (isOnDeck) "撤销整批" else "撤销",
                     onUndo = {

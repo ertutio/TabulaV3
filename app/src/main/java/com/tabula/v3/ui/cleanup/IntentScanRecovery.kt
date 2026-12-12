@@ -69,6 +69,17 @@ internal fun IntentScanSession.restoreLocalIntentBatch(
         val key = cleanupIdentityKey(it)
         key in checkedKeys || key in deferredKeys
     }
+    // Resuming immediately after an early publication must spend the remaining part of the
+    // segment, not a second full budget. A different checkpoint starts its own accounting.
+    val sameCheckpoint = priorLocalScan?.takeIf {
+        !it.usedTextAssist && it.images.size == fresh.size && it.checked.size == checked.size &&
+            it.checked.indices.all { index ->
+                val previous = it.checked[index].image
+                val current = checked[index].image
+                cleanupIdentityKey(previous) == cleanupIdentityKey(current) &&
+                    IntentSelectionSnapshot(previous).matches(current)
+            }
+    }
     localIntentChecks.clear()
     checked.associateByTo(localIntentChecks, ::intentIdentityOf)
     intentScan = IntentScan(
@@ -81,6 +92,10 @@ internal fun IntentScanSession.restoreLocalIntentBatch(
         checked = visibleChecks,
         deferredImageKeys = deferredKeys,
         scanWithoutPrefilter = priorLocalScan?.scanWithoutPrefilter == true,
+        ocrAttempts = sameCheckpoint?.ocrAttempts ?: 0,
+        cacheHits = sameCheckpoint?.cacheHits ?: 0,
+        elapsedMillis = sameCheckpoint?.elapsedMillis ?: 0L,
+        firstSegmentOcrRemaining = sameCheckpoint?.firstSegmentOcrRemaining,
         pendingSelections = selections.filterKeys { it !in checkedKeys }
     )
     intentBatch = IntentBatchBuilder.assembleCandidates(visibleChecks, MAX_INTENT_BATCH)
