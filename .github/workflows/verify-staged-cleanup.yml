@@ -2,71 +2,57 @@ name: Verify staged cleanup on emulator
 on: workflow_dispatch
 permissions:
   contents: read
+  actions: read
 jobs:
-  release-ui:
-    timeout-minutes: 32
+  focused:
+    strategy:
+      fail-fast: false
+      matrix:
+        gpu: [swiftshader]
     runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CLEANUP_SUITE: cards
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 0b854c8041c353d67b947e728c84eb12d5ed0bf1
           persist-credentials: false
-      - uses: ./.github/actions/android-build
-      - name: Prepare isolated preview from the unmodified 0b854c80 archive
-        run: |
-          set -euo pipefail
-          test -z "${TABULA_KEYSTORE_FILE:-}"
-          mkdir release-results
-          git rev-parse HEAD | tee release-results/commit.txt
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"
-          python3 - <<'PY'
-          from pathlib import Path
-          def patch(file,old,new,count=1):
-           p=Path('app')/file
-           body=p.read_bytes()
-           assert body.count(old.encode())==count,(p,old)
-           p.write_bytes(body.replace(old.encode(),new.encode()))
-          patch("build.gradle.kts",'applicationId = "com.tabula.v3"','applicationId = "com.tabula.v3.preview"')
-          patch("build.gradle.kts",'versionName = "4.2.0"','versionName = "4.2.0-preview.3"')
-          patch("build.gradle.kts",'isMinifyEnabled = true','check(releaseKeystore.isNullOrBlank())\n            signingConfig = signingConfigs.getByName("debug")\n            isMinifyEnabled = true')
-          patch("src/main/res/values/strings.xml",'>Tabula<','>清图预览 4.2<')
-          patch("src/main/res/values/strings.xml",'>Tabula 照片整理<','>清图预览 4.2 照片整理<')
-          patch("src/main/res/xml/shortcuts.xml",'android:targetPackage="com.tabula.v3"','android:targetPackage="com.tabula.v3.preview"',3)
-          PY
-          git diff --stat > release-results/packaging.txt
-      - name: Minify with R8, sign only with the ephemeral runner test certificate
-        run: |
-          set -euo pipefail
-          bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:assembleRelease
-          test -s app/build/outputs/mapping/release/mapping.txt
-          apk=app/build/outputs/apk/release/app-release.apk
-          sha256sum "$apk" | tee release-results/apk.txt
-          export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
-          apksigner verify --verbose --print-certs "$apk" > release-results/cert.txt
-          grep -F 'CN=Android Debug' release-results/cert.txt
-          aapt dump badging "$apk" > release-results/manifest.txt
-          grep -F "package: name='com.tabula.v3.preview' versionCode='25' versionName='4.2.0-preview.3'" release-results/manifest.txt
-          grep -F "application-label:'清图预览 4.2'" release-results/manifest.txt
-          if grep -F 'application-debuggable' release-results/manifest.txt; then exit 1; fi
-          python3 - "$apk" <<'PY'
-          import hashlib,sys,zipfile
-          with zipfile.ZipFile(sys.argv[1]) as z,open('release-results/contents.sha256','w') as out:
-              assert z.testzip() is None
-              for name in sorted(z.namelist()):
-                  print(hashlib.sha256(z.read(name)).hexdigest(),name,file=out,sep='  ')
-          PY
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+          ref: f1362e1a1e3d53d20ddbb881554141886d892c3e
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          persist-credentials: false
-          path: smoke
-          sparse-checkout-cone-mode: false
-          sparse-checkout: tools/preview-smoke.py
+          run-id: 48958341334
+          github-token: ${{ github.token }}
+          name: StagedCleanup-device-apks
+          path: device-apks/
+      - name: Pin the exact app and instrumentation from the original run
+        run: |
+          mkdir -p device-results
+          git rev-parse HEAD > device-results/probe.txt
+          echo '0b854c8041c353d67b947e728c84eb12d5ed0bf1' > device-results/source.txt
+          printf '%s\n' '${{ matrix.gpu }}' >> device-results/source.txt
+          echo '01ed0c05b20a6a9f4fe3a3c694e7e6c869949788d92a276729a37cdefbd6d077  device-apks/app-debug-androidTest.apk' | sha256sum -c -
+          echo 'e588106cc90792d2a35e178307e445e0ea26b36459189f75f1054c37bae3f7ad  device-apks/app-debug.apk' | sha256sum -c -
+          cat > tools/record-cards.sh <<'SCRIPT'
+          set -euo pipefail
+          (
+              for n in {1..70}; do
+                  date -u
+                  ps -eo pid,stat,rss,comm | awk 'NR==1 || $4 ~ /adb|qemu|emulator/'
+                  timeout -k 2s 5s adb devices -l || true
+                  cat /sys/fs/cgroup/memory.events || true
+                  sleep 10
+              done
+          ) > device-results/host-samples.txt 2>&1 &
+          sample_pid=$!
+          trap 'kill "$sample_pid" || true' EXIT
+          bash -x tools/run-cleanup-checks.sh
+          SCRIPT
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Verify new install and both shortcuts through production UI
+      - name: Run focused cleanup checks
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: 36
@@ -76,12 +62,13 @@ jobs:
           cores: 2
           ram-size: 3072M
           disk-size: 8G
-          emulator-options: -no-window -gpu lavapipe -no-snapshot -noaudio -no-boot-anim -no-metrics
+          emulator-options: -no-window -gpu ${{ matrix.gpu }} -no-snapshot -noaudio -no-boot-anim -no-metrics
           disable-animations: true
-          script: bash -o pipefail -c 'timeout 520s python3 smoke/tools/preview-smoke.py 2>&1 | tee release-results/smoke.txt'
+          script: bash tools/record-cards.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: smoke-minified-0b854c80
-          path: release-results
+          name: bounded-cards-${{ matrix.gpu }}-0b854c80
+          path: device-results/
           if-no-files-found: error
+
