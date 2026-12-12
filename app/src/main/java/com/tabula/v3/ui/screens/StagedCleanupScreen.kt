@@ -73,6 +73,7 @@ import com.tabula.v3.data.cleanup.StagedCleanupSelection
 import com.tabula.v3.data.cleanup.StagedCleanupSource
 import com.tabula.v3.data.cleanup.cleanupIdentityKey
 import com.tabula.v3.data.model.ImageFile
+import com.tabula.v3.data.preferences.SwipeStyle
 import com.tabula.v3.di.CoilSetup
 import com.tabula.v3.ui.components.LocalLiquidGlassEnabled
 import com.tabula.v3.ui.components.SubPageHeader
@@ -326,6 +327,8 @@ fun StagedCleanupCandidateContent(
     batchUndo: @Composable (Modifier) -> Unit = {},
     retainedImages: List<ImageFile> = emptyList(),
     onRelease: (ImageFile) -> Unit = {},
+    swipeStyle: SwipeStyle = SwipeStyle.SHUFFLE,
+    adaptiveCards: Boolean = false,
     relayCount: Int = 0,
     onOpenRelayReview: () -> Unit = {}
 ) {
@@ -342,6 +345,23 @@ fun StagedCleanupCandidateContent(
         androidx.compose.ui.platform.LocalDensity.current.fontScale < 290
     var sourcesExpanded by remember { mutableStateOf(false) }
     var showRetained by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+    var showCards by remember { mutableStateOf(false) }
+    if (showCards) {
+        CleanupCardReview(
+            title = "按时间",
+            images = selection.allCandidateImages,
+            selectedKeys = selectedIdentityKeys,
+            caption = { cleanupDateLabel(it.dateAdded, "存入") },
+            swipeStyle = swipeStyle,
+            adaptiveCards = adaptiveCards,
+            enabled = !isSaving,
+            onToggle = onToggleImage,
+            onConfirm = onConfirm,
+            onExit = { showCards = false }
+        )
+        return
+    }
     if (showRetained && retainedImages.isNotEmpty()) {
         RetainedPhotosDialog(
             photos = retainedImages,
@@ -365,6 +385,9 @@ fun StagedCleanupCandidateContent(
             secondaryTextColor = secondaryTextColor,
             onNavigateBack = onNavigateBack,
             trailing = {
+                if (!selection.isEmpty) {
+                    TextButton(enabled = !isSaving, onClick = { showCards = true }) { Text("划卡") }
+                }
                 if (retainedImages.isNotEmpty()) {
                     TextButton(enabled = !isSaving, onClick = { showRetained = true }) {
                         Text("已保留")
@@ -429,7 +452,6 @@ fun StagedCleanupCandidateContent(
                 )
             }
         } else {
-            val listState = rememberLazyListState()
             val probe = if (BuildConfig.DEBUG && StagedCleanupViewportProbe.enabled) {
                 val scope = rememberCoroutineScope()
                 val page = remember(listState, scope) { StagedCleanupViewportProbe.Page(listState, scope) }

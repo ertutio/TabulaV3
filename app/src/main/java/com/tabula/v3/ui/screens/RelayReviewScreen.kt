@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -45,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.tabula.v3.data.model.ImageFile
+import com.tabula.v3.data.preferences.SwipeStyle
 import com.tabula.v3.data.relay.RelayReviewRules
 import com.tabula.v3.data.repository.mediaIdentityKey
 import com.tabula.v3.ui.theme.LocalIsDarkTheme
@@ -61,11 +63,13 @@ fun RelayReviewScreen(
     library: List<ImageFile>,
     showReviewOnly: Boolean,
     onToggleReviewOnly: () -> Unit,
-    onRecycle: (ImageFile, com.tabula.v3.data.relay.RelayMark) -> Unit,
+    onRecycle: (List<RelayReviewRules.ReviewRow>) -> Unit,
     onRemoveMark: (RelayReviewRules.ReviewRow) -> Unit,
     onChooseImage: (RelayReviewRules.ReviewRow, ImageFile) -> Unit,
     onNavigateBack: () -> Unit,
-    actionsEnabled: Boolean = true
+    actionsEnabled: Boolean = true,
+    swipeStyle: SwipeStyle = SwipeStyle.SHUFFLE,
+    adaptiveCards: Boolean = false
 ) {
     val context = LocalContext.current
     val isDark = LocalIsDarkTheme.current
@@ -76,6 +80,30 @@ fun RelayReviewScreen(
     val accent = Color(0xFF007AFF)
     val imageLoader = androidx.compose.runtime.remember(context) {
         com.tabula.v3.di.CoilSetup.getImageLoader(context)
+    }
+    val listState = rememberLazyListState()
+    val confirmed = remember(rows) { RelayReviewRules.confirmedRows(rows) }
+    var showCards by remember { mutableStateOf(false) }
+    if (showCards) {
+        // Invalidate both the selection and the review if a photo or its share mark changes.
+        val byImage = remember(confirmed) { confirmed.associateBy { requireNotNull(it.image) } }
+        var selected by remember(confirmed) { mutableStateOf(emptySet<String>()) }
+        CleanupCardReview(
+            title = "分享待清",
+            images = remember(confirmed) { byImage.keys.toList() },
+            selectedKeys = selected,
+            caption = { cleanupDateLabel(byImage.getValue(it).mark.markedAt, "分享") },
+            swipeStyle = swipeStyle,
+            adaptiveCards = adaptiveCards,
+            enabled = actionsEnabled,
+            onToggle = { image ->
+                val key = image.mediaIdentityKey()
+                selected = if (key in selected) selected - key else selected + key
+            },
+            onConfirm = { onRecycle(confirmed.filter { it.mark.identityKey in selected }) },
+            onExit = { showCards = false }
+        )
+        return
     }
     val visibleRows = if (showReviewOnly) RelayReviewRules.pendingReviewRows(rows) else rows
     // 待核对项的原图选择：null = 未在选择；非 null = 正在为这条记录浏览候选
@@ -98,6 +126,11 @@ fun RelayReviewScreen(
             },
             trailing = if (pickingFor == null) {
                 {
+                    if (!showReviewOnly && confirmed.isNotEmpty()) {
+                        TextButton(enabled = actionsEnabled, onClick = { showCards = true }) {
+                            Text("划卡", color = accent)
+                        }
+                    }
                     TextButton(onClick = onToggleReviewOnly) {
                         Text(if (showReviewOnly) "全部记录" else "待核对", color = accent)
                     }
@@ -197,7 +230,7 @@ fun RelayReviewScreen(
                     )
                 }
             } else {
-                LazyColumn(Modifier.weight(1f)) {
+                LazyColumn(Modifier.weight(1f), state = listState) {
                     items(
                         visibleRows,
                         key = { it.mark.identityKey ?: "uri|${it.mark.uriString}" }
@@ -255,7 +288,7 @@ fun RelayReviewScreen(
                                 if (row.isActionable && image != null) {
                                     TextButton(enabled = actionsEnabled, onClick = {
                                         HapticFeedback.lightTap(context)
-                                        onRecycle(image, row.mark)
+                                        onRecycle(listOf(row))
                                     }) { Text("移入回收站", color = accent) }
                                 } else if (row.mark.identityKey == null) {
                                     TextButton(onClick = {

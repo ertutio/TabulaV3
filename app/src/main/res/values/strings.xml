@@ -6,6 +6,8 @@
     <!-- App Shortcuts -->
     <string name="shortcut_widget_short">添加小组件</string>
     <string name="shortcut_widget_long">添加桌面小组件</string>
+    <string name="shortcut_staged">暂存清理</string>
+    <string name="shortcut_relay">分享待清</string>
     <string name="shortcut_start_short">开始整理</string>
     <string name="shortcut_start_long">快速开始整理照片</string>
 </resources>

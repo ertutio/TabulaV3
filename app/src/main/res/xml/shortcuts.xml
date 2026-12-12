@@ -14,4 +14,24 @@
             android:targetClass="com.tabula.v3.MainActivity" />
     </shortcut>
 
+    <shortcut
+        android:shortcutId="staged_cleanup"
+        android:icon="@drawable/ic_shortcut_staged"
+        android:shortcutShortLabel="@string/shortcut_staged">
+        <intent
+            android:action="com.tabula.v3.action.STAGED_CLEANUP"
+            android:targetPackage="com.tabula.v3"
+            android:targetClass="com.tabula.v3.CleanupShortcutActivity" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="share_pending"
+        android:icon="@drawable/ic_shortcut_relay"
+        android:shortcutShortLabel="@string/shortcut_relay">
+        <intent
+            android:action="com.tabula.v3.action.SHARE_PENDING"
+            android:targetPackage="com.tabula.v3"
+            android:targetClass="com.tabula.v3.CleanupShortcutActivity" />
+    </shortcut>
+
 </shortcuts>
