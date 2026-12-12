@@ -13,7 +13,11 @@ on:
         type: boolean
         default: false
       run_recovery_only:
-        description: 'Run only the three background recovery page tests'
+        description: 'Run six cleanup recovery and commit page tests'
+        type: boolean
+        default: false
+      run_cleanup_value:
+        description: 'Compare 50 labelled fixtures using real local OCR and simulated text replies (also select run_recovery_only)'
         type: boolean
         default: false
       run_fast_screening:
@@ -423,6 +427,7 @@ jobs:
             mkdir -p device-results
             adb install -r device-apks/app-debug.apk
             adb install -r device-apks/app-debug-androidTest.apk
+            if [ "${{ inputs.run_cleanup_value }}" = true ]; then bash tools/run-cleanup-value.sh; fi
             timeout 1500s adb shell am instrument -w -r -e class com.tabula.v3.IntentBatchPageFlowTest#assistResultReturnsToLocalTierAfterBackgroundResume,com.tabula.v3.IntentBatchPageFlowTest#backgroundResumeDuringThirdSegmentPreservesPublishedResults,com.tabula.v3.IntentBatchPageFlowTest#changedSecondSegmentSelectionIsNotRestoredAcrossBackgrounds,com.tabula.v3.IntentBatchPageFlowTest#reviewedSelectionCanSubmitWhileUnselectedTextIsStillWaiting,com.tabula.v3.IntentBatchPageFlowTest#selectedPendingReviewBlocksOnlyUntilTheUserPausesIt,com.tabula.v3.IntentBatchPageFlowTest#homeContinuationPausesSameAuthorizedReview com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-recovery-page.txt 2>&1 || true
             cat device-results/instrumentation-recovery-page.txt
             adb logcat -d -s System.out > device-results/stdout-recovery-page.txt

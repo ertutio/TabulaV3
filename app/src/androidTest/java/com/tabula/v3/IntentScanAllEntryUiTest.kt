@@ -37,17 +37,7 @@ class IntentScanAllEntryUiTest {
         benchmark.cleanUp()
     }
 
-    // Disposable fixture-only emulator. Cold runs require all three caches to be cold.
-    private fun prepareColdPass() {
-        IntentTesseractFactory.shutdown()
-        IntentOcrCache(context).use { it.clear() }
-        val store = IntentReviewSessionStore(context)
-        try {
-            runBlocking { store.clear() }
-        } finally {
-            store.close()
-        }
-    }
+    private fun prepareColdPass() = resetSyntheticScan(context)
 
     @Test
     fun comparesScanAllWithManualOn96Fixtures() {
@@ -102,5 +92,19 @@ class IntentScanAllEntryUiTest {
             }
             image.displayName to "${verdict.category.name}|${verdict.recommendation.name}|${verdict.expiry.name}"
         }
+    }
+}
+
+// Only synthetic, disposable emulator runs use a cold store. Upgrade verification never calls this.
+internal fun resetSyntheticScan(context: Context) {
+    check(BuildConfig.DEBUG && context.packageName == "com.tabula.v3.recyclebin.test")
+    check(PartialSelectionUi.shell("getprop ro.kernel.qemu").trim() == "1")
+    IntentTesseractFactory.shutdown()
+    IntentOcrCache.get(context).clear()
+    val store = IntentReviewSessionStore(context)
+    try {
+        runBlocking { store.clear() }
+    } finally {
+        store.close()
     }
 }

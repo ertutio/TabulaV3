@@ -68,7 +68,7 @@ internal class IntentBatchPageBenchmark {
         clearVerdicts()
     }
 
-    private fun clearVerdicts() {
+    fun clearVerdicts() {
         IntentVerdictCache(
             ctx.getSharedPreferences("tabula_intent_verdicts", Context.MODE_PRIVATE)
         ).clear()
@@ -360,7 +360,7 @@ internal class IntentBatchPageBenchmark {
             ?.groupValues?.get(1)?.toLong()
             ?: error("VmHWM missing from /proc/self/status")
 
-    private fun launchActivity(): Activity {
+    fun launchActivity(): Activity {
         val intent = android.content.Intent(ctx, MainActivity::class.java)
             .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
         return ins.startActivitySync(intent)
@@ -446,9 +446,14 @@ internal class IntentBatchPageBenchmark {
     private fun MessageDigest.toHex(): String =
         digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
 
-    private fun stagePairedFixture(candidateCount: Int): PairedFixture {
-        val manifest = loadManifestNames()
-        check(manifest.size == 96 && manifest.map { it.file }.toSet().size == manifest.size)
+    fun stageLabeledFixtures(files: Set<String>): Set<String> = stagePairedFixture(files.size, files).names
+
+    private fun stagePairedFixture(candidateCount: Int, files: Set<String>? = null): PairedFixture {
+        val all = loadManifestNames()
+        check(all.size == 96 && all.map { it.file }.toSet().size == all.size)
+        // When Android assigns the same insertion timestamp to several images, break filename bias.
+        val manifest = if (files == null) all else all.filter { it.file in files }.sortedBy { it.sha256 }
+        if (files != null) check(manifest.map { it.file }.toSet() == files)
         val path = "Pictures/Screenshots/Capacity-${UUID.randomUUID()}/"
         val source = StagedSourceKey("external_primary", path.trimEnd('/').lowercase(Locale.ROOT))
         val anchorSeconds = Calendar.getInstance().apply {
@@ -742,7 +747,7 @@ internal class IntentBatchPageBenchmark {
         }
     }
 
-    private fun finishActivity(activity: Activity) {
+    fun finishActivity(activity: Activity) {
         ins.runOnMainSync { activity.finish() }
         val deadline = now() + 15_000L
         while (now() < deadline) {
