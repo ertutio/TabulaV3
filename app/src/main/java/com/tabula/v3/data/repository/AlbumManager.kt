@@ -9,8 +9,12 @@ import com.tabula.v3.data.model.AlbumActionType
 import com.tabula.v3.data.model.AlbumMapping
 import com.tabula.v3.data.model.PendingAlbumAction
 import com.tabula.v3.data.model.SyncMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
@@ -439,27 +443,57 @@ class AlbumManager(private val context: Context) {
             return@withContext false
         }
         
-        // 2. 尝试删除系统文件夹
-        val deleted = album.systemAlbumPath?.let { path ->
-            syncManager.deleteBucket(path)
-        } ?: false
-        
-        if (deleted) {
-            // 3. 删除元数据
-            val currentMetadata = loadMetadata()
-            val updatedMetadata = currentMetadata - albumId
-            saveMetadata(updatedMetadata)
-            _metadata.value = updatedMetadata
-            
-            // 4. 刷新图集列表
-            refreshAlbumsFromSystem()
-            
-            Log.d(TAG, "Deleted empty album: $albumId")
-        } else {
-            Log.e(TAG, "Failed to delete album folder: $albumId")
+        val path = album.systemAlbumPath ?: return@withContext false
+        val deleted = try {
+            removeEmptyAlbumRecord(albumId) { syncManager.deleteBucket(path) }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.e(TAG, "Unable to commit empty album removal", error)
+            false
         }
-        
-        return@withContext deleted
+        if (!deleted) return@withContext false
+
+        val updated = loadMetadata()
+        _metadata.value = updated
+        updateHiddenAndExcludedCounts(updated)
+        refreshAlbumsFromSystem()
+        true
+    }
+
+    // An unreadable list must never take the normal loadMetadata() fallback to an empty map.
+    // Stage just this change in private storage, preserving even fields we don't yet recognise.
+    internal suspend fun removeEmptyAlbumRecord(
+        albumId: String, removeDirectory: suspend () -> Boolean
+    ): Boolean {
+        val file = metadataFile
+        if (!file.exists()) return albumId !in _metadata.value && removeDirectory()
+        val original = file.readText()
+        val input = org.json.JSONTokener(original)
+        val rows = input.nextValue() as? JSONArray ?: return false
+        if (input.nextClean() != 0.toChar()) return false
+        val matches = (0 until rows.length()).filter { rows.getJSONObject(it).getString("name") == albumId }
+        if (matches.isEmpty()) return albumId !in _metadata.value && removeDirectory()
+        val index = matches.singleOrNull() ?: return false
+        rows.remove(index)
+        val replacement = rows.toString()
+        val staged = File.createTempFile("album-removal-", ".tmp", file.parentFile)
+        try {
+            staged.outputStream().use {
+                it.write(replacement.toByteArray())
+                it.fd.sync()
+            }
+            currentCoroutineContext().ensureActive()
+            // Do not abandon the private record between a successful rmdir and the rename.
+            return withContext(NonCancellable) {
+                if (file.readText() != original || !removeDirectory()) return@withContext false
+                synchronized(this@AlbumManager) {
+                    file.readText() == original && staged.renameTo(file) && file.readText() == replacement
+                }
+            }
+        } finally {
+            staged.delete()
+        }
     }
 
     /**
@@ -1113,6 +1147,7 @@ class AlbumManager(private val context: Context) {
         }
     }
 
+    @Synchronized
     private fun saveMetadata(metadata: Map<String, AlbumMetadata>) {
         try {
             val jsonArray = JSONArray()

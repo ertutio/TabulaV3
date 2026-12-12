@@ -30,6 +30,95 @@ class EmptyAlbumDeletionTest {
         assertFalse(delete(dir))
     }
 
+    @Test fun failedRemovalPreservesBothTheUnindexedPhotoAndStoredMetadata() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val dir = album()
+        val image = File(dir, ".private.jpg").apply { writeText("untouched") }
+        val albums = AlbumManager(app)
+        albums.setAlbumExcludedFromRecommend(dir.name, true)
+        albums.initialize(preloadedBuckets = emptyList())
+        val metadata = File(app.filesDir, "albums_metadata.json")
+        val original = metadata.readText()
+        assertEquals(0, albums.albums.value.single { it.id == dir.name }.imageCount)
+
+        assertFalse(albums.deleteEmptyAlbum(dir.name))
+        assertEquals(original, metadata.readText())
+        assertEquals("untouched", image.readText())
+        val restarted = AlbumManager(app)
+        restarted.initialize(preloadedBuckets = emptyList())
+        assertTrue(restarted.isAlbumExcludedFromRecommend(dir.name))
+    }
+
+    @Test fun unreadableAlbumListCannotBeTreatedAsAnEmptyMetadataStore() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val dir = album()
+        val albums = AlbumManager(app)
+        albums.setAlbumExcludedFromRecommend(dir.name, true)
+        albums.setAlbumExcludedFromRecommend("sibling", true)
+        albums.initialize(preloadedBuckets = emptyList())
+        val metadata = File(app.filesDir, "albums_metadata.json")
+        val damaged = metadata.readText().dropLast(1)
+        metadata.writeText(damaged)
+
+        assertFalse(albums.deleteEmptyAlbum(dir.name))
+        assertEquals(damaged, metadata.readText())
+        assertTrue(dir.isDirectory)
+        assertTrue(albums.isAlbumExcludedFromRecommend("sibling"))
+    }
+
+    @Test fun deletingAnEmptyAlbumRemovesOnlyItsSettingsAndKeepsTheSiblingAfterRestart() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val dir = album()
+        val albums = AlbumManager(app)
+        albums.setAlbumExcludedFromRecommend(dir.name, true)
+        albums.setAlbumExcludedFromRecommend("sibling", true)
+        albums.initialize(preloadedBuckets = emptyList())
+        val metadata = File(app.filesDir, "albums_metadata.json")
+        val records = org.json.JSONArray(metadata.readText())
+        val sibling = (0 until records.length()).map { records.getJSONObject(it) }
+            .single { it.getString("name") == "sibling" }
+        sibling.put("futureField", "preserve")
+        metadata.writeText(records.toString())
+
+        assertTrue(albums.deleteEmptyAlbum(dir.name))
+        assertFalse(dir.exists())
+        assertEquals(1, albums.excludedAlbumCount.value)
+        assertEquals("preserve", org.json.JSONArray(metadata.readText()).getJSONObject(0).getString("futureField"))
+        val restarted = AlbumManager(app)
+        restarted.initialize(preloadedBuckets = emptyList())
+        assertEquals(setOf("sibling"), restarted.getExcludedAlbumIds())
+        assertFalse(restarted.albums.value.any { it.id == dir.name })
+    }
+
+    @Test fun conflictingMetadataWriteCannotBeOverwrittenOrReportedAsSuccess() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val file = File(app.filesDir, "albums_metadata.json")
+        val albums = AlbumManager(app)
+        val newer = """[{"name":"empty"},{"name":"added"}]"""
+        file.writeText("""[{"name":"empty"}]""")
+        assertFalse(albums.removeEmptyAlbumRecord("empty") {
+            file.writeText(newer)
+            true
+        })
+        assertEquals(newer, file.readText())
+        assertFalse(app.filesDir.listFiles().orEmpty().any { it.name.startsWith("album-removal-") })
+    }
+
+    @Test fun failedDirectoryRemovalOrAmbiguousMetadataNeverPublishesATentativeChange() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val file = File(app.filesDir, "albums_metadata.json")
+        val albums = AlbumManager(app)
+        val original = """[{"name":"empty"},{"name":"sibling"}]"""
+        file.writeText(original)
+        assertFalse(albums.removeEmptyAlbumRecord("empty") { false })
+        assertEquals(original, file.readText())
+        for (uncertain in listOf("""[{"name":"empty"},{"name":"empty"}]""", original + "[]")) {
+            file.writeText(uncertain)
+            assertFalse(albums.removeEmptyAlbumRecord("empty") { error("Must not remove a directory") })
+            assertEquals(uncertain, file.readText())
+        }
+    }
+
     @Test fun aHiddenPhotoDoesNotMakeAnEmptyAlbum() {
         val dir = album()
         val photo = File(dir, ".私密.jpg").apply { writeText("hidden image") }
