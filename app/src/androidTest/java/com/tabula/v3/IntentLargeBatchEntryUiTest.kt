@@ -507,13 +507,15 @@ internal class IntentBatchPageBenchmark {
 
     fun compareScanAll(
         prepareColdPass: () -> Unit,
-        scrollTo: (Int) -> Unit,
+        scrollTo: (Activity, Int) -> Unit,
         readResult: (String, Set<String>) -> Map<String, String>
     ) {
         val fixture = stagePairedFixture(96)
         val order = InstrumentationRegistry.getArguments().getString("intentScanAllOrder") ?: "manual,auto"
         check(order in setOf("manual,auto", "auto,manual"))
         // Finishing the Activity also discards the previous in-memory paused session.
+        val completeRows = File(ctx.filesDir, "intent-scan-all-complete.jsonl")
+        completeRows.writeText("")
         val results = order.split(",").associateWith { label ->
             clearVerdicts()
             prepareColdPass()
@@ -524,7 +526,7 @@ internal class IntentBatchPageBenchmark {
                 val mode = if (label == "auto") "scan-all" else "segmented"
                 val measure = measurePass("cold", mode, 96, fixture.names, compareScanAll = true)
                 val classifications = readResult(label, fixture.names)
-                val result = completedResult(fixture.names, classifications, scrollTo)
+                val result = completedResult(activity, fixture.names, classifications, scrollTo)
                 val classificationDigest = MessageDigest.getInstance("SHA-256")
                 classifications.toSortedMap().forEach { (name, classification) ->
                     classificationDigest.update("$name|$classification\n".toByteArray(Charsets.UTF_8))
@@ -537,6 +539,9 @@ internal class IntentBatchPageBenchmark {
                     .put("tierSummary", result.tierSummary)
                     .put("protectedSummary", result.protectedSummary)
                 println("[intent-scan-all-ui] $row")
+                // Preserve all synthetic labels independently of the per-line logcat limit.
+                row.put("allVerdicts", JSONObject(classifications.toSortedMap()))
+                completeRows.appendText("$row\n")
                 result
             } finally {
                 finishActivity(activity)
@@ -546,7 +551,7 @@ internal class IntentBatchPageBenchmark {
     }
 
     fun compareFirstPublication(
-        scrollTo: (Int) -> Unit,
+        scrollTo: (Activity, Int) -> Unit,
         configure: (Boolean, Long) -> Unit,
         readResult: (String, Set<String>, Long) -> Map<String, String>
     ) {
@@ -568,7 +573,7 @@ internal class IntentBatchPageBenchmark {
                         measure.row.getInt("firstSelectableCount") > 0)
                     val sample = "${order.joinToString("-")}-$variant"
                     val classifications = readResult(sample, fixture.names, nowMillis)
-                    val result = completedResult(fixture.names, classifications, scrollTo)
+                    val result = completedResult(activity, fixture.names, classifications, scrollTo)
                     val row = measure.row.put("variant", variant)
                         .put("order", order.joinToString(","))
                         .put("decisionTimeMillis", nowMillis)
@@ -595,16 +600,17 @@ internal class IntentBatchPageBenchmark {
     )
 
     private fun completedResult(
+        activity: Activity,
         names: Set<String>,
         classifications: Map<String, String>,
-        scrollTo: (Int) -> Unit
+        scrollTo: (Activity, Int) -> Unit
     ): CompletedResult {
         val seenNames = mutableSetOf<String>()
         var tierSummary: String? = null
         var protectedSummary = ""
         val observedRows = mutableListOf<List<String>>()
         repeat(names.size + 2) { position ->
-            scrollTo(position)
+            scrollTo(activity, position)
             if (android.os.Build.VERSION.SDK_INT >= 33) ins.uiAutomation.clearCache()
             val action = screenTexts().firstOrNull { it.startsWith("查看待确认照片（") }
             if (action != null) {

@@ -1,11 +1,15 @@
 package com.tabula.v3
 
+import android.app.Activity
 import android.content.Context
-import androidx.compose.ui.test.hasAnyDescendant
-import androidx.compose.ui.test.hasContentDescription
-import androidx.compose.ui.test.hasScrollToIndexAction
-import androidx.compose.ui.test.junit4.createEmptyComposeRule
-import androidx.compose.ui.test.performScrollToIndex
+import android.os.SystemClock
+import android.view.View
+import android.view.ViewGroup
+import androidx.compose.ui.node.RootForTest
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tabula.v3.data.cleanup.cleanupIdentityKey
@@ -19,21 +23,36 @@ import com.tabula.v3.data.repository.LocalImageRepository
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Before
-import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class IntentScanAllEntryUiTest {
-    @get:Rule val compose = createEmptyComposeRule()
+    // Use only the actual list's scroll action and only after timing has finished.
+    // A Compose test rule would replace the app clock during the real-time OCR and startup.
+    private fun scrollToRow(activity: Activity, index: Int) {
+        var accepted = false
+        instrumentation.runOnMainSync {
+            fun containsFixture(node: SemanticsNode): Boolean =
+                node.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+                    .any { it.startsWith("预览 bench-") } || node.children.any(::containsFixture)
 
-    /** Move exactly one row at a time AFTER the timed scan. Swipes can skip several rows. */
-    private fun scrollToRow(index: Int) {
-        compose.onNode(
-            hasScrollToIndexAction() and hasAnyDescendant(hasContentDescription("预览 bench-", substring = true)),
-            useUnmergedTree = true
-        ).performScrollToIndex(index)
-        compose.waitForIdle()
+            fun scroll(node: SemanticsNode): Boolean {
+                val move = node.config.getOrNull(SemanticsActions.ScrollToIndex)?.action
+                if (move != null && containsFixture(node)) return move(index)
+                return node.children.any(::scroll)
+            }
+
+            fun visit(view: View): Boolean = when (view) {
+                is RootForTest -> scroll(view.semanticsOwner.unmergedRootSemanticsNode)
+                is ViewGroup -> (0 until view.childCount).any { visit(view.getChildAt(it)) }
+                else -> false
+            }
+            accepted = visit(activity.window.decorView)
+        }
+        check(accepted) { "Candidate list did not accept index $index" }
+        instrumentation.waitForIdleSync()
+        SystemClock.sleep(160) // Let the new accessibility bounds reach UiAutomation.
     }
 
     private val benchmark = IntentBatchPageBenchmark()
