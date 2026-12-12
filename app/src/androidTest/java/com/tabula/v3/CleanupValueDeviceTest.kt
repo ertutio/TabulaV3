@@ -124,13 +124,15 @@ class CleanupValueDeviceTest {
                         node?.actionList?.any { it.label?.toString() == "加入待清" } == true
                     }, 120000)
                     val firstMs = SystemClock.elapsedRealtime() - open
+                    val firstVisible = ui.waitFor("当前候选 bench-").contentDescription.toString()
                     ui.await("complete page", {
                         val root = ins.uiAutomation.rootInActiveWindow
                         ui.find(root, "本地检查完成") != null && ui.find(root, "停止") == null &&
                             (!assisted || ui.find(root, "已复核") != null)
                     }, 300000)
                     val current = ui.waitFor("当前候选 bench-")
-                    val firstName = current.contentDescription.toString().removePrefix("当前候选 ")
+                    assertEquals(firstVisible, current.contentDescription.toString())
+                    val firstName = firstVisible.removePrefix("当前候选 ")
                     val cursor = cleanupIdentityKey(photos.single { it.displayName == firstName })
                     fun saved() = runBlocking {
                         store.restore(prefs.stagedCleanupSourceKeys, photos, engine.engineId, time, provider.reviewCachePrefix())
@@ -145,12 +147,26 @@ class CleanupValueDeviceTest {
                     val visible = IntentBatchBuilder.assembleCandidates(checked, 10)
                     val pool = IntentCardPool(visible.ordered + visible.uncertain + checked)
                     // The user waits on the first actionable card until publishing finishes.
-                    val cards = pool.publish(IntentCardOrder(), cursor).keys.map { identities.getValue(it).displayName }
+                    // The initial card is already visible. A resume cursor would instead jump to
+                    // a position in a newly ranked pool, which is a different interaction.
+                    val cards = pool.publish(IntentCardOrder(listOf(cursor)), null)
+                        .keys.map { identities.getValue(it).displayName }
                     assertEquals(firstName, cards.first())
+                    check(current.text.toString().startsWith("1 / ${cards.size} "))
+                    val cardResult = score(cards)
+                    val inspected = verifyCardPath(cards)
+                    assertEquals(cardResult.optInt("viewedFor10", cards.size), inspected)
+                    cardResult.put("observedActions", inspected)
+                    val timeResult = score(timeOrder)
+                    if (pass == 5) {
+                        ui.tap("按时间")
+                        ui.waitFor("换来源")
+                        timeResult.put("observedScrolls", selectTenInGrid(timeOrder))
+                    }
                     val row = JSONObject().put("pass", pass + 1).put("mode", if (assisted) "stub-NONE" else "local")
                         .put("dateBuckets", days).put("ocr", attempts.get()).put("simulatedRequests", calls.get())
                         .put("gridMs", gridMs).put("cardMs", firstMs)
-                        .put("time", score(timeOrder)).put("cards", score(cards))
+                        .put("time", timeResult).put("cards", cardResult)
                     output.appendText("$row\n")
                     assertEquals(before, runBlocking { bin.loadRecycleBin() })
                 } catch (error: Throwable) {
@@ -171,6 +187,54 @@ class CleanupValueDeviceTest {
             IntentTesseractFactory.shutdown()
             benchmark.cleanUp()
         }
+    }
+
+    private fun isTarget(file: String) =
+        labels.getValue(file.drop("bench-0000-".length)) in setOf("recommend", "lower_priority")
+
+    private fun verifyCardPath(order: List<String>): Int {
+        var picked = 0
+        for ((index, photo) in order.withIndex()) {
+            ui.await("expected card ${index + 1}", {
+                if (android.os.Build.VERSION.SDK_INT >= 33) ins.uiAutomation.clearCache()
+                ui.find(ins.uiAutomation.rootInActiveWindow, "当前候选 $photo") != null
+            })
+            val current = ui.waitFor("当前候选 $photo")
+            check(current.text.toString().startsWith("${index + 1} / ${order.size} "))
+            if (isTarget(photo)) {
+                val mark = current.actionList.single { it.label?.toString() == "加入待清" }
+                check(current.performAction(mark.id))
+                picked++
+                ui.waitFor("待清单 · $picked 张")
+                if (picked == 10) return index + 1
+            } else {
+                // Left advances a card with the default shuffle gesture on the Pixel 6 AVD.
+                ui.shell("input swipe 840 1250 160 1250 320")
+            }
+        }
+        return order.size
+    }
+
+    /** One explicit pass through the same deterministic grid, excluding the final commit action. */
+    private fun selectTenInGrid(timeOrder: List<String>): Int {
+        var scrolls = 0
+        timeOrder.filter(::isTarget).take(10).forEachIndexed { index, name ->
+            fun target(): AccessibilityNodeInfo? {
+                val possible = mutableListOf<AccessibilityNodeInfo>()
+                ui.findAll(ins.uiAutomation.rootInActiveWindow, name, possible)
+                return possible.firstOrNull {
+                    it.contentDescription?.toString() == name && it.parent?.isClickable == true
+                }
+            }
+            while (target() == null && scrolls < 30) {
+                ui.shell("input swipe 540 1700 540 1090 470")
+                SystemClock.sleep(450)
+                scrolls++
+            }
+            ui.clickNode(checkNotNull(target()) { "Grid did not show $name" }, "time-pick-${index + 1}")
+            ui.waitFor("移入回收站（${index + 1} 张）")
+        }
+        return scrolls
     }
 
     private fun score(order: List<String>): JSONObject {
