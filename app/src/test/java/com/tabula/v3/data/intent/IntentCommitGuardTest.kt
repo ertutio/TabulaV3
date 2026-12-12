@@ -86,6 +86,17 @@ class IntentCommitGuardTest {
     }
 
     @Test
+    fun reusedRowWithOnlyDifferentInsertionTimeCannotConsumeThePreviousSelection() {
+        val original = photo(3)
+        val fresh = original.copy(dateAdded = original.dateAdded + 1000L)
+        val report = IntentCommitGuard.review(
+            listOf(original), listOf(fresh), emptySet(), emptySet(), sources
+        )
+        assertTrue(report.eligible.isEmpty())
+        assertEquals(IntentCommitGuard.Outcome.CONTENT_CHANGED, report.skipped.single().outcome)
+    }
+
+    @Test
     fun retainedAfterAnalysisIsSkipped() {
         val image = photo(3)
         val report = IntentCommitGuard.review(

@@ -69,6 +69,15 @@ class HomeIntentRankerTest {
     }
 
     @Test
+    fun changingOnlyInsertionTimeRequiresFreshEvidenceBeforeHomeCanPromoteAPhoto() {
+        val before = photo(4).copy(dateAdded = 1000)
+        val after = before.copy(dateAdded = 2000)
+        val live = photo(3)
+        val old = listOf(check(before, RECOMMEND), check(live, RECOMMEND))
+        assertEquals(listOf(live), HomeIntentRanker.rank(listOf(after, live), old, limit = 10))
+    }
+
+    @Test
     fun threeSurfacesUseTheSameOrderAcrossVolumesAndProtectOldCachedCoupons() {
         val valid = check(photo(31), LOWER_PRIORITY, expiry = ExpiryState.STILL_VALID)
         val coupon = valid.copy(verdict = valid.verdict.copy(category = IntentCategory.EXPIRED_COUPON))

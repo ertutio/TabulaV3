@@ -183,6 +183,19 @@ class IntentScanSessionTest {
     }
 
     @Test
+    fun losingSeveralSelectionsShowsOneCountInsteadOfAListOfRevokedNames() = runBlocking {
+        assertTrue(db.activate(source))
+        assertTrue(db.save(source, checks, original.associateBy(::cleanupIdentityKey), null, engine))
+        val session = open()
+        session.beforeMediaRefresh()
+        available = original.take(1)
+        session.afterMediaRefresh(7) { error("Must stay in the same session") }
+        runtime.persistence.exclusive { Unit }
+        assertEquals("2 张已选照片已失效，已取消勾选", session.intentSelectionNotice)
+        assertEquals(setOf(cleanupIdentityKey(original.first())), session.intentBatchSelectedKeys)
+    }
+
+    @Test
     fun partialAccessDropsOnlyRevokedPicksAndDoesNotRestoreThemOnRegrant() = runBlocking {
         assertTrue(db.activate(source))
         assertTrue(db.save(source, checks, emptyMap(), null, engine))

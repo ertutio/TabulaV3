@@ -13,6 +13,13 @@ import com.tabula.v3.data.intent.intentIdentityOf
 import com.tabula.v3.data.intent.resumeLocalIntentChecks
 import com.tabula.v3.data.model.ImageFile
 
+private fun removedSelectionNotice(removed: Set<String>, images: List<ImageFile>): String {
+    val message = "${removed.size} 张已选照片已失效，已取消勾选"
+    val single = removed.singleOrNull() ?: return message
+    val name = images.firstOrNull { cleanupIdentityKey(it) == single }?.displayName
+    return if (name.isNullOrBlank() || name.length > 48) message else "$message：$name"
+}
+
 /**
  * Revoke disappeared or replaced selections before either the local or the assisted resume path.
  * A later permission grant must not make a formerly inaccessible photo selected again.
@@ -25,8 +32,7 @@ internal fun IntentScanSession.dropInvalidSelectionsOnRefresh() {
         fresh[identity]?.let(snapshot::matches) == true
     }.keys
     if (removed.isEmpty()) return
-    val names = scan.images.filter { cleanupIdentityKey(it) in removed }.joinToString("、") { it.displayName }
-    intentSelectionNotice = "${removed.size} 张已选照片已失效，已取消勾选：$names"
+    intentSelectionNotice = removedSelectionNotice(removed, scan.images)
     intentBatchSelectedKeys -= removed
     intentScan = scan.copy(pendingSelections = scan.pendingSelections - removed)
     localIntentChecks.keys.removeAll(removed)
@@ -145,9 +151,7 @@ internal fun IntentScanSession.reconcilePublishedIntentScan() {
     intentBatch = IntentBatchBuilder.assembleCandidates(checked, MAX_INTENT_BATCH)
     val removed = intentBatchSelectedKeys - checkedKeys
     if (removed.isNotEmpty()) {
-        val names = scan.checked.filter { intentIdentityOf(it) in removed }
-            .joinToString("、") { it.image.displayName }
-        intentSelectionNotice = "${removed.size} 张已选照片已失效，已取消勾选：$names"
+        intentSelectionNotice = removedSelectionNotice(removed, scan.images)
         intentBatchSelectedKeys -= removed
     }
 }

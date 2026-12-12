@@ -820,7 +820,7 @@ fun IntentBatchContent(
                         TextButton(onClick = onAnalyze) { Text("重试检查") }
                     }
                 }
-            } else if (cardMode && swipeStyle != null) {
+            } else if (cardMode) {
                 IntentBatchCardReview(
                     order = currentOrder,
                     candidates = cardCandidates,
