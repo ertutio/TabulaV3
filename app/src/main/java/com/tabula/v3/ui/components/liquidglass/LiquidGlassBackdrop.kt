@@ -3,7 +3,6 @@ package com.tabula.v3.ui.components.liquidglass
 import android.graphics.RenderEffect
 import android.graphics.Shader
 import android.os.Build
-import androidx.annotation.RequiresApi
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -408,7 +407,7 @@ class LiquidGlassBackdropSampling internal constructor(
             shapeMetrics,
             spec.diagnosticBlurOnly
         ) {
-            if (!plan.useSampledBackdrop) {
+            if (Build.VERSION.SDK_INT < LIQUID_GLASS_BACKDROP_MIN_SDK || !plan.useSampledBackdrop) {
                 null
             } else if (spec.diagnosticBlurOnly) {
                 RenderEffect.createBlurEffect(48f, 48f, Shader.TileMode.CLAMP)
