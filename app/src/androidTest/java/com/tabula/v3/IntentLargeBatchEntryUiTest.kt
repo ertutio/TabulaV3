@@ -507,6 +507,7 @@ internal class IntentBatchPageBenchmark {
 
     fun compareScanAll(
         prepareColdPass: () -> Unit,
+        scrollTo: (Int) -> Unit,
         readResult: (String, Set<String>) -> Map<String, String>
     ) {
         val fixture = stagePairedFixture(96)
@@ -523,7 +524,7 @@ internal class IntentBatchPageBenchmark {
                 val mode = if (label == "auto") "scan-all" else "segmented"
                 val measure = measurePass("cold", mode, 96, fixture.names, compareScanAll = true)
                 val classifications = readResult(label, fixture.names)
-                val result = completedResult(fixture.names, classifications)
+                val result = completedResult(fixture.names, classifications, scrollTo)
                 val classificationDigest = MessageDigest.getInstance("SHA-256")
                 classifications.toSortedMap().forEach { (name, classification) ->
                     classificationDigest.update("$name|$classification\n".toByteArray(Charsets.UTF_8))
@@ -545,6 +546,7 @@ internal class IntentBatchPageBenchmark {
     }
 
     fun compareFirstPublication(
+        scrollTo: (Int) -> Unit,
         configure: (Boolean, Long) -> Unit,
         readResult: (String, Set<String>, Long) -> Map<String, String>
     ) {
@@ -566,7 +568,7 @@ internal class IntentBatchPageBenchmark {
                         measure.row.getInt("firstSelectableCount") > 0)
                     val sample = "${order.joinToString("-")}-$variant"
                     val classifications = readResult(sample, fixture.names, nowMillis)
-                    val result = completedResult(fixture.names, classifications)
+                    val result = completedResult(fixture.names, classifications, scrollTo)
                     val row = measure.row.put("variant", variant)
                         .put("order", order.joinToString(","))
                         .put("decisionTimeMillis", nowMillis)
@@ -594,20 +596,23 @@ internal class IntentBatchPageBenchmark {
 
     private fun completedResult(
         names: Set<String>,
-        classifications: Map<String, String>
+        classifications: Map<String, String>,
+        scrollTo: (Int) -> Unit
     ): CompletedResult {
         val seenNames = mutableSetOf<String>()
         var tierSummary: String? = null
         var protectedSummary = ""
         val observedRows = mutableListOf<List<String>>()
-        repeat(60) {
-            if (screenTexts().any { it.startsWith("查看待确认照片（") }) {
-                val action = screenTexts().first { it.startsWith("查看待确认照片（") }
-                check(tapByBounds(action)) { "Cannot expand pending candidates" }
+        repeat(names.size + 2) { position ->
+            scrollTo(position)
+            if (android.os.Build.VERSION.SDK_INT >= 33) ins.uiAutomation.clearCache()
+            val action = screenTexts().firstOrNull { it.startsWith("查看待确认照片（") }
+            if (action != null) {
+                PartialSelectionUi.clickNode(PartialSelectionUi.waitFor(action), "expand-pending")
                 waitForTextContaining("收起待确认照片")
+                if (android.os.Build.VERSION.SDK_INT >= 33) ins.uiAutomation.clearCache()
             }
             val root = checkNotNull(ins.uiAutomation.rootInActiveWindow)
-            var viewport: Rect? = null
             val rowsInViewport = mutableListOf<Pair<Int, String>>()
             fun visit(node: AccessibilityNodeInfo?) {
                 if (node == null) return
@@ -622,7 +627,6 @@ internal class IntentBatchPageBenchmark {
                     val rowBounds = Rect().also(row::getBoundsInScreen)
                     val listBounds = row.parent?.let { Rect().also(it::getBoundsInScreen) }
                     if (listBounds != null && !listBounds.isEmpty) {
-                        viewport = listBounds
                         // LazyColumn may expose a clipped or recycled edge node while scrolling.
                         // Read the name and position only from a fully visible row and its own thumbnail.
                         val thumbnail = Rect().also(node::getBoundsInScreen)
@@ -662,13 +666,9 @@ internal class IntentBatchPageBenchmark {
                 }
                 return CompletedResult(rankedNames, tiers, protectedSummary, classifications)
             }
-            val list = checkNotNull(viewport?.takeUnless { it.isEmpty }) {
-                "Missing candidate list bounds after reading ${seenNames.size} rows: $tiers ($protectedSummary)"
+            if (expectedCount != null && position >= expectedCount + 1) {
+                error("Incomplete ranked list (${seenNames.size}/$expectedCount): $tiers $observedRows")
             }
-            val from = list.top + list.height() * 2 / 3
-            val to = from - list.height() / 6
-            shell("input swipe ${list.centerX()} $from ${list.centerX()} $to 650")
-            SystemClock.sleep(400)
         }
         error("Incomplete ranked list after scrolling: ${seenNames.size} rows, $tierSummary, $observedRows")
     }

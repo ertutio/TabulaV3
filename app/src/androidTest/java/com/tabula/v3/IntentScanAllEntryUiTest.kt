@@ -1,6 +1,11 @@
 package com.tabula.v3
 
 import android.content.Context
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasScrollToIndexAction
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tabula.v3.data.cleanup.cleanupIdentityKey
@@ -14,11 +19,23 @@ import com.tabula.v3.data.repository.LocalImageRepository
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class IntentScanAllEntryUiTest {
+    @get:Rule val compose = createEmptyComposeRule()
+
+    /** Move exactly one row at a time AFTER the timed scan. Swipes can skip several rows. */
+    private fun scrollToRow(index: Int) {
+        compose.onNode(
+            hasScrollToIndexAction() and hasAnyDescendant(hasContentDescription("预览 bench-", substring = true)),
+            useUnmergedTree = true
+        ).performScrollToIndex(index)
+        compose.waitForIdle()
+    }
+
     private val benchmark = IntentBatchPageBenchmark()
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
@@ -45,7 +62,7 @@ class IntentScanAllEntryUiTest {
         val originalService = preferences.intentAssistService
         preferences.intentAssistService = IntentAssistService.DEEPSEEK
         try {
-            benchmark.compareScanAll(::prepareColdPass) { path, names ->
+            benchmark.compareScanAll(::prepareColdPass, ::scrollToRow) { path, names ->
                 captureScanAllEvidence(instrumentation, context, "scan-all-benchmark-$path-complete")
                 readClassifications(names)
             }
@@ -58,6 +75,7 @@ class IntentScanAllEntryUiTest {
     fun comparesFirstPublicationOn96FixturesInBothOrders() {
         try {
             benchmark.compareFirstPublication(
+                scrollTo = ::scrollToRow,
                 configure = { candidate, decisionTime ->
                     prepareColdPass()
                     MainActivity.intentEarlyPublicationForBenchmark = candidate
