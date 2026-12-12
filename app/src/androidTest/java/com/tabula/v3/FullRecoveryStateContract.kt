@@ -32,14 +32,14 @@ internal object FullRecoveryStateContract {
         context.getExternalFilesDir(null) ?: context.filesDir, STATE_FILE
     )
 
-    fun seedPhoto(context: Context, index: Int): Uri {
+    fun seedPhoto(context: Context, index: Int, directory: String = "Pictures/FullRecoveryFixtures/"): Uri {
         val name = "$SEED_PREFIX-${UUID.randomUUID()}-$index.jpg"
         val item = requireNotNull(context.contentResolver.insert(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
             ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                 put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/FullRecoveryFixtures/")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, directory)
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }))
         val bitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)

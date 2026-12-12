@@ -89,6 +89,18 @@ class RelayRecycleTransactionTest {
     )
 
     @Test
+    fun unconfirmedOrOtherVolumeCannotMovePhotoOrRemoveMark() = runBlocking {
+        val bin = FakeRecycleBin()
+        val mark = confirmedMark(1)
+        val marks = FakeMarkStore(listOf(mark))
+        val tx = transaction(bin, marks)
+        assertTrue(tx.execute(mark, photo(1).copy(volumeName = "sd")) is RelayRecycleTransaction.Outcome.RecycleFailed)
+        assertTrue(tx.execute(mark.copy(state = RelayMarkState.PENDING_REVIEW), photo(1)) is RelayRecycleTransaction.Outcome.RecycleFailed)
+        assertEquals(0, bin.writeCalls)
+        assertEquals(0, marks.removeCalls)
+    }
+
+    @Test
     fun writeFailureKeepsMarkVisible() = runBlocking {
         val image = photo(1)
         val mark = confirmedMark(1)

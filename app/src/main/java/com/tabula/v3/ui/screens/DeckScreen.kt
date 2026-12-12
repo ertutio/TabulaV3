@@ -106,7 +106,7 @@ import com.tabula.v3.data.repository.resolveCoverRow
 import com.tabula.v3.ui.util.coverImageRequest
 
 import com.tabula.v3.data.preferences.AlbumCleanupDisplayMode
-import com.tabula.v3.data.preferences.AppPreferences
+import com.tabula.v3.data.album.consolidateAlbums
 import com.tabula.v3.data.preferences.rememberAppPreferences
 import com.tabula.v3.data.preferences.SwipeStyle
 import com.tabula.v3.data.preferences.TagSelectionMode
@@ -277,7 +277,8 @@ fun DeckScreen(
     selectedCleanupAlbum: Album? = null,
     onSelectedCleanupAlbumChange: (Album?) -> Unit = {},
     // "其他图集"导航
-    onNavigateToOtherAlbums: (List<Album>) -> Unit = {},
+    pinnedAlbumNames: Set<String> = emptySet(),
+    onNavigateToOtherAlbums: () -> Unit = {},
     // 原图清理
     pendingCleanupCount: Int = 0,
     onCleanupSourceImages: () -> Unit = {},
@@ -1359,6 +1360,7 @@ fun DeckScreen(
                     onSettingsClick = onNavigateToSettings,
                     showHiddenAlbums = showHiddenAlbums,
                     onToggleShowHidden = onToggleShowHidden,
+                    pinnedAlbumNames = pinnedAlbumNames,
                     onNavigateToOtherAlbums = onNavigateToOtherAlbums,
                     pendingCleanupCount = pendingCleanupCount,
                     onCleanupSourceImages = onCleanupSourceImages,
@@ -2589,62 +2591,6 @@ private fun EmptyState(
 }
 
 /**
- * 将图集列表按收纳规则分为"显示列表"和"其他列表"
- *
- * 收纳规则：
- * 1. 系统图集总数（非 Tabula 创建）超过阈值时启用
- * 2. 图片数 <= smallThreshold 的非 Tabula 图集被收纳
- * 3. 用户 pin 过的图集始终显示
- * 4. 被收纳的图集不超过总数的 80%
- * 5. Tabula 创建的图集（路径以 Pictures/Tabula/ 开头）永不被收纳
- */
-private fun consolidateAlbums(
-    visibleAlbums: List<Album>,
-    pinnedNames: Set<String>
-): Pair<List<Album>, List<Album>> {
-    // 区分 Tabula 图集和系统图集
-    val tabulaAlbums = visibleAlbums.filter {
-        it.systemAlbumPath?.startsWith("Pictures/Tabula/", ignoreCase = true) == true
-    }
-    val systemAlbums = visibleAlbums.filter {
-        it.systemAlbumPath?.startsWith("Pictures/Tabula/", ignoreCase = true) != true
-    }
-
-    // 系统图集数量未达到阈值，不收纳
-    if (systemAlbums.size <= AppPreferences.OTHER_ALBUMS_TRIGGER_THRESHOLD) {
-        return visibleAlbums to emptyList()
-    }
-
-    // 按图片数量分组
-    var smallThreshold = AppPreferences.OTHER_ALBUMS_SMALL_THRESHOLD
-    var candidatesForOther = systemAlbums.filter { album ->
-        album.imageCount <= smallThreshold && album.name !in pinnedNames
-    }
-
-    // 保护：如果收纳比例超过上限，逐步降低阈值
-    while (candidatesForOther.size > (systemAlbums.size * AppPreferences.OTHER_ALBUMS_MAX_RATIO).toInt()
-        && smallThreshold > 1
-    ) {
-        smallThreshold--
-        candidatesForOther = systemAlbums.filter { album ->
-            album.imageCount <= smallThreshold && album.name !in pinnedNames
-        }
-    }
-
-    // 如果没有需要收纳的，全部显示
-    if (candidatesForOther.isEmpty()) {
-        return visibleAlbums to emptyList()
-    }
-
-    val otherIds = candidatesForOther.map { it.id }.toSet()
-    val displayedSystemAlbums = systemAlbums.filter { it.id !in otherIds }
-
-    // 保持原始排序：Tabula 图集 + 未被收纳的系统图集
-    val displayed = visibleAlbums.filter { it.id !in otherIds }
-    return displayed to candidatesForOther
-}
-
-/**
  * 图集网格内容
  * 
  * 显示用户创建的图集列表，支持毛玻璃导航栏效果。
@@ -2665,7 +2611,8 @@ private fun AlbumsGridContent(
     onSettingsClick: () -> Unit = {},
     showHiddenAlbums: Boolean = false,
     onToggleShowHidden: () -> Unit = {},
-    onNavigateToOtherAlbums: (List<Album>) -> Unit = {},
+    pinnedAlbumNames: Set<String> = emptySet(),
+    onNavigateToOtherAlbums: () -> Unit = {},
     pendingCleanupCount: Int = 0,
     onCleanupSourceImages: () -> Unit = {},
     onOpenStagedCleanup: () -> Unit = {}
@@ -2699,20 +2646,8 @@ private fun AlbumsGridContent(
     // 顶部内容间距
     val contentTopPadding = topBarVisibleHeight + 8.dp
 
-    // 根据 showHiddenAlbums 过滤显示的图集
-    val visibleAlbums = if (showHiddenAlbums) {
-        albums  // 显示所有图集（包括隐藏的）
-    } else {
-        albums.filter { !it.isHidden }  // 只显示未隐藏的图集
-    }
-
-    // ========== "其他图集"收纳逻辑 ==========
-    val appPreferences = rememberAppPreferences()
-    val pinnedNames = remember { appPreferences.pinnedAlbumNames }
-
-    // 计算收纳结果
-    val (displayAlbums, otherAlbums) = remember(visibleAlbums, pinnedNames) {
-        consolidateAlbums(visibleAlbums, pinnedNames)
+    val (displayAlbums, otherAlbums) = remember(albums, showHiddenAlbums, pinnedAlbumNames) {
+        consolidateAlbums(albums, showHiddenAlbums, pinnedAlbumNames)
     }
 
     // ========== 多选模式状态 ==========
@@ -2772,7 +2707,7 @@ private fun AlbumsGridContent(
                 headerContent = null,
                 userScrollEnabled = true,
                 otherAlbums = otherAlbums,
-                onOtherAlbumsClick = { onNavigateToOtherAlbums(otherAlbums) }
+                onOtherAlbumsClick = onNavigateToOtherAlbums
             )
 
         // ========== 顶部导航栏（纯色背景，移除毛玻璃效果以提升性能）==========

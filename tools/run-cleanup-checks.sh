@@ -30,6 +30,9 @@ run_class() {
     grep -Eq "^OK \\($count tests?\\)$" "$file"
 }
 case "$CLEANUP_SUITE" in
-    continuity) run_class CleanupContinuityDeviceTest 1 ;;
+    continuity)
+        run_class CleanupContinuityDeviceTest 1
+        run_class CleanupManagementDeviceTest 2
+        ;;
     *) echo "Unexpected suite: $CLEANUP_SUITE" >&2; exit 2 ;;
 esac

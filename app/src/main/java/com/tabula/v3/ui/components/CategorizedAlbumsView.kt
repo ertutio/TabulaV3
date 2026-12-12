@@ -992,13 +992,13 @@ private fun OtherAlbumsCard(
 
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = "其他相册",
+                text = "其他图集",
                 color = textColor,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Medium
             )
             Text(
-                text = "${count} 个相册 · ${totalImages} 张照片",
+                text = "${count} 个图集 · ${totalImages} 张照片",
                 color = secondaryTextColor,
                 fontSize = 13.sp
             )

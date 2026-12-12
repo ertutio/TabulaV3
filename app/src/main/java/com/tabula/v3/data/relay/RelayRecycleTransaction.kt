@@ -45,6 +45,9 @@ class RelayRecycleTransaction(
 
     suspend fun execute(mark: RelayMark, image: ImageFile): Outcome {
         val key = image.mediaIdentityKey()
+        if (!mark.isConfirmed || mark.identityKey != key) {
+            return Outcome.RecycleFailed("Unconfirmed or mismatched photo")
+        }
 
         // 1. 先写回收站（按身份幂等）
         runCatching { recycleWrite(image) }.onFailure { e ->

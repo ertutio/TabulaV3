@@ -50,6 +50,7 @@ import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.rounded.Add
@@ -147,6 +148,7 @@ fun AlbumViewScreen(
     isAlbumExcludedFromRecommend: ((String) -> Boolean)? = null,   // 检查图集是否被屏蔽
     onNavigateBack: () -> Unit,
     initialAlbumId: String? = null,
+    onUnpin: (() -> Unit)? = null,
     showHdrBadges: Boolean = false,
     showMotionBadges: Boolean = false,
     playMotionSound: Boolean = false,
@@ -267,6 +269,7 @@ fun AlbumViewScreen(
                     )
                 },
                 onEditClick = { editingAlbum = currentAlbum },
+                onUnpin = onUnpin,
                 // 根据相册是否隐藏，显示隐藏或取消隐藏选项
                 onHideClick = if (!currentAlbum.isHidden) onHideAlbum?.let { callback -> 
                     { callback(currentAlbum.id); onNavigateBack() }
@@ -371,6 +374,7 @@ private fun AlbumContentView(
     showMotionBadges: Boolean = false,
     onImageClick: (ImageFile, SourceRect, List<ImageFile>) -> Unit,
     onEditClick: () -> Unit,
+    onUnpin: (() -> Unit)? = null,
     onHideClick: (() -> Unit)? = null,
     onUnhideClick: (() -> Unit)? = null,
     onDeleteEmptyClick: (() -> Unit)? = null,
@@ -602,6 +606,17 @@ private fun AlbumContentView(
                                 )
                                 .width(180.dp)
                         ) {
+                            if (onUnpin != null) {
+                                DropdownMenuItem(
+                                    text = { Text("恢复自动收纳", color = textColor) },
+                                    onClick = { showMenu = false; onUnpin() },
+                                    leadingIcon = {
+                                        Icon(Icons.Outlined.PushPin, contentDescription = null,
+                                            modifier = Modifier.size(20.dp), tint = secondaryTextColor)
+                                    },
+                                    modifier = Modifier.padding(horizontal = 4.dp)
+                                )
+                            }
                             // 编辑相册
                             DropdownMenuItem(
                                 text = { 

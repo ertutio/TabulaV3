@@ -64,7 +64,8 @@ fun RelayReviewScreen(
     onRecycle: (ImageFile, com.tabula.v3.data.relay.RelayMark) -> Unit,
     onRemoveMark: (RelayReviewRules.ReviewRow) -> Unit,
     onChooseImage: (RelayReviewRules.ReviewRow, ImageFile) -> Unit,
-    onNavigateBack: () -> Unit
+    onNavigateBack: () -> Unit,
+    actionsEnabled: Boolean = true
 ) {
     val context = LocalContext.current
     val isDark = LocalIsDarkTheme.current
@@ -241,7 +242,7 @@ fun RelayReviewScreen(
                                 Modifier.fillMaxWidth().padding(top = 8.dp),
                                 horizontalArrangement = Arrangement.End
                             ) {
-                                TextButton(onClick = {
+                                TextButton(enabled = actionsEnabled, onClick = {
                                     HapticFeedback.lightTap(context)
                                     onRemoveMark(row)
                                 }) {
@@ -251,8 +252,8 @@ fun RelayReviewScreen(
                                     )
                                 }
                                 val image = row.image
-                                if (image != null) {
-                                    TextButton(onClick = {
+                                if (row.isActionable && image != null) {
+                                    TextButton(enabled = actionsEnabled, onClick = {
                                         HapticFeedback.lightTap(context)
                                         onRecycle(image, row.mark)
                                     }) { Text("移入回收站", color = accent) }
