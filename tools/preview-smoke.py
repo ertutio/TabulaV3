@@ -15,7 +15,7 @@ def screenshot(name):
 def dump():
     file='/data/local/tmp/tabula42.xml'
     result=shell('uiautomator','dump',file,limit=14)
-    if 'dumped' not in result:return {}
+    if 'dumped' not in result.lower():return {}
     top=ET.fromstring(adb('exec-out','cat',file))
     return {node.get(k):(node.get('package'),node.get('bounds')) for node in top.iter('node')
         for k in ('text','content-desc') if node.get(k) and node.get('bounds')}
@@ -26,6 +26,8 @@ def getui(label,options,forbid=(),seconds=52):
         try: last=dump()
         except (ET.ParseError,subprocess.SubprocessError):last={}
         hit=next((q for q in options if q in last),None)
+        if not hit and label=='system':
+            hit=next((q for q in last if q.casefold().strip() in ('allow all photos','allow all','allow full access','允许访问所有照片','允许访问全部照片')),None)
         if hit:
             assert not any(k in last for k in forbid)
             package,rect=last[hit]
@@ -54,11 +56,13 @@ def swipe(*bounds):
 try:
     assert shell('getprop','ro.kernel.qemu')=='1'
     assert shell('getprop','ro.build.version.sdk')=='36'
-    assert not shell('pm','path',pkg)
-    assert not shell('pm','path','com.tabula.v3')
+    assert shell('pm','list','packages','com.tabula.v3')==''
+    assert 'package:android' in shell('pm','list','packages','android').splitlines()
     install=adb('install','--no-streaming','app/build/outputs/apk/release/app-release.apk',limit=140)
     assert 'Success' in install.decode()
     print('clean install',install,flush=True)
+    assert 'package:'+pkg in shell('pm','list','packages','com.tabula.v3').splitlines()
+    time.sleep(1.5)
     size=shell('wm','size')
     w,h=map(int,re.findall(r'([0-9]+)x([0-9]+)',size)[-1])
     access('SHARE_PENDING')
@@ -71,11 +75,12 @@ try:
     click(box)
     getui('terms',['使用前须知'],['分享待清'])
     for i in range(6):
-        ui=dump()
+        try:ui=dump()
+        except (ET.ParseError,subprocess.SubprocessError):ui={}
         ack=ui.get('我已知晓，开始使用')
         if ack and ack[0]==pkg:break
         swipe(w//2,h*7//10,w//2,h//4)
-    assert ack
+    assert ack and ack[0]==pkg
     click(ack[1])
     getui('pending',['还没有通过分享产生的待清记录'])
     shell('input','keyevent','4')
