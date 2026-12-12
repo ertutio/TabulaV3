@@ -379,7 +379,7 @@ internal class IntentBatchPageBenchmark {
         tapByBounds("暂存清理")
         val end = now() + 20000
         while (now() < end) {
-            if (find("外观") == null && find("暂存清理") == null) break
+            if (find("外观") == null && find("换来源") != null) break
             android.os.SystemClock.sleep(250)
         }
         android.os.SystemClock.sleep(800)
@@ -500,16 +500,21 @@ internal class IntentBatchPageBenchmark {
         return PairedFixture(expectedByUri.values.toSet(), fixtureDigest.toHex(), expectedDigest.toHex())
     }
 
-    fun compareScanAll(readResult: (String, Set<String>) -> Map<String, String>) {
+    fun compareScanAll(
+        prepareColdPass: () -> Unit,
+        readResult: (String, Set<String>) -> Map<String, String>
+    ) {
         val fixture = stagePairedFixture(96)
         val order = InstrumentationRegistry.getArguments().getString("intentScanAllOrder") ?: "manual,auto"
         check(order in setOf("manual,auto", "auto,manual"))
-        val activity = launchActivity()
-        try {
-            awaitAppReady()
-            openStagedCleanupCandidates()
-            val results = order.split(",").associateWith { label ->
-                clearVerdicts()
+        // Finishing the Activity also discards the previous in-memory paused session.
+        val results = order.split(",").associateWith { label ->
+            clearVerdicts()
+            prepareColdPass()
+            val activity = launchActivity()
+            try {
+                awaitAppReady()
+                openStagedCleanupCandidates()
                 val mode = if (label == "auto") "scan-all" else "segmented"
                 val measure = measurePass("cold", mode, 96, fixture.names, compareScanAll = true)
                 val classifications = readResult(label, fixture.names)
@@ -526,13 +531,12 @@ internal class IntentBatchPageBenchmark {
                     .put("tierSummary", result.tierSummary)
                     .put("protectedSummary", result.protectedSummary)
                 println("[intent-scan-all-ui] $row")
-                if (label == order.substringBefore(",")) backToStagedCleanup()
                 result
+            } finally {
+                finishActivity(activity)
             }
-            assertEquals(results.getValue("manual"), results.getValue("auto"))
-        } finally {
-            finishActivity(activity)
         }
+        assertEquals(results.getValue("manual"), results.getValue("auto"))
     }
 
     fun compareFirstPublication(
@@ -591,7 +595,12 @@ internal class IntentBatchPageBenchmark {
         var tierSummary: String? = null
         var protectedSummary = ""
         val observedRows = mutableListOf<List<String>>()
-        repeat(36) {
+        repeat(60) {
+            if (screenTexts().any { it.startsWith("查看待确认照片（") }) {
+                val action = screenTexts().first { it.startsWith("查看待确认照片（") }
+                check(tapByBounds(action)) { "Cannot expand pending candidates" }
+                waitForTextContaining("收起待确认照片")
+            }
             val root = checkNotNull(ins.uiAutomation.rootInActiveWindow)
             var viewport: Rect? = null
             val rowsInViewport = mutableListOf<Pair<Int, String>>()
@@ -599,7 +608,7 @@ internal class IntentBatchPageBenchmark {
                 if (node == null) return
                 val label = node.text?.toString().orEmpty()
                 if (node.isVisibleToUser) {
-                    if (label.startsWith("本轮：推荐")) tierSummary = label
+                    if (label.startsWith("本轮：推荐") || label.startsWith("推荐清理 ")) tierSummary = label
                     if (label.startsWith("已排除 ")) protectedSummary = label
                 }
                 val name = node.contentDescription?.toString()
@@ -777,6 +786,12 @@ internal class IntentBatchPageBenchmark {
             reject("tap-dispatch-failed: ${failure.javaClass.simpleName}", started)
         }
         val deadline = started + if (capacity == null) 240_000L else 1_200_000L
+        // These historical checks compare all ranked rows, so enter the list explicitly.
+        // The card entry has its own first-actionable measurement.
+        if (compareScanAll) {
+            check(tapByBounds("整理选项")) { "Options menu missing after entering content cleanup" }
+            check(tapByBounds("切换到列表浏览")) { "Ranked list unavailable" }
+        }
         var firstCandidate: String? = null
         var firstReadyAt = 0L
         var firstSelectableCount: Int? = null
@@ -880,7 +895,7 @@ internal class IntentBatchPageBenchmark {
             .put("nativeRecognitionMs", segments.sumOf { it.recognitionNanos } / 1_000_000.0)
             .put("decodedCount", segments.sumOf { it.decoded })
             .put("ocrAttempts", attempts).put("cacheHits", hits)
-            .put("totalClicks", continueClicks.size + 1)
+            .put("totalClicks", continueClicks.size + 1 + if (compareScanAll) 2 else 0)
             .put("processPeakBeforeClickKiB", peakBefore)
             .put("processPeakAtCompletionKiB", peakAfter)
             .put("continueClicks", JSONArray(continueClicks.map { (checked, elapsed) ->

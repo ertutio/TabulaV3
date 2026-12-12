@@ -5,6 +5,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tabula.v3.data.cleanup.cleanupIdentityKey
 import com.tabula.v3.data.intent.IntentAssistService
+import com.tabula.v3.data.intent.IntentOcrCache
+import com.tabula.v3.data.intent.IntentReviewSessionStore
 import com.tabula.v3.data.intent.IntentTesseractFactory
 import com.tabula.v3.data.intent.IntentVerdictCache
 import com.tabula.v3.data.preferences.AppPreferences
@@ -22,10 +24,30 @@ class IntentScanAllEntryUiTest {
     private val context = instrumentation.targetContext
 
     @Before
-    fun setUp() = benchmark.setUp()
+    fun setUp() {
+        check(BuildConfig.DEBUG && context.packageName == "com.tabula.v3.recyclebin.test")
+        check(PartialSelectionUi.shell("getprop ro.kernel.qemu").trim() == "1")
+        MainActivity.manualIntentSegmentsForDebugTest = true
+        benchmark.setUp()
+    }
 
     @After
-    fun cleanUp() = benchmark.cleanUp()
+    fun cleanUp() {
+        MainActivity.manualIntentSegmentsForDebugTest = false
+        benchmark.cleanUp()
+    }
+
+    // Disposable fixture-only emulator. Cold runs require all three caches to be cold.
+    private fun prepareColdPass() {
+        IntentTesseractFactory.shutdown()
+        IntentOcrCache(context).use { it.clear() }
+        val store = IntentReviewSessionStore(context)
+        try {
+            runBlocking { store.clear() }
+        } finally {
+            store.close()
+        }
+    }
 
     @Test
     fun comparesScanAllWithManualOn96Fixtures() {
@@ -33,7 +55,7 @@ class IntentScanAllEntryUiTest {
         val originalService = preferences.intentAssistService
         preferences.intentAssistService = IntentAssistService.DEEPSEEK
         try {
-            benchmark.compareScanAll { path, names ->
+            benchmark.compareScanAll(::prepareColdPass) { path, names ->
                 captureScanAllEvidence(instrumentation, context, "scan-all-benchmark-$path-complete")
                 readClassifications(names)
             }
@@ -47,7 +69,7 @@ class IntentScanAllEntryUiTest {
         try {
             benchmark.compareFirstPublication(
                 configure = { candidate, decisionTime ->
-                    IntentTesseractFactory.shutdown()
+                    prepareColdPass()
                     MainActivity.intentEarlyPublicationForBenchmark = candidate
                     MainActivity.intentDecisionTimeForBenchmark = decisionTime
                 },
