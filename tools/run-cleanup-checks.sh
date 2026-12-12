@@ -17,7 +17,7 @@ collect() {
     adb exec-out screencap -p > device-results/last.png || true
     adb pull "/sdcard/Android/data/$app/files/cloud-ui-failures" device-results/ || true
     adb logcat -b crash -d > device-results/crash.txt || true
-    adb logcat -d -v raw -s StagedRows:I > device-results/rows.jsonl || true
+    adb logcat -d -v raw -s StagedRows:I | grep '^{' > device-results/rows.jsonl || true
 }
 trap collect EXIT
 

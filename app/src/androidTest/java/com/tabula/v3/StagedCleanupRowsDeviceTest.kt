@@ -16,6 +16,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -105,7 +106,7 @@ class StagedCleanupRowsDeviceTest {
             val firstLoaded = SystemClock.elapsedRealtimeNanos()
             if (spacing > 0) {
                 val size = selection.oldGroups.first().images.size
-                compose.onNodeWithText("$size 张 · 全选这天").performClick()
+                compose.onAllNodesWithText("$size 张 · 全选这天")[0].performClick()
                 compose.runOnIdle { assertEquals(expected.take(size).toSet(), selected.value) }
                 compose.onNodeWithText("$size 张 · 取消这天").performClick()
             }
