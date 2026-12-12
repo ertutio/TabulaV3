@@ -66,6 +66,7 @@ jobs:
           fi
           test "$(git rev-parse 43a8da1:app/src/main)" = "$(git -C "$RUNNER_TEMP/old-src" rev-parse HEAD:app/src/main)" \
             || { echo "app/src/main tree digest changed by fixture copy" >&2; exit 1; }
+      - uses: ./.github/actions/robolectric
       - name: Build NEW APKs (branch head; full gate build)
         run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:testReleaseUnitTest :app:assembleRelease :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Build OLD APKs (43a8da1 + seed test)

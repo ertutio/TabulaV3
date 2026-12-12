@@ -21,8 +21,7 @@ jobs:
       - uses: ./.github/actions/android-build
       - name: Install build SDK
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
-      - name: Prefetch Robolectric platform
-        run: bash tools/prefetch-robolectric-jar.sh
+      - uses: ./.github/actions/robolectric
       - name: Build test APKs
         run: bash tools/run-ci-gradle.sh --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Measure recognition counts

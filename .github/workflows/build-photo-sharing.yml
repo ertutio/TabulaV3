@@ -29,6 +29,7 @@ jobs:
             echo "Old support/contact entry is still present."
             exit 1
           fi
+      - uses: ./.github/actions/robolectric
       - name: Test and build optimized release
         run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:testReleaseUnitTest :app:assembleRelease
       - name: Verify APK identity and optimization

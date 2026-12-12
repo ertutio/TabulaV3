@@ -40,11 +40,21 @@ else
   bad "A3 warning text missing"
 fi
 
+# Verify fixture hashes beside a copy of the exact production script.
+cp "$SCRIPT" "$work/prefetch.sh"
+SCRIPT="$work/prefetch.sh"
+flat="$HOME/robolectric-android-all"
+mkdir -p "$flat"
+while read -r _ jarname; do
+  printf 'fixture bytes for %s' "$jarname" > "$flat/$jarname"
+done < tools/robolectric-android-all.sha256
+(cd "$flat" && sha256sum *.jar) > "$work/robolectric-android-all.sha256"
+
 # ---------- B. 有效缓存复用 ----------
 echo "== B. valid cache is reused without download =="
 jar="$HOME/.m2/repository/org/robolectric/android-all-instrumented/14-robolectric-10818077-i6/android-all-instrumented-14-robolectric-10818077-i6.jar"
 mkdir -p "$(dirname "$jar")"
-printf 'PK\003\004fake-but-valid-zip-header' > "$jar"
+cp "$flat/$(basename "$jar")" "$jar"
 out=$(PATH="$work/unavailable:$PATH" \
       bash "$SCRIPT" 2>&1)
 if echo "$out" | grep -q 'cache hit'; then pass "B1 reuses existing cache"; else bad "B1 no cache hit"; fi
@@ -52,7 +62,7 @@ if echo "$out" | grep -q 'miss '; then bad "B2 attempted download despite cache"
 
 # ---------- C. 无效缓存不被接受 ----------
 echo "== C. malformed cache is not trusted =="
-printf 'not-a-zip-429-page' > "$jar"
+printf 'PK\003\004corrupt-or-truncated' > "$jar"
 out=$(PATH="$work/unavailable:$PATH" \
       bash "$SCRIPT" 2>&1)
 if echo "$out" | grep -q 'cache hit'; then
@@ -64,6 +74,24 @@ if echo "$out" | grep -q '::warning::'; then
   pass "C2 warns instead of failing on malformed + unreachable"
 else
   bad "C2 no warning"
+fi
+
+echo "== Suite. Use offline mode only if every pinned runtime is present =="
+export GITHUB_ENV="$work/env"
+out=$(PATH="$work/unavailable:$PATH" bash "$SCRIPT" --suite 2>&1)
+if grep -Fxq "ROBO_ANDROID_ALL_DIR=$flat" "$GITHUB_ENV" &&
+   [[ $(grep -c 'cache hit' <<<"$out") == 3 ]]; then
+  pass "S1 publishes all three checked JARs"
+else
+  bad "S1 failed to activate complete offline mode"
+fi
+: > "$GITHUB_ENV"
+printf 'PK-truncated' > "$flat/android-all-instrumented-9-robolectric-4913185-2-i6.jar"
+out=$(PATH="$work/unavailable:$PATH" bash "$SCRIPT" --suite 2>&1)
+if [[ $? == 0 && ! -s "$GITHUB_ENV" && "$out" == *"::warning::"* ]]; then
+  pass "S2 partial or corrupt suite falls back to ordinary test resolution"
+else
+  bad "S2 incomplete suite activated offline mode or aborted"
 fi
 
 # ---------- D. 测试失败仍然红 ----------

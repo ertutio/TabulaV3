@@ -36,63 +36,10 @@ jobs:
       - name: Install Android SDK packages
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
 
-      # Robolectric 首次运行要拉 `android-all`（约 100 MB）。CI runner 到
-      # Maven Central 偶发 429 / 连接重置，失败会表现为一批**与本 PR 无关**的
-      # Robolectric 测试报错（`MavenArtifactFetcher` → `IOException`），
-      # `fdf5151` 与 `41f928a` 两轮都是这样被判红的。
-      #
-      # 只"跑一次预热测试"不够：预热本身也走同一条网络，失败后依旧没缓存。
-      # 因此这里直接把 jar 下到 Robolectric 的本地仓库目录，多镜像 + 重试，
-      # Robolectric 可以复用预置的 jar，Gradle 构建依赖仍按仓库配置解析。
-      - name: Prefetch Robolectric android-all
-        continue-on-error: true
-        run: |
-          set -u
-          # 实测 artifact 名（本机 ~/.m2 里就是这个）：Robolectric 4.12.2 + sdk 34
-          # 用的是 instrumented 变体，带 `-i6` 后缀。
-          VERSION="14-robolectric-10818077-i6"
-          JAR="android-all-instrumented-$VERSION.jar"
-          DEST="$HOME/.m2/repository/org/robolectric/android-all-instrumented/$VERSION"
-          mkdir -p "$DEST"
-          POM="android-all-instrumented-$VERSION.pom"
-          for BASE in \
-            https://maven.aliyun.com/repository/central \
-            https://repo1.maven.org/maven2 \
-            https://repo.maven.apache.org/maven2 ; do
-            for attempt in 1 2 3 ; do
-              if curl -fsSL --retry 3 --retry-delay 2 --max-time 300 \
-                   -o "$DEST/$JAR" \
-                   "$BASE/org/robolectric/android-all-instrumented/$VERSION/$JAR" ; then
-                # Robolectric 的 MavenArtifactFetcher 会把 pom 一起校验，
-                # 只放 jar 不放 pom 时它仍然会去联网拉 pom 然后失败。
-                curl -fsSL --retry 3 --retry-delay 2 --max-time 60 \
-                     -o "$DEST/$POM" \
-                     "$BASE/org/robolectric/android-all-instrumented/$VERSION/$POM" || true
-                echo "fetched $JAR from $BASE (attempt $attempt)"
-                ls -la "$DEST"
-                exit 0
-              fi
-              echo "attempt $attempt failed on $BASE"
-              sleep 5
-            done
-          done
-          echo '::warning::android-all 预取全部失败（网络），Robolectric 测试可能因此报错'
-
+      - uses: ./.github/actions/robolectric
       - name: Run unit tests (debug + release)
         run: |
-          # 只有在预取确实成功（jar 与 pom 都在）时才打开 offline：
-          # 否则 offline 会让缺件变成硬失败，比联网抖动更糟。
-          OFFLINE_FLAGS=""
-          VERSION="14-robolectric-10818077-i6"
-          DEST="$HOME/.m2/repository/org/robolectric/android-all-instrumented/$VERSION"
-          if [ -s "$DEST/android-all-instrumented-$VERSION.jar" ] && \
-             [ -s "$DEST/android-all-instrumented-$VERSION.pom" ]; then
-            OFFLINE_FLAGS="-Drobolectric.offline=true"
-            echo "android-all 已预置，设置 Robolectric offline 参数"
-          else
-            echo '::warning::android-all 未预置成功，本次允许联网（可能因网络抖动失败）'
-          fi
-          bash tools/run-ci-gradle.sh --no-daemon --stacktrace $OFFLINE_FLAGS \
+          bash tools/run-ci-gradle.sh --no-daemon --stacktrace \
             :app:testDebugUnitTest :app:testReleaseUnitTest
 
       - name: Assert backdrop prototype tests actually ran

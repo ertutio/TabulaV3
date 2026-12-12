@@ -29,10 +29,7 @@ jobs:
       - uses: ./.github/actions/android-build
       - name: Install Android SDK packages
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
-      - name: Pre-fetch Robolectric android-all jars
-        run: |
-          # 与其余工作流共用同一脚本，行为一致。
-          bash tools/prefetch-robolectric-jar.sh
+      - uses: ./.github/actions/robolectric
 
       - name: Unit regressions and debug build
         run: |

@@ -1,0 +1,22 @@
+name: Robolectric runtimes
+description: Verify the three Android test JARs before enabling offline test resolution
+runs:
+  using: composite
+  steps:
+    - id: runtime
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      continue-on-error: true
+      with:
+        path: ~/robolectric-android-all/*.jar
+        key: tabula-robolectric-v1-${{ hashFiles('tools/robolectric-android-all.sha256') }}
+    - name: Verify Android 14, 9 and 4.4 test runtimes
+      shell: bash
+      continue-on-error: true
+      run: timeout 240s bash tools/prefetch-robolectric-jar.sh --suite
+    - name: Cache complete test runtimes
+      if: env.ROBO_ANDROID_ALL_DIR != '' && steps.runtime.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+      continue-on-error: true
+      with:
+        path: ~/robolectric-android-all/*.jar
+        key: tabula-robolectric-v1-${{ hashFiles('tools/robolectric-android-all.sha256') }}

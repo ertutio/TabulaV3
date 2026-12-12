@@ -58,6 +58,8 @@ jobs:
             cat artifacts/restore.txt
             adb logcat -d -s CloudUiFailure AndroidRuntime > artifacts/diagnostics.txt
             grep -Fx 'OK (4 tests)' artifacts/restore.txt
+      - uses: ./.github/actions/robolectric
+        if: ${{ !inputs.restore_only }}
       - name: Run all functional tests and build release
         if: ${{ !inputs.restore_only }}
         run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:testReleaseUnitTest :app:assembleRelease
