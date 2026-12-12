@@ -9,7 +9,7 @@ on:
         description: 'Run the standard suite or a focused check on disposable synthetic photos'
         type: choice
         default: standard
-        options: [standard, continuity, rows]
+        options: [standard, continuity, rows, cards, shortcut]
       glass_checks:
         description: 'Also check the glass tray on API 36 and its API 31 fallback'
         type: boolean
@@ -281,7 +281,7 @@ jobs:
           if-no-files-found: warn
 
   focused:
-    if: inputs.cleanup_suite == 'continuity' || inputs.cleanup_suite == 'rows'
+    if: contains(fromJSON('["continuity","rows","cards","shortcut"]'), inputs.cleanup_suite)
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 35

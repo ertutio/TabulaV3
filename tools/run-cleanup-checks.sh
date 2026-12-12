@@ -11,7 +11,9 @@ adb shell getprop ro.build.fingerprint >> device-results/versions.txt
 sha256sum device-apks/*.apk > device-results/apks.txt
 adb install --no-streaming -t device-apks/app-debug.apk
 adb install --no-streaming -t device-apks/app-debug-androidTest.apk
-adb shell pm grant "$app" android.permission.READ_MEDIA_IMAGES
+if [[ "$CLEANUP_SUITE" != shortcut ]]; then
+    adb shell pm grant "$app" android.permission.READ_MEDIA_IMAGES
+fi
 
 collect() {
     adb exec-out screencap -p > device-results/last.png || true
@@ -32,6 +34,8 @@ run_class() {
 }
 case "$CLEANUP_SUITE" in
     rows) run_class StagedCleanupRowsDeviceTest 3 ;;
+    cards) run_class CleanupCardsDeviceTest 3 ;;
+    shortcut) run_class CleanupShortcutGateDeviceTest 1 ;;
     continuity)
         run_class CleanupContinuityDeviceTest 1
         run_class CleanupManagementDeviceTest 2
