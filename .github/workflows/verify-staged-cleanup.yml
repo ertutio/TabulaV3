@@ -4,46 +4,57 @@ permissions:
   contents: read
   actions: read
 jobs:
-  paired-rows:
+  focused:
+    strategy:
+      fail-fast: false
+      matrix:
+        gpu: [swiftshader, lavapipe]
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 35
+    env:
+      CLEANUP_SUITE: cards
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 0b854c8041c353d67b947e728c84eb12d5ed0bf1
-          fetch-depth: 0
           persist-credentials: false
-      - uses: ./.github/actions/android-build
-      - name: Prepare the comparison on the pinned UI commit
+          ref: 0b854c8041c353d67b947e728c84eb12d5ed0bf1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          run-id: 48958341334
+          github-token: ${{ github.token }}
+          name: StagedCleanup-device-apks
+          path: device-apks/
+      - name: Pin the exact app and instrumentation from the original run
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"
-          test "$(git rev-parse HEAD)" = 0b854c8041c353d67b947e728c84eb12d5ed0bf1
-          git show "$GITHUB_SHA:tools/paired-rows.sh" > tools/paired-rows.sh
-          git show "$GITHUB_SHA:tools/scroll-request.patch" > "$RUNNER_TEMP/change.patch"
-          mkdir -p before after paired-rows
-          cp "$RUNNER_TEMP/change.patch" paired-rows/scroll-request.patch
-          git rev-parse HEAD > paired-rows/source.txt
-      - name: Build release-candidate and pilot using identical tests
-        run: |
-          screen=app/src/main/java/com/tabula/v3/ui/screens/StagedCleanupScreen.kt
-          for side in before after; do
-            if [ "$side" = after ]; then
-              git apply --unidiff-zero "$RUNNER_TEMP/change.patch"
-              test "$(git hash-object "$screen")" = 6547f069f3ca9617eed6bb5ec0f4cd53245b99b3
-              test "$(git diff --name-only)" = "$screen"
-            fi
-            git hash-object "$screen" >> paired-rows/source.txt
-            bash tools/run-ci-gradle.sh --stacktrace :app:assembleDebug :app:assembleDebugAndroidTest
-            cp app/build/outputs/apk/debug/app-debug.apk "$side/"
-            cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk "$side/"
-          done
-          cmp before/app-debug-androidTest.apk after/app-debug-androidTest.apk
+          mkdir -p device-results
+          git rev-parse HEAD > device-results/source.txt
+          printf '%s\n' '${{ matrix.gpu }}' >> device-results/source.txt
+          echo '01ed0c05b20a6a9f4fe3a3c694e7e6c869949788d92a276729a37cdefbd6d077  device-apks/app-debug-androidTest.apk' | sha256sum -c -
+          echo 'e588106cc90792d2a35e178307e445e0ea26b36459189f75f1054c37bae3f7ad  device-apks/app-debug.apk' | sha256sum -c -
+          cat > tools/record-cards.sh <<'SCRIPT'
+          set -euo pipefail
+          adb logcat -c
+          adb logcat -v threadtime -s AndroidRuntime:E ActivityManager:I ANRManager:I TestRunner:I TabulaApp:W AndroidJUnitRunner:I WindowManager:W DEBUG:E > device-results/instrument-log.txt 2>&1 &
+          LOGPID=$!
+          trap 'kill "$LOGPID" || true' EXIT
+          (
+            for delay in 110 120 120; do
+              sleep "$delay"
+              timeout 8s adb shell dumpsys window windows | grep -E "mCurrentFocus|mFocusedApp" >> device-results/window.txt || true
+              timeout 8s adb exec-out screencap -p > "device-results/$SECONDS.png" || true
+              timeout 12s adb shell dumpsys activity lastanr | head -80 >> device-results/last-anr.txt || true
+            done
+          ) &
+          capture=$!
+          trap 'kill "$LOGPID" "$capture" || true' EXIT
+          bash tools/run-cleanup-checks.sh
+          SCRIPT
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Run eight paired checks on the same AVD
+      - name: Run focused cleanup checks
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: 36
@@ -53,12 +64,13 @@ jobs:
           cores: 2
           ram-size: 3072M
           disk-size: 8G
-          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
+          emulator-options: -no-window -gpu ${{ matrix.gpu }} -no-snapshot -noaudio -no-boot-anim -no-metrics
           disable-animations: true
-          script: bash tools/paired-rows.sh
+          script: bash tools/record-cards.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: row-transition-comparison-0b854c80
-          path: paired-rows/
+          name: cleanup-cards-${{ matrix.gpu }}-0b854c80
+          path: device-results/
           if-no-files-found: error
+
