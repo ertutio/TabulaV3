@@ -365,7 +365,9 @@ jobs:
             } > "$output/runner-$1.txt" 2>&1 || true
           }
           runner_state before
-          trap 'runner_state after' EXIT
+          adb logcat -v threadtime -s AndroidRuntime:E ActivityManager:E libc:F OpenGLRenderer:E HWUI:E > "$output/errors.log" 2>&1 &
+          logger_pid=$!
+          trap 'kill "$logger_pid" 2>/dev/null || true; runner_state after' EXIT
           adb install -r device-apks/app-debug.apk
           adb install -r device-apks/app-debug-androidTest.apk
           adb shell getprop ro.build.fingerprint > "$output/build-fingerprint.txt"
@@ -414,7 +416,7 @@ jobs:
           cores: 2
           ram-size: 3072M
           disk-size: 8G
-          emulator-options: -no-window -gpu ${{ matrix.api == 36 && 'swiftshader_indirect' || 'swiftshader' }} -no-snapshot -noaudio -no-boot-anim -no-metrics
+          emulator-options: -no-window -gpu swiftshader ${{ matrix.api == 36 && '-feature -Vulkan' || '' }} -no-snapshot -noaudio -no-boot-anim -no-metrics
           disable-animations: false
           script: bash "$RUNNER_TEMP/staged-cleanup-glass-edge.sh" "${{ matrix.api }}" "${{ matrix.theme }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
