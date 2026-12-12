@@ -103,6 +103,7 @@ jobs:
             echo "oldTree=$(git rev-parse 43a8da1^{tree})"
           } > source-identity.txt
           cat source-identity.txt
+      - uses: ./.github/actions/robolectric
       - name: Build NEW APKs (branch head; full gate build)
         run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:testReleaseUnitTest :app:assembleRelease :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Build OLD APKs (43a8da1)

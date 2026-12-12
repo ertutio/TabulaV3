@@ -37,13 +37,7 @@ jobs:
       - uses: ./.github/actions/android-build
       - name: Install build SDK
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
-      - name: Pre-fetch Robolectric android-all jars
-        timeout-minutes: 3
-        continue-on-error: true
-        run: |
-          # 尽力执行：复用有效缓存 → 临时文件下载 → 校验后移入；
-          # 预取失败只告警，不阻断 Gradle（真正的失败判定留给测试）。
-          bash tools/prefetch-robolectric-jar.sh
+      - uses: ./.github/actions/robolectric
 
       - name: Unit regressions, app APK and instrumented APK
         run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest

@@ -24,6 +24,7 @@ jobs:
       - uses: ./.github/actions/android-build
       - name: Install build SDK
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
+      - uses: ./.github/actions/robolectric
       - name: Run full unit regressions and build release and device-test APKs
         run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:testReleaseUnitTest :app:assembleRelease :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Verify release identity and shrinking

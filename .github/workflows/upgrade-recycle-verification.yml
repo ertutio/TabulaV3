@@ -54,6 +54,7 @@ jobs:
             echo "oldFixture=app/src/androidTest/java/com/tabula/v3/UpgradeRecycleSeedTest.kt (untracked androidTest-only seed test)"
           } > source-identity.txt
           cat source-identity.txt
+      - uses: ./.github/actions/robolectric
       - name: Build NEW APKs (branch head; full gate build)
         run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:testReleaseUnitTest :app:assembleRelease :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Build OLD APKs (43a8da1 + androidTest seed fixture)
