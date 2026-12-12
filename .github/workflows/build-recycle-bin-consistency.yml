@@ -64,7 +64,7 @@ jobs:
             grep -Fx 'OK (4 tests)' artifacts/restore.txt
       - name: Run all functional tests and build release
         if: ${{ !inputs.restore_only }}
-        run: bash ./gradlew --no-daemon --stacktrace :app:testReleaseUnitTest :app:assembleRelease
+        run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:testReleaseUnitTest :app:assembleRelease
       - name: Verify package and shrinking
         if: ${{ !inputs.restore_only }}
         run: |
