@@ -42,11 +42,7 @@ jobs:
           fi
           [[ "$candidates" =~ ^(96|410|1000)$ && "$order" =~ ^(AB|BA)$ ]] || exit 1
           printf 'INTENT_CAPACITY_CANDIDATES=%s\nINTENT_CAPACITY_ORDER=%s\n' "$candidates" "$order" >> "$GITHUB_ENV"
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
-        with:
-          distribution: temurin
-          java-version: '17'
-          cache: gradle
+      - uses: ./.github/actions/android-build
       - name: Initialize evidence directory
         run: mkdir -p page-results
       - name: Install build SDK

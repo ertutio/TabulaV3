@@ -25,11 +25,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
-        with:
-          distribution: temurin
-          java-version: '17'
-          cache: gradle
+      - uses: ./.github/actions/android-build
       - name: Install build SDK
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
       - name: Prepare OLD worktree (43a8da1) with seed-only copy and digest guard
@@ -71,10 +67,10 @@ jobs:
           test "$(git rev-parse 43a8da1:app/src/main)" = "$(git -C "$RUNNER_TEMP/old-src" rev-parse HEAD:app/src/main)" \
             || { echo "app/src/main tree digest changed by fixture copy" >&2; exit 1; }
       - name: Build NEW APKs (branch head; full gate build)
-        run: bash ./gradlew --no-daemon --stacktrace :app:testReleaseUnitTest :app:assembleRelease :app:assembleDebug :app:assembleDebugAndroidTest
+        run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:testReleaseUnitTest :app:assembleRelease :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Build OLD APKs (43a8da1 + seed test)
         working-directory: ${{ runner.temp }}/old-src
-        run: bash ./gradlew --no-daemon --stacktrace :app:assembleRelease :app:assembleDebug :app:assembleDebugAndroidTest
+        run: bash "$GITHUB_WORKSPACE/tools/run-ci-gradle.sh" --no-daemon --stacktrace :app:assembleRelease :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Verify package identity and collect APKs
         run: |
           set -euo pipefail

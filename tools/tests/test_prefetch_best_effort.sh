@@ -18,12 +18,14 @@ bad()  { echo "FAIL: $1"; fail=1; }
 
 work="$(mktemp -d)"
 export HOME="$work/home"          # 隔离 ~/.m2，不碰真实缓存
-mkdir -p "$HOME"
+# Stub only curl in the prefetch subprocess. A runner's NO_PROXY can bypass a dummy proxy.
+mkdir -p "$HOME" "$work/unavailable"
+printf '%s\n' '#!/usr/bin/env bash' 'echo "HTTP 429" >&2' 'exit 22' > "$work/unavailable/curl"
+chmod +x "$work/unavailable/curl"
 
 # ---------- A. 全部镜像不可达 ----------
 echo "== A. prefetch with unreachable mirrors =="
-# 用不可路由地址替换镜像：把 curl 指向一个必然失败的代理
-out=$(HTTPS_PROXY="http://127.0.0.1:9" HTTP_PROXY="http://127.0.0.1:9" \
+out=$(PATH="$work/unavailable:$PATH" \
       bash "$SCRIPT" 2>&1)
 code=$?
 if [ "$code" -eq 0 ]; then pass "A1 exits 0 when prefetch fails"; else bad "A1 exit=$code"; fi
@@ -43,7 +45,7 @@ echo "== B. valid cache is reused without download =="
 jar="$HOME/.m2/repository/org/robolectric/android-all-instrumented/14-robolectric-10818077-i6/android-all-instrumented-14-robolectric-10818077-i6.jar"
 mkdir -p "$(dirname "$jar")"
 printf 'PK\003\004fake-but-valid-zip-header' > "$jar"
-out=$(HTTPS_PROXY="http://127.0.0.1:9" HTTP_PROXY="http://127.0.0.1:9" \
+out=$(PATH="$work/unavailable:$PATH" \
       bash "$SCRIPT" 2>&1)
 if echo "$out" | grep -q 'cache hit'; then pass "B1 reuses existing cache"; else bad "B1 no cache hit"; fi
 if echo "$out" | grep -q 'miss '; then bad "B2 attempted download despite cache"; else pass "B2 skipped download"; fi
@@ -51,7 +53,7 @@ if echo "$out" | grep -q 'miss '; then bad "B2 attempted download despite cache"
 # ---------- C. 无效缓存不被接受 ----------
 echo "== C. malformed cache is not trusted =="
 printf 'not-a-zip-429-page' > "$jar"
-out=$(HTTPS_PROXY="http://127.0.0.1:9" HTTP_PROXY="http://127.0.0.1:9" \
+out=$(PATH="$work/unavailable:$PATH" \
       bash "$SCRIPT" 2>&1)
 if echo "$out" | grep -q 'cache hit'; then
   bad "C1 accepted malformed cache"
@@ -70,7 +72,7 @@ echo "== D. real test failure still fails the build =="
 # 这里不跑真实测试（太慢），而是验证一个必失败的命令退出码被保留。
 if ( exit 1 ); then bad "D1 sanity: exit 1 lost"; else pass "D1 non-zero exit propagates"; fi
 # 关键：预取脚本的 0 退出不应影响后续命令的退出码
-bash "$SCRIPT" >/dev/null 2>&1
+PATH="$work/unavailable:$PATH" bash "$SCRIPT" >/dev/null 2>&1
 prefetch_code=$?
 ( exit 3 )
 test_code=$?

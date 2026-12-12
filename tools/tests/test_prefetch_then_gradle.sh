@@ -20,20 +20,23 @@ bad()  { echo "FAIL: $1"; fail=1; }
 # 本仓库同时提交了 gradlew 与 gradlew.bat，Linux 上两者都在，
 # 按存在性会选中 .bat 而 exit 126（run 45821463902 实测）。
 case "$(uname -s 2>/dev/null)" in
-  MINGW*|MSYS*|CYGWIN*) GRADLE="./gradlew.bat" ;;
-  *)                    GRADLE="bash ./gradlew" ;;   # 用 bash 调用，绕开可执行位
+  MINGW*|MSYS*|CYGWIN*) GRADLE="./gradlew.bat --console=plain" ;;
+  *)                    GRADLE="bash tools/run-ci-gradle.sh" ;;   # 用 bash 调用，绕开可执行位
 esac
 echo "using gradle wrapper: $GRADLE"
 
 echo "== E. prefetch failure, then real Gradle still runs =="
-# 模拟 Maven 429：把 HOME 隔离 + 代理指向不可路由端口
+# 隔离预取目录，模拟 Maven 429。
 work="$(mktemp -d)"
 # 转绝对路径：下面会改 HOME，相对路径会失效
 work="$(cd "$work" && pwd)"
 export HOME="$work/home"
-mkdir -p "$HOME"
+# Stub only curl in the prefetch subprocess. A runner's NO_PROXY can bypass a dummy proxy.
+mkdir -p "$HOME" "$work/unavailable"
+printf '%s\n' '#!/usr/bin/env bash' 'echo "HTTP 429" >&2' 'exit 22' > "$work/unavailable/curl"
+chmod +x "$work/unavailable/curl"
 
-HTTPS_PROXY="http://127.0.0.1:9" HTTP_PROXY="http://127.0.0.1:9" \
+PATH="$work/unavailable:$PATH" \
   bash "$SCRIPT" > "$work/prefetch.log" 2>&1
 prefetch_code=$?
 echo "prefetch exit=$prefetch_code"
@@ -72,7 +75,7 @@ KT
 
 JAVA_HOME="${JAVA_HOME:-C:/tools/jdk-21}" \
 ANDROID_HOME="${ANDROID_HOME:-D:/snh/.tools/android-sdk}" \
-  $GRADLE --no-daemon --console=plain :app:testDebugUnitTest \
+  $GRADLE --no-daemon :app:testDebugUnitTest \
   --tests 'com.tabula.v3.CiPrefetchProbeTest' > "$work/fail.log" 2>&1
 fail_code=$?
 rm -f "$probe"

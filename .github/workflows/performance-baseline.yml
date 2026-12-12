@@ -41,11 +41,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
-        with:
-          distribution: temurin
-          java-version: '17'
-          cache: gradle
+      - uses: ./.github/actions/android-build
       - name: Validate report logic
         run: python -m unittest discover benchmark/scripts/tests -v
       - name: Prepare fixed SDK and fixture encoder
