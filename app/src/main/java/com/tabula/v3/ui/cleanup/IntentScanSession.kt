@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import com.tabula.v3.data.cleanup.cleanupIdentityKey
 import com.tabula.v3.data.intent.CheckpointResult
 import com.tabula.v3.data.intent.IntentBatch
 import com.tabula.v3.data.intent.IntentBatchProgress
@@ -14,6 +15,7 @@ import com.tabula.v3.data.intent.IntentSelectionSnapshot
 import com.tabula.v3.data.intent.IntentTesseractFactory
 import com.tabula.v3.data.intent.PausedIntentScan
 import com.tabula.v3.data.intent.fast.FastTextScreening
+import com.tabula.v3.data.intent.discardReplacedEvidence
 import com.tabula.v3.data.intent.intentIdentityOf
 import com.tabula.v3.data.intent.resumeLocalIntentChecks
 import com.tabula.v3.data.intent.selectionImages
@@ -210,6 +212,9 @@ internal class IntentScanSession(
         val selectedKeys = intentBatchSelectedKeys
         // Fully materialize only checkpoints. A tap on a published row carries just one candidate.
         val checked = if (changed == null) localIntentChecks.values.toList() else null
+        // An immediate exit can checkpoint a smaller list before analysis rechecks a replacement.
+        // Retire its stale evidence before losing the old row that recorded the date change.
+        val pendingChanges = if (checked == null) emptySet() else changedIntentMediaKeys
         scope.launch(NonCancellable, start = CoroutineStart.UNDISPATCHED) {
             val result = runtime.persistence.write(revision) {
                 if (changed != null) {
@@ -219,6 +224,18 @@ internal class IntentScanSession(
                         runtime.store.saveSelection(
                             sources, changed, intentIdentityOf(changed) in selectedKeys, engineId, aggressive
                         )
+                    }
+                }
+                if (pendingChanges.isNotEmpty()) {
+                    val unverified = withContext(Dispatchers.Default) {
+                        val pending = pendingChanges.toMutableSet()
+                        checkNotNull(checked).forEach { pending.remove(intentIdentityOf(it)) }
+                        scan.images.filter { cleanupIdentityKey(it) in pending }
+                    }
+                    try {
+                        discardReplacedEvidence(unverified, runtime.verdictCache, runtime.ocrCache)
+                    } catch (_: android.database.sqlite.SQLiteException) {
+                        return@write CheckpointResult.FAILED
                     }
                 }
                 val selected = withContext(Dispatchers.Default) {

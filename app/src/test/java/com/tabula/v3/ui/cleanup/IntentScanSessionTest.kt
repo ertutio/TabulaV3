@@ -153,6 +153,33 @@ class IntentScanSessionTest {
     }
 
     @Test
+    fun leavingBeforeAReplacementIsRecheckedCannotLoseItsOnlyVersionWarning() = runBlocking {
+        assertTrue(db.activate(source))
+        assertTrue(db.save(source, checks, original.associateBy(::cleanupIdentityKey), null, engine))
+        val oldText = OcrResult.Success(listOf("合成测试资料"), 0.9f)
+        for (image in original) {
+            val fingerprint = IntentOcrCache.fingerprint(image)
+            runtime.ocrCache.write(engine, fingerprint, oldText) { true }
+            runtime.verdictCache.write(cleanupIdentityKey(image), local, fingerprint, engine, "assist-off")
+        }
+        val session = open()
+        session.beforeMediaRefresh()
+        available = listOf(original.first().copy(dateAdded = 41)) + original.drop(1)
+        session.afterMediaRefresh(7) { error("Same source") }
+        session.leaveIntentBatch()
+        runtime.persistence.exclusive { Unit }
+        val restored = checkNotNull(db.restore(source, available, engine, System.currentTimeMillis()))
+        assertEquals(original.drop(1).map(::cleanupIdentityKey).toSet(), restored.selections.keys)
+        val image = available.first()
+        val fingerprint = IntentOcrCache.fingerprint(image)
+        assertNull(runtime.ocrCache.read(engine, fingerprint))
+        assertNull(runtime.verdictCache.read(cleanupIdentityKey(image), fingerprint, engine, "assist-off"))
+        for (unmodified in available.drop(1)) {
+            assertEquals(oldText, runtime.ocrCache.read(engine, IntentOcrCache.fingerprint(unmodified)))
+        }
+    }
+
+    @Test
     fun changingServiceOrPausingUsesTheSameSelectionAndNeverGrantsANewProvider() = runBlocking {
         prefs.intentAssistService = IntentAssistService.DEEPSEEK
         assertTrue(db.activate(source))

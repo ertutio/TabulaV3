@@ -763,6 +763,82 @@ class IntentVerdictCacheTest {
     }
 
     @Test
+    fun aReplacedRowCannotSendThePreviousPhotosCachedTextToAnotherService() = runBlocking {
+        val original = photo(947)
+        val replacement = original.copy(dateAdded = now)
+        val identity = IntentBatchBuilder.cleanupIdentity(original)
+        val source = setOf("external_primary|dcim/screenshots")
+        val store = IntentReviewSessionStore(context)
+        val raw = IntentOcrCache(context)
+        val recognizer = TestRecognizer { call ->
+            if (call == 1) OcrResult.Success(listOf("今天讨论界面布局"), 0.9f) else expiredCoupon
+        }
+        var sends = 0
+        val assistant = object : TextAssist {
+            override val isEnabled = true
+            override suspend fun classify(snippet: IntentTextSanitizer.SanitizedSnippet): AssistSuggestion {
+                sends++
+                return AssistSuggestion(IntentRecommendation.KEEP, "")
+            }
+        }
+        try {
+            assertTrue(store.activate(source))
+            val first = IntentBatchAnalyzer(context, recognizer, cache, ocrCache = raw)
+                .analyze(listOf(original), 10, now)
+            assertEquals(IntentRecommendation.UNCERTAIN, first.checkedCandidates.single().verdict.recommendation)
+            assertTrue(store.save(source, first.checkedCandidates, mapOf(identity to original), identity, recognizer.engineId))
+            val loaded = checkNotNull(store.restore(source, listOf(replacement), recognizer.engineId, now))
+            assertEquals(setOf(identity), loaded.changedMediaKeys)
+            assertTrue(loaded.checked.isEmpty() && loaded.selections.isEmpty())
+            assertEquals(fingerprint(original), fingerprint(replacement))
+            val again = IntentBatchAnalyzer(
+                context, recognizer, cache, assistant, assistCachePrefix = "assist-opencode-go", ocrCache = raw
+            ).analyze(
+                listOf(replacement), 10, now, allowTextAssist = true, reviewSource = source,
+                reviewSession = store, changedMediaKeys = loaded.changedMediaKeys
+            )
+            assertEquals("The previous picture cannot supply a review request", 0, sends)
+            assertEquals(1, again.ocrAttemptCount)
+            assertEquals(IntentRecommendation.RECOMMEND, again.checkedCandidates.single().verdict.recommendation)
+            assertEquals(expiredCoupon, raw.read(recognizer.engineId, fingerprint(replacement)))
+            val next = IntentBatchAnalyzer(context, recognizer, cache, ocrCache = raw)
+                .analyze(listOf(replacement), 10, now)
+            assertEquals(0, next.ocrAttemptCount)
+            assertEquals(2, recognizer.calls)
+        } finally {
+            store.close()
+            raw.close()
+        }
+    }
+
+    @Test
+    fun aFailedRecheckCannotResurrectAnEarlierImageOrInvalidateItsCrossVolumePeer() = runBlocking {
+        val original = photo(948)
+        val peer = original.copy(volumeName = "sd-card")
+        val replacement = original.copy(dateAdded = now)
+        val identity = IntentBatchBuilder.cleanupIdentity(replacement)
+        val peerKey = IntentBatchBuilder.cleanupIdentity(peer)
+        val recognizer = TestRecognizer { OcrResult.Failed("transient") }
+        val raw = IntentOcrCache(context)
+        try {
+            for (image in listOf(original, peer)) {
+                raw.write(recognizer.engineId, fingerprint(image), expiredCoupon) { true }
+                cache.write(IntentBatchBuilder.cleanupIdentity(image), verdict.copy(assistantUsed = true),
+                    fingerprint(image), recognizer.engineId, "assist-on")
+            }
+            val analysis = IntentBatchAnalyzer(context, recognizer, cache, ocrCache = raw)
+                .analyze(listOf(replacement), 10, now, changedMediaKeys = setOf(identity))
+            assertEquals(1, analysis.ocrAttemptCount)
+            assertNull(raw.read(recognizer.engineId, fingerprint(replacement)))
+            assertNull(cache.read(identity, fingerprint(replacement), recognizer.engineId, "assist-on", now))
+            assertEquals(expiredCoupon, raw.read(recognizer.engineId, fingerprint(peer)))
+            assertTrue(cache.read(peerKey, fingerprint(peer), recognizer.engineId, "assist-on", now)!!.assistantUsed)
+        } finally {
+            raw.close()
+        }
+    }
+
+    @Test
     fun changedSavedTimeBypassesLegacyVerdictAndDecodeFailureIsNotCheckpointed() = runBlocking {
         val original = photo(901L)
         val edited = original.copy(dateAdded = original.dateAdded + 86_400_000L)

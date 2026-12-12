@@ -12,6 +12,16 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
+internal suspend fun discardReplacedEvidence(
+    images: List<ImageFile>, cache: IntentVerdictCache, ocrCache: IntentOcrCache?
+) {
+    if (images.isEmpty()) return
+    withContext(Dispatchers.IO) {
+        ocrCache?.discard(images.mapTo(mutableSetOf(), IntentOcrCache::fingerprint))
+        cache.invalidate(images.mapTo(mutableSetOf(), IntentBatchBuilder::cleanupIdentity))
+    }
+}
+
 sealed interface IntentBatchProgress {
     data object Preparing : IntentBatchProgress
     data class Checking(
@@ -244,6 +254,16 @@ class IntentBatchAnalyzer(
         )
 
         if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
+        if (changedMediaKeys.isNotEmpty()) {
+            // DATE_ADDED is in the durable checkpoint, but not in the 4.0.10 OCR fingerprint.
+            // Retire the mismatched slots before either local recognition or text refinement,
+            // even when a later segment is paused. A rechecked prefix already has fresh evidence.
+            val replaced = images.subList(previouslyProcessed, images.size).filter {
+                IntentBatchBuilder.cleanupIdentity(it) in changedMediaKeys
+            }
+            discardReplacedEvidence(replaced, cache, ocrCache)
+            if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
+        }
         val initializationStart = timings?.let { System.nanoTime() }
         val engineAvailable = (previouslyChecked.isNotEmpty() && previouslyProcessed == images.size) || recognizer.isAvailable
         if (timings != null && initializationStart != null) {
@@ -629,7 +649,7 @@ class IntentBatchAnalyzer(
 
     /** 撤回权限 / 文件已删除时让该张的缓存立刻失效。 */
     fun invalidate(images: Collection<ImageFile>) {
-        images.forEach { cache.invalidate(IntentBatchBuilder.cleanupIdentity(it)) }
+        if (images.isNotEmpty()) cache.invalidate(images.mapTo(mutableSetOf(), IntentBatchBuilder::cleanupIdentity))
     }
 
     private suspend fun recognizeOne(image: ImageFile, timings: Timings?): OcrResult {

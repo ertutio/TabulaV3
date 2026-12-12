@@ -32,6 +32,8 @@ internal fun IntentScanSession.dropInvalidSelectionsOnRefresh() {
         fresh[identity]?.let(snapshot::matches) == true
     }.keys
     if (removed.isEmpty()) return
+    // Persisting the lost selection can remove the only row that proves a replacement.
+    changedIntentMediaKeys += removed.filter { it in fresh }
     intentSelectionNotice = removedSelectionNotice(removed, scan.images)
     intentBatchSelectedKeys -= removed
     intentScan = scan.copy(pendingSelections = scan.pendingSelections - removed)
@@ -147,6 +149,7 @@ internal fun IntentScanSession.reconcilePublishedIntentScan() {
         val key = cleanupIdentityKey(original)
         key.takeIf { freshByKey[key]?.let { it.dateAdded != original.dateAdded } == true }
     }
+    changedIntentMediaKeys += changedSavedTime
     val readCache = scan.cacheReader ?: runtime.verdictCache.snapshotReader()
     // The cache fingerprint covers content bytes. Saved-time changes also require a fresh verdict.
     val cacheReader = if (changedSavedTime.isEmpty()) readCache else { key, fingerprint, engine, assist, now ->

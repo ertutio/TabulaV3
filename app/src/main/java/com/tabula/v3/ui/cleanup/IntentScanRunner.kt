@@ -117,6 +117,8 @@ internal fun IntentScanSession.runIntentBatchAnalysis(
 
     intentBatchJob = scope.launch {
         try {
+            // Finish a queued invalidation before a new recognition can write the same slot.
+            if (changedMedia.isNotEmpty()) runtime.persistence.exclusive { Unit }
             var scan = initialScan
             if (scan.images.isEmpty()) {
                 if (runtime.generation.get() == generationAtStart) {
@@ -195,7 +197,9 @@ internal fun IntentScanSession.runIntentBatchAnalysis(
                         onLocalChecked = { candidate ->
                             withContext(Dispatchers.Main.immediate) {
                                 if (runtime.generation.get() == generationAtStart) {
-                                    localIntentChecks[intentIdentityOf(candidate)] = candidate
+                                    val key = intentIdentityOf(candidate)
+                                    localIntentChecks[key] = candidate
+                                    if (key in changedIntentMediaKeys) changedIntentMediaKeys -= key
                                 }
                             }
                         },
