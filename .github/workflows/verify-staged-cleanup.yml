@@ -304,7 +304,9 @@ jobs:
           cores: 2
           ram-size: 3072M
           disk-size: 8G
-          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
+          # Cards explicitly enable the same API 36 glass shader as glass-edge.
+          # Keep the performance, continuity and shortcut suites on their original renderer.
+          emulator-options: -no-window -gpu ${{ inputs.cleanup_suite == 'cards' && 'lavapipe' || 'swiftshader' }} -no-snapshot -noaudio -no-boot-anim -no-metrics
           disable-animations: true
           script: bash tools/run-cleanup-checks.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
