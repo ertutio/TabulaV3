@@ -587,7 +587,14 @@ class B2MediaAccessRevisionDeviceTest {
             ui.findAll(ui.ins.uiAutomation.rootInActiveWindow, name, rows)
             val row = rows.single { it.contentDescription?.toString() == name && it.parent?.isClickable == true }
             ui.clickNode(row, "partial-ocr-pick-${index + 1}")
-            ui.waitFor("已选 ${index + 1} 张")
+            ui.await("partial selection ${index + 1}", {
+                if (Build.VERSION.SDK_INT >= 33) ui.ins.uiAutomation.clearCache()
+                val root = ui.ins.uiAutomation.rootInActiveWindow
+                val selected = mutableListOf<AccessibilityNodeInfo>()
+                ui.findAll(root, name, selected)
+                ui.find(root, "已选 ${index + 1} 张") != null &&
+                    selected.any { it.contentDescription?.toString() == name && it.parent?.isChecked == true }
+            })
         }
 
         narrowSelectionToB1("partial-ocr-narrow")

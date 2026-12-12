@@ -335,7 +335,21 @@ class IntentBatchPageFlowTest {
 
     private fun screenHeightPx(): Int = ctx.resources.displayMetrics.heightPixels
 
-    private fun hasActionableIntentPhoto(fixtureNames: Set<String>): Boolean {
+    private fun hasActionableIntentRow(fixtureNames: Set<String>): Boolean {
+        fun containsCandidate(node: AccessibilityNodeInfo, insideCheckbox: Boolean): Boolean {
+            val actionable = insideCheckbox || (
+                node.isVisibleToUser && node.isEnabled && node.isCheckable && node.isClickable &&
+                    node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
+                )
+            if (actionable && node.contentDescription?.toString() in fixtureNames) return true
+            return (0 until node.childCount).any { index ->
+                node.getChild(index)?.let { containsCandidate(it, actionable) } == true
+            }
+        }
+        return ins.uiAutomation.rootInActiveWindow?.let { containsCandidate(it, false) } == true
+    }
+
+    private fun hasActionableIntentCard(fixtureNames: Set<String>): Boolean {
         val card = PartialSelectionUi.find(ins.uiAutomation.rootInActiveWindow, "当前候选 ") ?: return false
         return card.isVisibleToUser && card.isEnabled &&
             card.contentDescription?.toString()?.removePrefix("当前候选 ") in fixtureNames &&
@@ -662,7 +676,7 @@ class IntentBatchPageFlowTest {
             val deadline = started + 180_000L
             var firstReadyMs: Long? = null
             while (now() < deadline) {
-                if (hasActionableIntentPhoto(fixtureNames)) {
+                if (hasActionableIntentCard(fixtureNames)) {
                     firstReadyMs = now() - started
                     break
                 }
@@ -924,7 +938,11 @@ class IntentBatchPageFlowTest {
             assertTrue("Oldest seven entries should be evicted", seeded.take(7).none { it in keys })
             assertTrue(seeded.drop(7).all { it in keys })
             assertTrue(ordered.take(8).all { cleanupIdentityKey(it) in keys })
-            assertTrue(hasActionableIntentPhoto(images.keys))
+            val published = ordered.take(8).mapTo(mutableSetOf()) { it.displayName }
+            assertTrue(images.keys.containsAll(published))
+            PartialSelectionUi.await("selectable row in the first eight checks", {
+                hasActionableIntentRow(published)
+            }, timeoutMs = 5000)
             captureScanAllEvidence(ins, ctx, "early-capacity")
             release.countDown()
             waitForTextContaining("扫描下一段")
