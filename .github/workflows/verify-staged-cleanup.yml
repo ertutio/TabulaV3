@@ -9,7 +9,7 @@ on:
         description: 'Run the standard suite or a focused check on disposable synthetic photos'
         type: choice
         default: standard
-        options: [standard, continuity]
+        options: [standard, continuity, rows]
 
 env:
   STAGED_CLEANUP_BASELINE: da503f52fd68bdc0dd74202acd4f9d46316a9aee
@@ -281,7 +281,7 @@ jobs:
           if-no-files-found: warn
 
   focused:
-    if: inputs.cleanup_suite == 'continuity'
+    if: inputs.cleanup_suite == 'continuity' || inputs.cleanup_suite == 'rows'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 35
