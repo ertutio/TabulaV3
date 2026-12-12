@@ -281,12 +281,21 @@ internal class IntentScanSession(
         review.restore(null)
         intentBatchProgress = IntentBatchProgress.Preparing
         intentBatchJob = scope.launch {
+            var selectionSaved = true
             val saved = runtime.persistence.exclusive {
-                if (!runtime.store.activate(sources)) null
-                else runtime.store.restore(
+                if (!runtime.store.activate(sources)) return@exclusive null
+                val state = runtime.store.restore(
                     sources, fresh, IntentTesseractFactory.get(context).engineId, now,
                     activeProvider = review.provider, aggressive = aggressiveRules
-                )
+                ) ?: return@exclusive null
+                if (state.unavailableSelectionCount + state.protectedSelectionCount > 0 &&
+                    intentMediaReady() && sources == preferences.stagedCleanupSourceKeys
+                ) {
+                    selectionSaved = runtime.store.discardInvalidPicks(sources, state) {
+                        generation == runtime.generation.get()
+                    }
+                }
+                state
             }
             if (runtime.generation.get() != generation || !intentMediaReady() ||
                 sources != preferences.stagedCleanupSourceKeys
@@ -300,8 +309,14 @@ internal class IntentScanSession(
             intentCardKey = saved?.cursor
             restoredIntentCardKey = saved?.cursor
             intentRecoveredCount = checked.size
-            intentSelectionNotice = saved?.protectedSelectionCount?.takeIf { it > 0 }?.let {
-                "$it 张照片仍需保留，已从待清单移除"
+            val protected = saved?.protectedSelectionCount ?: 0
+            val unavailable = saved?.unavailableSelectionCount ?: 0
+            intentSelectionNotice = when {
+                !selectionSaved -> "失效照片已取消勾选，但进度未保存，请检查存储空间后重试"
+                protected > 0 && unavailable > 0 -> "$protected 张照片仍需保留，$unavailable 张已失效，已取消勾选"
+                protected > 0 -> "$protected 张照片仍需保留，已从待清单移除"
+                unavailable > 0 -> "$unavailable 张已选照片已失效，已取消勾选"
+                else -> null
             }
             changedIntentMediaKeys = saved?.changedMediaKeys.orEmpty()
             review.restore(saved)

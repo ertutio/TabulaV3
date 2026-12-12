@@ -167,6 +167,32 @@ class IntentReviewSessionStoreTest {
     }
 
     @Test
+    fun narrowingAccessRollsBackIfTheSourceOrGenerationChangesAndKeepsReviewEvidence() = runBlocking {
+        val photos = listOf(image(1), image(2), image(3))
+        val keys = photos.associateBy(::cleanupIdentityKey)
+        val store = IntentReviewSessionStore(context)
+        assertTrue(store.activate(source))
+        assertTrue(store.save(source, photos.map { candidate(it) }, keys, cleanupIdentityKey(photos.last()), engine))
+        assertTrue(store.writeReview(source, photos.last(), engine, "one", completed) { true })
+        val firstOnly = requireNotNull(store.restore(source, photos.take(1), engine, now))
+        assertEquals(2, firstOnly.unavailableSelectionCount)
+        assertFalse(store.discardInvalidPicks(setOf("different"), firstOnly) { true })
+        var checks = 0
+        assertFalse(store.discardInvalidPicks(source, firstOnly) { ++checks == 1 })
+        assertEquals(2, checks)
+        val before = requireNotNull(store.restore(source, photos, engine, now))
+        assertEquals(keys.keys, before.selections.keys)
+        assertEquals(cleanupIdentityKey(photos.last()), before.cursor)
+        assertTrue(store.discardInvalidPicks(source, firstOnly) { true })
+        val after = requireNotNull(store.restore(source, photos, engine, now))
+        assertEquals(firstOnly.selections.keys, after.selections.keys)
+        assertNull(after.cursor)
+        assertEquals(before.checked, after.checked)
+        assertEquals(completed, store.readReview(source, photos.last(), engine, "one", now)?.verdict)
+        store.close()
+    }
+
+    @Test
     fun switchingSourcePreservesReviewsForMatchingMediaAndClearingErasesThem() = runBlocking {
         val photo = image(1)
         val unfinished = image(2)

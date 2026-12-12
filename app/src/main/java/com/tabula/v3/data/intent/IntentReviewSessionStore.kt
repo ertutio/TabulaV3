@@ -27,7 +27,8 @@ class IntentReviewSessionStore internal constructor(context: Context) {
         val reviewCounts: Map<String, ReviewCounts>,
         val changedMediaKeys: Set<String>,
         val completedReviews: Map<String, Map<String, IntentVerdict>>,
-        val protectedSelectionCount: Int = 0
+        val protectedSelectionCount: Int = 0,
+        val unavailableSelectionCount: Int = 0
     )
 
     data class ReviewCounts(val completed: Int = 0, val unfinished: Int = 0)
@@ -203,15 +204,17 @@ class IntentReviewSessionStore internal constructor(context: Context) {
         var cursor: String? = null
         val changedMediaKeys = mutableSetOf<String>()
         var protectedSelectionCount = 0
+        var unavailableSelectionCount = 0
         db.rawQuery(
             "SELECT identity, fingerprint, date_added, selected, verdict FROM local_check ORDER BY ordinal",
             null
         ).use { rows ->
             while (rows.moveToNext()) {
                 val key = rows.getString(0)
-                val image = accessible[key] ?: continue
-                if (!rows.matches(image)) {
-                    changedMediaKeys += key
+                val image = accessible[key]
+                if (image == null || !rows.matches(image)) {
+                    if (image != null) changedMediaKeys += key
+                    if (rows.getInt(3) == 1) unavailableSelectionCount++
                     continue
                 }
                 val verdict = decodeVerdict(rows.getString(4))
@@ -250,7 +253,33 @@ class IntentReviewSessionStore internal constructor(context: Context) {
                 if (cursor == key) cursor = null
             }
         }
-        Saved(checked, selections, cursor, counts, changedMediaKeys, completedReviews, protectedSelectionCount)
+        Saved(checked, selections, cursor, counts, changedMediaKeys, completedReviews,
+            protectedSelectionCount, unavailableSelectionCount)
+    }
+
+    /**
+     * Only a full batch open may retire picks. A ranking query sees a subset and stays read-only.
+     * The caller holds the persistence queue from restore through this edit. Keep all evidence so
+     * granting access again can reuse an unchanged photo without reselecting it.
+     */
+    internal suspend fun discardInvalidPicks(
+        sourceKeys: Set<String>, saved: Saved, isCurrent: () -> Boolean
+    ): Boolean = onDisk(false) { db ->
+        if (!isCurrent() || db.activeSource() != sourceFingerprint(sourceKeys)) return@onDisk false
+        val invalid = mutableListOf<String>()
+        db.rawQuery("SELECT identity FROM local_check WHERE selected = 1", null).use { rows ->
+            while (rows.moveToNext()) {
+                val key = rows.getString(0)
+                if (key !in saved.selections) invalid += key
+            }
+        }
+        if (invalid.size != saved.protectedSelectionCount + saved.unavailableSelectionCount) return@onDisk false
+        val deselect = ContentValues().apply { put("selected", false) }
+        for (key in invalid) {
+            if (db.update("local_check", deselect, "identity = ?", arrayOf(key)) != 1) return@onDisk false
+        }
+        if (saved.cursor == null) db.execSQL("UPDATE session SET cursor_key = NULL WHERE id = 1")
+        isCurrent()
     }
 
     suspend fun readReview(

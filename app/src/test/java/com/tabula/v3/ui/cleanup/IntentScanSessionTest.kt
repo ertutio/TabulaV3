@@ -218,6 +218,27 @@ class IntentScanSessionTest {
     }
 
     @Test
+    fun reopeningWithNarrowerAccessForgetsOnlyInvalidPicksEvenBeforeANormalExit() = runBlocking {
+        assertTrue(db.activate(source))
+        val saved = original.take(2).associateBy(::cleanupIdentityKey)
+        assertTrue(db.save(source, checks, saved, cleanupIdentityKey(original.first()), engine))
+        // A read-only home ranking sees a subset. It cannot modify the batch.
+        val visible = original.take(1)
+        db.restore(source, visible, engine, System.currentTimeMillis())
+        assertEquals(saved.keys, db.restore(source, original, engine, System.currentTimeMillis())?.selections?.keys)
+        available = visible
+        val session = open()
+        val keep = setOf(cleanupIdentityKey(visible.first()))
+        assertEquals(keep, session.intentBatchSelectedKeys)
+        // No onStop or voluntary exit. Another process can immediately get wider access.
+        val restored = requireNotNull(db.restore(source, original, engine, System.currentTimeMillis()))
+        assertEquals(keep, restored.selections.keys)
+        assertEquals(3, restored.checked.size)
+        assertEquals(keep.single(), restored.cursor)
+        assertEquals("1 张已选照片已失效，已取消勾选", session.intentSelectionNotice)
+    }
+
+    @Test
     fun partialAccessDropsOnlyRevokedPicksAndDoesNotRestoreThemOnRegrant() = runBlocking {
         assertTrue(db.activate(source))
         assertTrue(db.save(source, checks, emptyMap(), null, engine))
