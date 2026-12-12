@@ -529,13 +529,25 @@ class B2MediaAccessRevisionDeviceTest {
         assertTrue(
             "暂存清理候选页必须能打开凑一批",
             ui.tapAnyScrollableToMarker(
-                candidates = listOf("按整理目的凑一批"),
-                verifyMarker = "仅本地",
+                candidates = listOf("按内容"),
+                verifyMarker = "整理选项",
                 tag = "partial-ocr-open-batch"
             )
         )
+        ui.tap("整理选项")
+        ui.tap("切换到列表浏览")
         ui.waitFor("本地检查完成", timeoutMs = 60000)
+        // The list moves as the scan finishes. Click the actual button ancestor,
+        // not screen coordinates captured before the progress header collapsed.
+        fun press(label: String) {
+            if (Build.VERSION.SDK_INT >= 33) ui.ins.uiAutomation.clearCache()
+            ui.clickNode(ui.waitFor(label), "partial-ocr-$label")
+        }
+        press("查看检查详情")
+        ui.waitFor("收起检查详情")
         ui.waitFor("本地识别 2 张")
+        press("收起检查详情")
+        ui.waitFor("查看检查详情")
         ui.waitFor("候选 2 张")
         B_NAMES.forEach { ui.waitFor(it) }
 
@@ -570,13 +582,24 @@ class B2MediaAccessRevisionDeviceTest {
         val originalIds = runBlocking { recycleBin.loadRecycleBin().map { it.id } }
         assertTrue("独立验收的回收站初始应为空", originalIds.isEmpty())
         B_NAMES.forEachIndexed { index, name ->
-            ui.clickNode(ui.waitFor(name), "partial-ocr-pick-${index + 1}")
-            ui.waitFor("已选 ${index + 1} 张")
+            // A substring match also finds "预览 <name>", which opens the viewer.
+            val rows = mutableListOf<AccessibilityNodeInfo>()
+            ui.findAll(ui.ins.uiAutomation.rootInActiveWindow, name, rows)
+            val row = rows.single { it.contentDescription?.toString() == name && it.parent?.isClickable == true }
+            ui.clickNode(row, "partial-ocr-pick-${index + 1}")
+            ui.await("partial selection ${index + 1}", {
+                if (Build.VERSION.SDK_INT >= 33) ui.ins.uiAutomation.clearCache()
+                val root = ui.ins.uiAutomation.rootInActiveWindow
+                val selected = mutableListOf<AccessibilityNodeInfo>()
+                ui.findAll(root, name, selected)
+                ui.find(root, "已选 ${index + 1} 张") != null &&
+                    selected.any { it.contentDescription?.toString() == name && it.parent?.isChecked == true }
+            })
         }
 
         narrowSelectionToB1("partial-ocr-narrow")
         ui.launch()
-        ui.waitFor("仅本地")
+        ui.waitFor("整理选项")
         assertEquals("收窄授权后必须返回同进程的批次页", pid, appPid())
         ui.waitFor("本地检查完成")
         ui.waitFor("候选 1 张")

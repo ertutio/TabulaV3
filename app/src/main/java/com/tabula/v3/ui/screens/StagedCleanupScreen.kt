@@ -5,6 +5,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -136,7 +138,7 @@ fun StagedCleanupSourcePickerContent(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("优先展示整理建议", color = textColor, fontSize = 14.sp, modifier = Modifier.weight(1f))
+            Text("首页优先显示建议", color = textColor, fontSize = 14.sp, modifier = Modifier.weight(1f))
             Switch(checked = preferIntentRanking, onCheckedChange = onPreferIntentRankingChange)
         }
 
@@ -273,7 +275,7 @@ internal fun StagedCleanupTabs(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).selectableGroup(),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        listOf("按存入天数" to onSelectByAge, "按整理目的凑一批" to onSelectIntent)
+        listOf("按时间" to onSelectByAge, "按内容" to onSelectIntent)
             .forEachIndexed { index, (label, onSelect) ->
                 val selected = (index == 1) == intentSelected
                 val enabled = index == 0 || intentEnabled
@@ -332,6 +334,8 @@ fun StagedCleanupCandidateContent(
     val accentColor = Color(0xFF007AFF)
     val imageLoader = remember(context) { CoilSetup.getImageLoader(context) }
 
+    val compactTray = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp /
+        androidx.compose.ui.platform.LocalDensity.current.fontScale < 290
     var sourcesExpanded by remember { mutableStateOf(false) }
 
     Column(
@@ -554,7 +558,8 @@ fun StagedCleanupCandidateContent(
                             }) {
                                 Text(
                                     text = if (selectedIdentityKeys.isEmpty()) {
-                                        "全选超过 ${StagedCleanupRules.DEFAULT_RETENTION_DAYS} 天的"
+                                        if (compactTray) "全选 ${StagedCleanupRules.DEFAULT_RETENTION_DAYS} 天前"
+                                        else "全选超过 ${StagedCleanupRules.DEFAULT_RETENTION_DAYS} 天的"
                                     } else {
                                         "取消全选"
                                     },
@@ -569,7 +574,7 @@ fun StagedCleanupCandidateContent(
                                 },
                                 enabled = !isSaving
                             ) {
-                                Text("这次先不看", color = secondaryTextColor, fontSize = 13.sp)
+                                Text(if (compactTray) "本次跳过" else "这次先不看", color = secondaryTextColor, fontSize = 13.sp)
                             }
                         }
 
@@ -586,7 +591,8 @@ fun StagedCleanupCandidateContent(
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text(
-                                    text = "长期保留这 ${selectedIdentityKeys.size} 张（以后不再提示）",
+                                    text = if (compactTray) "长期保留这 ${selectedIdentityKeys.size} 张"
+                                        else "长期保留这 ${selectedIdentityKeys.size} 张（以后不再提示）",
                                     color = secondaryTextColor,
                                     fontSize = 12.sp
                                 )
@@ -621,7 +627,7 @@ fun StagedCleanupCandidateContent(
                             } else {
                                 Text(
                                     text = if (selectedIdentityKeys.isEmpty()) {
-                                        "选择要移入回收站的照片"
+                                        if (compactTray) "移入回收站" else "选择要移入回收站的照片"
                                     } else {
                                         "移入回收站（${selectedIdentityKeys.size} 张）"
                                     },
@@ -632,7 +638,7 @@ fun StagedCleanupCandidateContent(
                         }
 
                         Text(
-                            text = "移入回收站后可在回收站恢复，不会立刻删除文件。",
+                            text = if (compactTray) "可从回收站恢复" else "移入回收站后可在回收站恢复，不会立刻删除文件。",
                             color = secondaryTextColor,
                             fontSize = 11.sp,
                             modifier = Modifier
@@ -684,6 +690,7 @@ private fun StagedCleanupSectionHeader(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StagedCleanupDaySection(
     group: StagedCleanupDayGroup,
@@ -704,7 +711,8 @@ private fun StagedCleanupDaySection(
 
     Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
         if (showDateInHeader) {
-            Row(
+            // Keep the day action intact when accessibility fonts leave too little space.
+            FlowRow(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable {
@@ -712,8 +720,7 @@ private fun StagedCleanupDaySection(
                         onToggleGroup(group.images, !allSelected)
                     }
                     .padding(vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
                     text = formatDay(group.dayStartMillis),

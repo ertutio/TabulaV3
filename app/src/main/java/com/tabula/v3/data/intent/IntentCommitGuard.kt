@@ -19,7 +19,7 @@ import com.tabula.v3.data.model.ImageFile
  *
  * ## 复核用的身份
  *
- * 「完整媒体身份」= 卷 + ID + 内容版本（size + dateModified）+ 相对路径。
+ * 「完整媒体身份」= 卷 + ID + 内容版本（size + dateModified）+ 存入时间 + 来源范围。
  * 只比较 ID 不够：同一 ID 可能被重写（size/dateModified 变），也可能因为
  * 存储卷重挂导致 ID 复用。
  */
@@ -33,7 +33,7 @@ object IntentCommitGuard {
         /** 当前图库里看不到这张（权限撤回 / 已删除 / 卷不可访问）。 */
         MISSING,
 
-        /** 同一 ID 但内容已变（size 或 dateModified 不同）。 */
+        /** 同一 ID 但大小、修改时间或存入时间已变。 */
         CONTENT_CHANGED,
 
         /** 已经不在暂存清理范围内（来源被取消勾选、路径变了）。 */
@@ -114,7 +114,7 @@ object IntentCommitGuard {
                 identity in recycledIdentityKeys -> Outcome.ALREADY_RECYCLED
                 identity in retainedIdentityKeys -> Outcome.RETAINED
                 current == null -> Outcome.MISSING
-                contentDigest(current) != contentDigest(original) -> Outcome.CONTENT_CHANGED
+                !IntentSelectionSnapshot(original).matches(current) -> Outcome.CONTENT_CHANGED
                 !inStagedScope(current, stagedSourceKeys) -> Outcome.OUT_OF_SCOPE
                 protectCandidate(current) -> Outcome.PROTECTED
                 else -> Outcome.ELIGIBLE
@@ -131,7 +131,7 @@ object IntentCommitGuard {
     /** 完整媒体身份：卷 + ID。用于跨来源对账（与 `cleanupIdentityKey` 同口径）。 */
     fun mediaIdentity(image: ImageFile): String = "${image.volumeName ?: ""}|${image.id}"
 
-    /** 内容版本：尺寸 + 修改时间。同一 ID 被重写时一定变化。 */
+    /** 旧版持久化指纹。用于选择资格时另查存入时间，避免改变旧缓存键。 */
     fun contentDigest(image: ImageFile): String = "${image.size}|${image.dateModified}"
 
     /** 是否仍落在本次选定的暂存来源里（卷 + 相对路径，大小写与斜杠归一）。 */

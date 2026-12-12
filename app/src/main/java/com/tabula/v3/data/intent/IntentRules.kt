@@ -24,7 +24,12 @@ import java.util.TimeZone
 object IntentRules {
 
     /** 规则版本：规则改动必须 +1，缓存据此失效（见 [IntentVerdictCache]）。 */
-    const val RULES_VERSION = 3
+    const val RULES_VERSION = 4
+
+    // v3 recorded the same evidence and deadline. Its only incompatible decision was
+    // recommending a still-valid coupon. Adapt that one decision on read, never the OCR.
+    internal fun canReuseEvidence(version: Int): Boolean =
+        version == RULES_VERSION || (RULES_VERSION == 4 && version == 3)
 
     /** 低于这个置信度按「读不清」处理，不进优先批次。 */
     const val MIN_OCR_CONFIDENCE = 0.45f
@@ -433,7 +438,7 @@ object IntentRules {
             IntentCategory.EXPIRED_COUPON -> when (expiry) {
                 ExpiryState.EXPIRED -> IntentRecommendation.RECOMMEND to
                     (dateNote ?: "优惠已过截止时间")
-                ExpiryState.STILL_VALID -> IntentRecommendation.LOWER_PRIORITY to
+                ExpiryState.STILL_VALID -> IntentRecommendation.KEEP to
                     (dateNote ?: "优惠还没到期")
                 ExpiryState.UNKNOWN -> IntentRecommendation.LOWER_PRIORITY to
                     "优惠截图，但没写可核对的截止时间"

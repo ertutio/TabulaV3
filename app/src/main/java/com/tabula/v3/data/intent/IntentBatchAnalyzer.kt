@@ -12,6 +12,16 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
+internal suspend fun discardReplacedEvidence(
+    images: List<ImageFile>, cache: IntentVerdictCache, ocrCache: IntentOcrCache?
+) {
+    if (images.isEmpty()) return
+    withContext(Dispatchers.IO) {
+        ocrCache?.discard(images.mapTo(mutableSetOf(), IntentOcrCache::fingerprint))
+        cache.invalidate(images.mapTo(mutableSetOf(), IntentBatchBuilder::cleanupIdentity))
+    }
+}
+
 sealed interface IntentBatchProgress {
     data object Preparing : IntentBatchProgress
     data class Checking(
@@ -28,7 +38,9 @@ sealed interface IntentBatchProgress {
         val total: Int,
         val waitingIdentities: Set<String>,
         val failed: Int,
-        val requests: Int = 0
+        val requests: Int = 0,
+        val timedOut: Int = 0,
+        val writeFailures: Int = 0
     ) : IntentBatchProgress
     data object Stopped : IntentBatchProgress
 }
@@ -242,6 +254,16 @@ class IntentBatchAnalyzer(
         )
 
         if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
+        if (changedMediaKeys.isNotEmpty()) {
+            // DATE_ADDED is in the durable checkpoint, but not in the 4.0.10 OCR fingerprint.
+            // Retire the mismatched slots before either local recognition or text refinement,
+            // even when a later segment is paused. A rechecked prefix already has fresh evidence.
+            val replaced = images.subList(previouslyProcessed, images.size).filter {
+                IntentBatchBuilder.cleanupIdentity(it) in changedMediaKeys
+            }
+            discardReplacedEvidence(replaced, cache, ocrCache)
+            if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
+        }
         val initializationStart = timings?.let { System.nanoTime() }
         val engineAvailable = (previouslyChecked.isNotEmpty() && previouslyProcessed == images.size) || recognizer.isAvailable
         if (timings != null && initializationStart != null) {
@@ -273,7 +295,7 @@ class IntentBatchAnalyzer(
         }
 
         publishChecked(previouslyChecked.size, initial = true)
-        var firstLocalCandidatePublished = previouslyChecked.any { it.verdict.recommendation.isCleanable }
+        var firstLocalCandidatePublished = previouslyChecked.any { it.verdict.isSelectable }
         var nextLocalPreview = publishLocalBeforeAssist
 
         suspend fun checkpointLatest() {
@@ -288,7 +310,7 @@ class IntentBatchAnalyzer(
             if (assistEnabled && !firstLocalCandidatePublished && previewAt != null && inputs.size >= previewAt) {
                 classifiedPrefix += classify(fromIndex = classifiedPrefix.size)
                 nextLocalPreview = previewAt + publishLocalBeforeAssist!!
-                if (classifiedPrefix.any { it.verdict.recommendation.isCleanable }) {
+                if (classifiedPrefix.any { it.verdict.isSelectable }) {
                     publishResult(result(classifiedPrefix), emptyList(), onPartialResult)
                     firstLocalCandidatePublished = true
                 }
@@ -380,7 +402,7 @@ class IntentBatchAnalyzer(
                 ensureActive()
                 if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
                 classifiedPrefix = classify(fromIndex = 0)
-                if (classifiedPrefix.any { it.verdict.recommendation.isCleanable }) {
+                if (classifiedPrefix.any { it.verdict.isSelectable }) {
                     val partial = result(classifiedPrefix)
                     publishResult(partial, classifiedPrefix, onPartialResult)
                 }
@@ -414,6 +436,8 @@ class IntentBatchAnalyzer(
             }
             var completed = 0
             var failed = 0
+            var timedOut = 0
+            var writeFailures = 0
             reviewed.forEachIndexed { index, candidate ->
                 ensureActive()
                 if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
@@ -508,7 +532,9 @@ class IntentBatchAnalyzer(
                 if (batchGeneration() != startedGeneration) return
                 val snapshot = result(emptyList(), reviewed.toList())
                 publishResult(snapshot, emptyList(), onPartialResult)
-                onProgress?.invoke(IntentBatchProgress.ReviewingText(completed, total, pending.keys.toSet(), failed, assistCount))
+                onProgress?.invoke(IntentBatchProgress.ReviewingText(
+                    completed, total, pending.keys.toSet(), failed, assistCount, timedOut, writeFailures
+                ))
             }
 
             fun storeReviewState(candidate: IntentCandidate, verdict: IntentVerdict, tag: String): Boolean {
@@ -540,6 +566,7 @@ class IntentBatchAnalyzer(
                     continue
                 }
                 if (!persistReview(candidate.image, null, retryPending = retryInterruptedReview)) {
+                    writeFailures++
                     // Without a durable marker we cannot safely distinguish a sent request after reopening.
                     if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
                     pending.remove(identity)
@@ -587,9 +614,11 @@ class IntentBatchAnalyzer(
                         } else {
                             storage = "rejected"
                             if (batchGeneration() != startedGeneration) return@withContext staleAnalysis()
+                            writeFailures++
                             failed++
                         }
                     } else {
+                        if (suggestion.timedOut) timedOut++
                         failed++
                     }
                 } catch (error: CancellationException) {
@@ -620,7 +649,7 @@ class IntentBatchAnalyzer(
 
     /** 撤回权限 / 文件已删除时让该张的缓存立刻失效。 */
     fun invalidate(images: Collection<ImageFile>) {
-        images.forEach { cache.invalidate(IntentBatchBuilder.cleanupIdentity(it)) }
+        if (images.isNotEmpty()) cache.invalidate(images.mapTo(mutableSetOf(), IntentBatchBuilder::cleanupIdentity))
     }
 
     private suspend fun recognizeOne(image: ImageFile, timings: Timings?): OcrResult {

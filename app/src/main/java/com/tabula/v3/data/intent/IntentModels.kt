@@ -138,9 +138,15 @@ data class IntentVerdict(
     val assistantUsed: Boolean = false,
     val recheckAtMillis: Long? = null
 ) {
-    /** 纳入批次时是否计为「排除」而不是「清理推荐」。 */
-    val isProtectionExclusion: Boolean
-        get() = recommendation == IntentRecommendation.KEEP
+    val isSelectable: Boolean
+        get() = recommendation.isCleanable && !category.isExcluded &&
+            !(category == IntentCategory.EXPIRED_COUPON && expiry == ExpiryState.STILL_VALID)
+
+    internal fun withCurrentProtection(): IntentVerdict =
+        if (isSelectable || recommendation == IntentRecommendation.KEEP) this
+        else copy(recommendation = IntentRecommendation.KEEP)
+
+    val isProtectionExclusion: Boolean get() = !isSelectable
 }
 
 /**

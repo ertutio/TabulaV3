@@ -19,6 +19,6 @@ internal fun resumeLocalIntentChecks(
             previous.image.dateAdded != fresh.dateAdded ||
             IntentCommitGuard.contentDigest(previous.image) != IntentCommitGuard.contentDigest(fresh)
         ) return@mapNotNull null
-        previous.copy(image = fresh)
+        previous.copy(image = fresh, verdict = verdict.withCurrentProtection())
     }
 }

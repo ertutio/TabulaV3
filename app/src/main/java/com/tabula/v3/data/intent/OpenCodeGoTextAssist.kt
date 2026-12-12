@@ -171,7 +171,7 @@ class OpenCodeGoTextAssist(
                 else -> "io_error"
             }
             lastFailure = "network"
-            return EMPTY
+            return if (e is java.net.SocketTimeoutException) EMPTY.copy(timedOut = true) else EMPTY
         } catch (e: Throwable) {
             diagnostic?.result = "unexpected"
             lastFailure = "unexpected"

@@ -37,6 +37,27 @@ internal suspend fun partitionByConfirmedIdentity(
     return confirmed to unconfirmed
 }
 
+/**
+ * Records have already passed partitionByConfirmedIdentity. Legacy aggregate URIs may refer
+ * to a volume-specific row. A record without volume metadata must have one unambiguous match.
+ */
+internal fun matchVisibleRestoreRows(
+    records: List<ImageFile>,
+    visible: List<ImageFile>
+): Map<String, ImageFile> {
+    val byId = visible.groupBy { it.id }
+    return buildMap {
+        records.forEach { record ->
+            val row = byId[record.id]?.singleOrNull { candidate ->
+                candidate.volumeName != null &&
+                    (record.volumeName == null || candidate.volumeName == record.volumeName) &&
+                    (isAggregateMediaUri(record.uri) || candidate.uri == record.uri)
+            }
+            if (row != null) put(record.mediaIdentityKey(), row)
+        }
+    }
+}
+
 class RecycleBinCommitException(val physicallyDeleted: Set<Uri>, cause: Exception) :
     Exception("照片已处理，但回收站记录未保存；已停止后续删除，请重试核对", cause)
 

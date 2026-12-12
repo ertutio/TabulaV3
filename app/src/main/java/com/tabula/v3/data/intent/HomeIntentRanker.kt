@@ -20,7 +20,7 @@ internal object HomeIntentRanker {
 
             val image = eligibleByIdentity[IntentBatchBuilder.cleanupIdentity(candidate.image)]
                 ?: return@mapNotNull null
-            if (IntentCommitGuard.contentDigest(image) != IntentCommitGuard.contentDigest(candidate.image)) {
+            if (!IntentSelectionSnapshot(candidate.image).matches(image)) {
                 return@mapNotNull null
             }
             candidate.copy(image = image)

@@ -68,7 +68,7 @@ internal class IntentBatchPageBenchmark {
         clearVerdicts()
     }
 
-    private fun clearVerdicts() {
+    fun clearVerdicts() {
         IntentVerdictCache(
             ctx.getSharedPreferences("tabula_intent_verdicts", Context.MODE_PRIVATE)
         ).clear()
@@ -243,7 +243,7 @@ internal class IntentBatchPageBenchmark {
             if (label?.startsWith("本地识别") == true || label == "查看检查详情") status = label
             if (label != null) progressPattern.find(label)?.let { progress = it }
             if (label != null) selectablePattern.matchEntire(label)?.let { selectableCount = it.groupValues[1].toInt() }
-            if (label == "本地检查完成" || label == "全部检查完成") complete = true
+            if (label?.startsWith("本地检查完成") == true || label == "全部检查完成") complete = true
             if (label == "停止") scanning = true
             val nextSegment = label == "扫描下一段" || label == "继续扫描" // 已冻结的基线 APK 使用旧标签
             if (nextSegment || label == "扫完剩余照片" || label == "继续扫完") {
@@ -271,7 +271,7 @@ internal class IntentBatchPageBenchmark {
     private fun awaitEntryTarget(): Rect? {
         val deadline = now() + 30_000L
         while (now() < deadline) {
-            val target = find("按整理目的凑一批")
+            val target = find("按内容") ?: find("按整理目的凑一批")
             if (target?.isVisibleToUser == true && target.isEnabled && target.isClickable) {
                 val bounds = Rect().also(target::getBoundsInScreen)
                 if (!bounds.isEmpty) return bounds
@@ -360,7 +360,7 @@ internal class IntentBatchPageBenchmark {
             ?.groupValues?.get(1)?.toLong()
             ?: error("VmHWM missing from /proc/self/status")
 
-    private fun launchActivity(): Activity {
+    fun launchActivity(): Activity {
         val intent = android.content.Intent(ctx, MainActivity::class.java)
             .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
         return ins.startActivitySync(intent)
@@ -379,7 +379,7 @@ internal class IntentBatchPageBenchmark {
         tapByBounds("暂存清理")
         val end = now() + 20000
         while (now() < end) {
-            if (find("外观") == null && find("暂存清理") == null) break
+            if (find("外观") == null && find("换来源") != null) break
             android.os.SystemClock.sleep(250)
         }
         android.os.SystemClock.sleep(800)
@@ -446,9 +446,14 @@ internal class IntentBatchPageBenchmark {
     private fun MessageDigest.toHex(): String =
         digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
 
-    private fun stagePairedFixture(candidateCount: Int): PairedFixture {
-        val manifest = loadManifestNames()
-        check(manifest.size == 96 && manifest.map { it.file }.toSet().size == manifest.size)
+    fun stageLabeledFixtures(files: Set<String>): Set<String> = stagePairedFixture(files.size, files).names
+
+    private fun stagePairedFixture(candidateCount: Int, files: Set<String>? = null): PairedFixture {
+        val all = loadManifestNames()
+        check(all.size == 96 && all.map { it.file }.toSet().size == all.size)
+        // When Android assigns the same insertion timestamp to several images, break filename bias.
+        val manifest = if (files == null) all else all.filter { it.file in files }.sortedBy { it.sha256 }
+        if (files != null) check(manifest.map { it.file }.toSet() == files)
         val path = "Pictures/Screenshots/Capacity-${UUID.randomUUID()}/"
         val source = StagedSourceKey("external_primary", path.trimEnd('/').lowercase(Locale.ROOT))
         val anchorSeconds = Calendar.getInstance().apply {
@@ -500,20 +505,28 @@ internal class IntentBatchPageBenchmark {
         return PairedFixture(expectedByUri.values.toSet(), fixtureDigest.toHex(), expectedDigest.toHex())
     }
 
-    fun compareScanAll(readResult: (String, Set<String>) -> Map<String, String>) {
+    fun compareScanAll(
+        prepareColdPass: () -> Unit,
+        scrollTo: (Activity, Int) -> Unit,
+        readResult: (String, Set<String>) -> Map<String, String>
+    ) {
         val fixture = stagePairedFixture(96)
         val order = InstrumentationRegistry.getArguments().getString("intentScanAllOrder") ?: "manual,auto"
         check(order in setOf("manual,auto", "auto,manual"))
-        val activity = launchActivity()
-        try {
-            awaitAppReady()
-            openStagedCleanupCandidates()
-            val results = order.split(",").associateWith { label ->
-                clearVerdicts()
+        // Finishing the Activity also discards the previous in-memory paused session.
+        val completeRows = File(ctx.filesDir, "intent-scan-all-complete.jsonl")
+        completeRows.writeText("")
+        val results = order.split(",").associateWith { label ->
+            clearVerdicts()
+            prepareColdPass()
+            val activity = launchActivity()
+            try {
+                awaitAppReady()
+                openStagedCleanupCandidates()
                 val mode = if (label == "auto") "scan-all" else "segmented"
                 val measure = measurePass("cold", mode, 96, fixture.names, compareScanAll = true)
                 val classifications = readResult(label, fixture.names)
-                val result = completedResult(fixture.names, classifications)
+                val result = completedResult(activity, fixture.names, classifications, scrollTo)
                 val classificationDigest = MessageDigest.getInstance("SHA-256")
                 classifications.toSortedMap().forEach { (name, classification) ->
                     classificationDigest.update("$name|$classification\n".toByteArray(Charsets.UTF_8))
@@ -526,16 +539,19 @@ internal class IntentBatchPageBenchmark {
                     .put("tierSummary", result.tierSummary)
                     .put("protectedSummary", result.protectedSummary)
                 println("[intent-scan-all-ui] $row")
-                if (label == order.substringBefore(",")) backToStagedCleanup()
+                // Preserve all synthetic labels independently of the per-line logcat limit.
+                row.put("allVerdicts", JSONObject(classifications.toSortedMap()))
+                completeRows.appendText("$row\n")
                 result
+            } finally {
+                finishActivity(activity)
             }
-            assertEquals(results.getValue("manual"), results.getValue("auto"))
-        } finally {
-            finishActivity(activity)
         }
+        assertEquals(results.getValue("manual"), results.getValue("auto"))
     }
 
     fun compareFirstPublication(
+        scrollTo: (Activity, Int) -> Unit,
         configure: (Boolean, Long) -> Unit,
         readResult: (String, Set<String>, Long) -> Map<String, String>
     ) {
@@ -557,7 +573,7 @@ internal class IntentBatchPageBenchmark {
                         measure.row.getInt("firstSelectableCount") > 0)
                     val sample = "${order.joinToString("-")}-$variant"
                     val classifications = readResult(sample, fixture.names, nowMillis)
-                    val result = completedResult(fixture.names, classifications)
+                    val result = completedResult(activity, fixture.names, classifications, scrollTo)
                     val row = measure.row.put("variant", variant)
                         .put("order", order.joinToString(","))
                         .put("decisionTimeMillis", nowMillis)
@@ -583,23 +599,52 @@ internal class IntentBatchPageBenchmark {
         val classifications: Map<String, String>
     )
 
+    /**
+     * Read the live button and its new state, not a cached Text child. In particular,
+     * expanding the uncertain group can leave the old title attached to new rows in
+     * UiAutomation. Never tap a second time or fall back to a stale screen coordinate.
+     * Both callers run after the timed interval.
+     */
+    private fun clickAndRead(label: String, read: (Set<String>) -> String?): String? {
+        ins.waitForIdleSync()
+        if (android.os.Build.VERSION.SDK_INT >= 33) ins.uiAutomation.clearCache()
+        val button = find(label)?.takeIf { it.isVisibleToUser && it.isEnabled && it.isClickable }
+        if (button?.performAction(AccessibilityNodeInfo.ACTION_CLICK) != true) return null
+        val deadline = SystemClock.elapsedRealtime() + 5_000L
+        while (SystemClock.elapsedRealtime() < deadline) {
+            ins.waitForIdleSync()
+            if (android.os.Build.VERSION.SDK_INT >= 33) ins.uiAutomation.clearCache()
+            read(screenTexts())?.let { return it }
+            SystemClock.sleep(50)
+        }
+        return null
+    }
+
     private fun completedResult(
+        activity: Activity,
         names: Set<String>,
-        classifications: Map<String, String>
+        classifications: Map<String, String>,
+        scrollTo: (Activity, Int) -> Unit
     ): CompletedResult {
         val seenNames = mutableSetOf<String>()
         var tierSummary: String? = null
         var protectedSummary = ""
         val observedRows = mutableListOf<List<String>>()
-        repeat(36) {
+        repeat(names.size + 2) { position ->
+            scrollTo(activity, position)
+            if (android.os.Build.VERSION.SDK_INT >= 33) ins.uiAutomation.clearCache()
+            val action = screenTexts().firstOrNull { it.startsWith("查看待确认照片（") }
+            if (action != null && find(action)?.isVisibleToUser == true) {
+                clickAndRead(action) { labels -> labels.firstOrNull { it == "收起待确认照片" } }
+                    ?: error("Could not expand pending rows at index $position")
+            }
             val root = checkNotNull(ins.uiAutomation.rootInActiveWindow)
-            var viewport: Rect? = null
             val rowsInViewport = mutableListOf<Pair<Int, String>>()
             fun visit(node: AccessibilityNodeInfo?) {
                 if (node == null) return
                 val label = node.text?.toString().orEmpty()
                 if (node.isVisibleToUser) {
-                    if (label.startsWith("本轮：推荐")) tierSummary = label
+                    if (label.startsWith("本轮：推荐") || label.startsWith("推荐清理 ")) tierSummary = label
                     if (label.startsWith("已排除 ")) protectedSummary = label
                 }
                 val name = node.contentDescription?.toString()
@@ -608,7 +653,6 @@ internal class IntentBatchPageBenchmark {
                     val rowBounds = Rect().also(row::getBoundsInScreen)
                     val listBounds = row.parent?.let { Rect().also(it::getBoundsInScreen) }
                     if (listBounds != null && !listBounds.isEmpty) {
-                        viewport = listBounds
                         // LazyColumn may expose a clipped or recycled edge node while scrolling.
                         // Read the name and position only from a fully visible row and its own thumbnail.
                         val thumbnail = Rect().also(node::getBoundsInScreen)
@@ -648,13 +692,9 @@ internal class IntentBatchPageBenchmark {
                 }
                 return CompletedResult(rankedNames, tiers, protectedSummary, classifications)
             }
-            val list = checkNotNull(viewport?.takeUnless { it.isEmpty }) {
-                "Missing candidate list bounds after reading ${seenNames.size} rows: $tiers ($protectedSummary)"
+            if (expectedCount != null && position >= expectedCount + 1) {
+                error("Incomplete ranked list (${seenNames.size}/$expectedCount): $tiers $observedRows")
             }
-            val from = list.top + list.height() * 2 / 3
-            val to = from - list.height() / 6
-            shell("input swipe ${list.centerX()} $from ${list.centerX()} $to 650")
-            SystemClock.sleep(400)
         }
         error("Incomplete ranked list after scrolling: ${seenNames.size} rows, $tierSummary, $observedRows")
     }
@@ -733,7 +773,7 @@ internal class IntentBatchPageBenchmark {
         }
     }
 
-    private fun finishActivity(activity: Activity) {
+    fun finishActivity(activity: Activity) {
         ins.runOnMainSync { activity.finish() }
         val deadline = now() + 15_000L
         while (now() < deadline) {
@@ -777,6 +817,12 @@ internal class IntentBatchPageBenchmark {
             reject("tap-dispatch-failed: ${failure.javaClass.simpleName}", started)
         }
         val deadline = started + if (capacity == null) 240_000L else 1_200_000L
+        // These historical checks compare all ranked rows, so enter the list explicitly.
+        // The card entry has its own first-actionable measurement.
+        if (compareScanAll) {
+            check(tapByBounds("整理选项")) { "Options menu missing after entering content cleanup" }
+            check(tapByBounds("切换到列表浏览")) { "Ranked list unavailable" }
+        }
         var firstCandidate: String? = null
         var firstReadyAt = 0L
         var firstSelectableCount: Int? = null
@@ -819,14 +865,9 @@ internal class IntentBatchPageBenchmark {
         val result = firstCandidate ?: reject("no-actionable-fixture", started)
         val observedStatus = finalStatus ?: reject("scan-not-complete", started)
         val ocrStatus = if (observedStatus == "查看检查详情") {
-            check(tapByBounds("查看检查详情")) { "No details button after reaching completion" }
-            val detailsDeadline = SystemClock.elapsedRealtime() + 5_000L
-            var status: String? = null
-            while (status == null && SystemClock.elapsedRealtime() < detailsDeadline) {
-                status = screenTexts().firstOrNull { it.startsWith("本地识别 ") }
-                if (status == null) SystemClock.sleep(50)
-            }
-            status ?: reject("ocr-status-not-visible-in-details", started)
+            clickAndRead(observedStatus) { labels ->
+                if ("收起检查详情" in labels) labels.firstOrNull { it.startsWith("本地识别 ") } else null
+            } ?: reject("ocr-status-not-visible-in-details", started)
         } else observedStatus
         val attempts = Regex("本地识别 (\\d+) 张").find(ocrStatus)
             ?.groupValues?.get(1)?.toInt() ?: reject("invalid-ocr-status: $ocrStatus", started)
@@ -880,7 +921,7 @@ internal class IntentBatchPageBenchmark {
             .put("nativeRecognitionMs", segments.sumOf { it.recognitionNanos } / 1_000_000.0)
             .put("decodedCount", segments.sumOf { it.decoded })
             .put("ocrAttempts", attempts).put("cacheHits", hits)
-            .put("totalClicks", continueClicks.size + 1)
+            .put("totalClicks", continueClicks.size + 1 + if (compareScanAll) 2 else 0)
             .put("processPeakBeforeClickKiB", peakBefore)
             .put("processPeakAtCompletionKiB", peakAfter)
             .put("continueClicks", JSONArray(continueClicks.map { (checked, elapsed) ->

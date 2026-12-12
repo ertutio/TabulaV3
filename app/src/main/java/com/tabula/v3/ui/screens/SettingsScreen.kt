@@ -560,7 +560,7 @@ fun SettingsScreen(
                 }
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = "所有数据均在本地处理",
+                    text = "默认在本机处理",
                     style = MaterialTheme.typography.labelSmall,
                     color = secondaryTextColor.copy(alpha = 0.5f)
                 )

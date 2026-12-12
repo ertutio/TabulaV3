@@ -359,6 +359,20 @@ class LocalImageRepository(private val context: Context) {
         }.sortedByDescending { it.imageCount }
     }
 
+    /** A deletion probe can see Android trash and pending media. Restore requires ordinary, published rows. */
+    internal suspend fun visibleRestoreRows(records: List<ImageFile>): Map<String, ImageFile> =
+        withContext(Dispatchers.IO) {
+            val rows = records.map { it.id }.distinct().chunked(400).flatMap { ids ->
+                val placeholders = ids.joinToString(",") { "?" }
+                queryImages(
+                    "${MediaStore.MediaColumns._ID} IN ($placeholders) AND " +
+                        "${MediaStore.MediaColumns.IS_TRASHED} = 0 AND ${MediaStore.MediaColumns.IS_PENDING} = 0",
+                    ids.map { it.toString() }.toTypedArray()
+                )
+            }
+            matchVisibleRestoreRows(records, rows)
+        }
+
     /**
      * 基础查询方法
      */

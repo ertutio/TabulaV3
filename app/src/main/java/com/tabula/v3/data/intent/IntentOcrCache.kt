@@ -124,11 +124,17 @@ class IntentOcrCache internal constructor(
             }
             if (cached.isEmpty()) return@bestEffort
             val accessible = images.mapTo(mutableSetOf(), ::fingerprint)
-            val removed = cached - accessible
-            removed.chunked(500).forEach { keys ->
-                val placeholders = List(keys.size) { "?" }.joinToString(",")
-                db.delete("recognition", "fingerprint IN ($placeholders)", keys.toTypedArray())
-            }
+            discard(cached - accessible)
+        }
+    }
+
+    // A known replacement must never fall back to an old snippet if re-recognition fails.
+    // Propagate storage errors to the caller before it can use a stale cache hit.
+    @Synchronized
+    internal fun discard(fingerprints: Set<String>) {
+        fingerprints.chunked(500).forEach { keys ->
+            val placeholders = List(keys.size) { "?" }.joinToString(",")
+            database.writableDatabase.delete("recognition", "fingerprint IN ($placeholders)", keys.toTypedArray())
         }
     }
 

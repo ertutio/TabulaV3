@@ -6,6 +6,8 @@ import com.tabula.v3.data.intent.IntentRecommendation.LOWER_PRIORITY
 import com.tabula.v3.data.intent.IntentRecommendation.RECOMMEND
 import com.tabula.v3.data.intent.IntentRecommendation.UNCERTAIN
 import com.tabula.v3.data.model.ImageFile
+import com.tabula.v3.ui.screens.IntentCardOrder
+import com.tabula.v3.ui.screens.IntentCardPool
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -64,6 +66,55 @@ class HomeIntentRankerTest {
 
         assertEquals(listOf(current), HomeIntentRanker.rank(eligible, candidates, limit = 10))
         assertEquals(emptyList<ImageFile>(), HomeIntentRanker.rank(eligible, candidates, limit = 0))
+    }
+
+    @Test
+    fun changingOnlyInsertionTimeRequiresFreshEvidenceBeforeHomeCanPromoteAPhoto() {
+        val before = photo(4).copy(dateAdded = 1000)
+        val after = before.copy(dateAdded = 2000)
+        val live = photo(3)
+        val old = listOf(check(before, RECOMMEND), check(live, RECOMMEND))
+        assertEquals(listOf(live), HomeIntentRanker.rank(listOf(after, live), old, limit = 10))
+    }
+
+    @Test
+    fun threeSurfacesUseTheSameOrderAcrossVolumesAndProtectOldCachedCoupons() {
+        val valid = check(photo(31), LOWER_PRIORITY, expiry = ExpiryState.STILL_VALID)
+        val coupon = valid.copy(verdict = valid.verdict.copy(category = IntentCategory.EXPIRED_COUPON))
+        val checks = (1L..12L).map { check(photo(it), RECOMMEND, savedAt = it) } +
+            check(photo(1, "USB"), RECOMMEND, savedAt = 1) +
+            check(photo(30), RECOMMEND, deadline = 3) + check(photo(14), LOWER_PRIORITY) + coupon
+        val library = checks.map { it.image }
+        val home = HomeIntentRanker.rank(library, checks.reversed(), limit = 20)
+        val batch = IntentBatchBuilder.assembleCandidates(checks, 10)
+        val pool = IntentCardPool(checks)
+        val cards = pool.publish(IntentCardOrder(), null).keys.map { pool.byKey.getValue(it).image }
+        assertEquals(15, home.size)
+        assertEquals(30L, cards.first().id)
+        assertEquals(home, cards)
+        assertEquals(cards.take(10), batch.ordered.map { it.image })
+        assertEquals(KEEP, batch.excluded.single().verdict.recommendation)
+        assertEquals(KEEP, IntentBatchBuilder.applyAssist(coupon.verdict,
+            AssistSuggestion(LOWER_PRIORITY, "旧图")).recommendation)
+    }
+
+    @Test
+    fun newRankingOnlyChangesUnseenCardsAndRemovesUnavailableOrNowProtectedOnes() {
+        val first = check(photo(1), UNCERTAIN)
+        val second = check(photo(2), UNCERTAIN)
+        val fresh = check(photo(3), RECOMMEND)
+        val pool = IntentCardPool(listOf(first, second, fresh))
+        val current = IntentCardOrder(listOf("external_primary|1", "external_primary|2"), 1)
+        val ranked = pool.publish(current, null)
+        assertEquals(current.keys + "external_primary|3", ranked.keys)
+        assertEquals(1, ranked.index)
+        val back = ranked.moveTo(0)
+        assertEquals(ranked.keys, pool.publish(back, null).keys)
+        val after = IntentCardPool(listOf(second, fresh, check(second.image, KEEP))).publish(ranked, null)
+        assertEquals(listOf("external_primary|3"), after.keys)
+        assertEquals(0, after.index)
+        assertEquals("external_primary|2", pool.publish(IntentCardOrder(), "external_primary|2")
+            .let { it.keys[it.index] })
     }
 
     private fun check(

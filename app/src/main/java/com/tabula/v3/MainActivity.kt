@@ -1,12 +1,22 @@
 package com.tabula.v3
 
+import com.tabula.v3.data.intent.IntentSelectionSnapshot
+import com.tabula.v3.data.intent.applyRecoveredIntentReviews
+import com.tabula.v3.data.intent.intentIdentityOf
+import com.tabula.v3.data.intent.IntentScanDebug
+import com.tabula.v3.ui.cleanup.IntentScanSession
+import com.tabula.v3.ui.cleanup.IntentScanRuntime
+import com.tabula.v3.ui.cleanup.manualIntentSegments
+import com.tabula.v3.ui.cleanup.BatchRecycleUndo
+import com.tabula.v3.ui.cleanup.IntentCommitController
+import com.tabula.v3.ui.cleanup.logIntentUndoTiming
+import com.tabula.v3.ui.cleanup.waitingSelectedCount
 import android.graphics.Color as AndroidColor
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.util.Log
-import android.os.Looper
 import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONObject
@@ -184,25 +194,15 @@ import com.tabula.v3.ui.screens.StagedCleanupSourcePickerContent
 import com.tabula.v3.ui.screens.IntentBatchContent
 import com.tabula.v3.ui.screens.intentReviewReason
 import com.tabula.v3.ui.screens.IntentAssistKeyDialog
-import com.tabula.v3.data.intent.IntentAssistKeyStore
-import com.tabula.v3.data.intent.IntentAssistService
-import com.tabula.v3.data.intent.IntentAssistServiceSwitch
 import com.tabula.v3.data.intent.IntentReviewSessionStore
-import com.tabula.v3.data.intent.InvalidatableTextAssist
-import com.tabula.v3.data.intent.IntentBatch
-import com.tabula.v3.data.intent.IntentBatchAnalyzer
+import com.tabula.v3.data.intent.IntentReviewPersistence
 import com.tabula.v3.data.intent.IntentOcrCache
 import com.tabula.v3.data.intent.resumeLocalIntentChecks
-import com.tabula.v3.data.intent.IntentBatchBuilder
 import com.tabula.v3.data.intent.IntentBatchProgress
 import com.tabula.v3.data.intent.IntentTesseractFactory
 import com.tabula.v3.data.intent.fast.FastTextScreening
 import com.tabula.v3.data.intent.IntentVerdictCache
-import com.tabula.v3.data.intent.IntentAssistAuthorization
 import com.tabula.v3.data.intent.IntentCommitGuard
-import com.tabula.v3.data.intent.IntentCandidate
-import com.tabula.v3.data.intent.IntentBatchTimings
-import com.tabula.v3.data.intent.IntentVerdict
 
 /**
  * 首次进入暂存清理时预勾选的来源上限。
@@ -213,83 +213,6 @@ import com.tabula.v3.data.intent.IntentVerdict
 private const val MAX_DEFAULT_STAGED_SOURCES = 3
 
 /**
- * 「按整理目的凑一批」一次凑多少张。
- *
- * 与卡片的批次大小无关：这个数只用来决定「最多给多少张高置信候选」，
- * 高置信不够时不凑满（见 IntentBatch.shortOfLimit）。
- */
-private const val MAX_INTENT_BATCH = 10
-
-private const val INTENT_SCAN_OCR_BUDGET = 24
-private const val INTENT_FIRST_PUBLICATION_OCR_ATTEMPTS = 8
-
-private data class IntentSelectionSnapshot(
-    val contentDigest: String,
-    val dateAdded: Long
-) {
-    constructor(image: ImageFile) : this(IntentCommitGuard.contentDigest(image), image.dateAdded)
-
-    fun matches(image: ImageFile): Boolean =
-        contentDigest == IntentCommitGuard.contentDigest(image) && dateAdded == image.dateAdded
-}
-
-private data class PausedIntentScan(
-    val sourceKeys: Set<String>,
-    val checked: List<IntentCandidate>,
-    val selections: Map<String, IntentSelectionSnapshot>
-)
-
-private data class IntentScan(
-    val images: List<ImageFile>,
-    val nowMillis: Long,
-    val timeZone: java.util.TimeZone,
-    val retainedKeys: Set<String>,
-    val usedTextAssist: Boolean,
-    val cacheReader: ((String, String, String, String, Long) -> IntentVerdict?)?,
-    val checked: List<IntentCandidate> = emptyList(),
-    val pendingSelections: Map<String, IntentSelectionSnapshot> = emptyMap(),
-    val deferredImageKeys: Set<String> = emptySet(),
-    val scanWithoutPrefilter: Boolean = false,
-    val ocrAttempts: Int = 0,
-    val cacheHits: Int = 0,
-    val elapsedMillis: Long = 0,
-    val firstSegmentOcrRemaining: Int? = null,
-    val benchmarkCandidateDigest: String? = intentBenchmarkCandidateDigest(images)
-) {
-    val processedCount: Int get() = checked.size + deferredImageKeys.size
-}
-
-private fun applyRecoveredIntentReviews(
-    checks: List<IntentCandidate>,
-    reviews: Map<String, com.tabula.v3.data.intent.IntentVerdict>
-): List<IntentCandidate> = if (reviews.isEmpty()) checks else checks.map { candidate ->
-    val review = reviews[intentIdentityOf(candidate)]
-    if (review != null && candidate.verdict.recommendation == com.tabula.v3.data.intent.IntentRecommendation.UNCERTAIN) {
-        candidate.copy(verdict = review)
-    } else candidate
-}
-
-private fun IntentAssistService.reviewCachePrefix() = when (this) {
-    IntentAssistService.DEEPSEEK -> "assist"
-    IntentAssistService.OPENCODE_GO -> "assist-opencode-go"
-}
-
-private fun intentBenchmarkCandidateDigest(images: List<ImageFile>): String? {
-    if (!BuildConfig.DEBUG || MainActivity.intentVerdictCapacityForBenchmark == null) return null
-    val digest = java.security.MessageDigest.getInstance("SHA-256")
-    images.forEach { image ->
-        val fingerprint = IntentVerdictCache.mediaFingerprint(
-            image.volumeName, image.id, image.size, image.dateModified
-        )
-        digest.update("$fingerprint|${image.dateAdded}\n".toByteArray(Charsets.UTF_8))
-    }
-    return digest.digest().joinToString("") { "%02x".format(it) }
-}
-
-private fun intentIdentityOf(candidate: IntentCandidate): String =
-    cleanupIdentityKey(candidate.image)
-
-/**
  * T02b 恢复核验决策：未知保留在回收站，缺失清除死记录且不入图库，仅 PRESENT 继续恢复。
  */
 enum class RestoreDecision { PROCEED_RESTORE, KEEP_UNKNOWN, DROP_MISSING }
@@ -297,7 +220,8 @@ enum class RestoreDecision { PROCEED_RESTORE, KEEP_UNKNOWN, DROP_MISSING }
 fun decideRestoreAction(uri: Uri, verification: DeletionVerification): RestoreDecision = when {
     uri in verification.unknown -> RestoreDecision.KEEP_UNKNOWN
     uri in verification.deleted -> RestoreDecision.DROP_MISSING
-    else -> RestoreDecision.PROCEED_RESTORE
+    uri in verification.existing -> RestoreDecision.PROCEED_RESTORE
+    else -> RestoreDecision.KEEP_UNKNOWN
 }
 
 /**
@@ -387,20 +311,21 @@ internal suspend fun loadAndApplyMediaSnapshot(
 class MainActivity : ComponentActivity() {
 
     companion object {
-        /** Set before launching the activity from the paired Android benchmark. */
-        @Volatile
-        internal var intentVerdictCapacityForBenchmark: Int? = null
+        // Keep the device benchmark entry points compatible with existing fixture APKs.
+        internal var intentVerdictCapacityForBenchmark: Int?
+            get() = IntentScanDebug.verdictCapacity
+            set(value) { IntentScanDebug.verdictCapacity = value }
+        internal var intentEarlyPublicationForBenchmark: Boolean?
+            get() = IntentScanDebug.earlyPublication
+            set(value) { IntentScanDebug.earlyPublication = value }
+        internal var manualIntentSegmentsForDebugTest: Boolean
+            get() = IntentScanDebug.manualSegments
+            set(value) { IntentScanDebug.manualSegments = value }
+        internal var intentDecisionTimeForBenchmark: Long?
+            get() = IntentScanDebug.decisionTime
+            set(value) { IntentScanDebug.decisionTime = value }
 
-        @Volatile
-        internal var intentEarlyPublicationForBenchmark: Boolean? = null
-
-        @Volatile
-        internal var manualIntentSegmentsForDebugTest = false
-
-        @Volatile
-        internal var intentDecisionTimeForBenchmark: Long? = null
-
-        private val intentReviewPersistence = Mutex()
+        private val intentReviewPersistence = IntentReviewPersistence()
     }
 
     private var hasPermission by mutableStateOf(false)
@@ -410,8 +335,6 @@ class MainActivity : ComponentActivity() {
     // 不覆盖新权限态）。
     private var mediaAccessRevision by mutableStateOf(0)
     private var lastAccessLevel: MediaPermissionPolicy.MediaAccessLevel? = null
-    private val intentBatchGeneration = java.util.concurrent.atomic.AtomicInteger()
-    private val intentAnalysisMutex = Mutex()
     private val intentOcrCache by lazy { IntentOcrCache.get(this) }
     private val intentReviewSession by lazy { IntentReviewSessionStore(applicationContext) }
     private val intentVerdictCache by lazy {
@@ -421,9 +344,11 @@ class MainActivity : ComponentActivity() {
         else IntentVerdictCache(prefs, maxEntries = benchmarkCapacity)
     }
 
-    private fun invalidateIntentGeneration() {
-        synchronized(intentVerdictCache) { intentBatchGeneration.incrementAndGet() }
+    private val intentRuntime by lazy {
+        IntentScanRuntime(intentVerdictCache, intentOcrCache, intentReviewSession, intentReviewPersistence)
     }
+
+    private fun invalidateIntentGeneration() = intentRuntime.invalidate()
 
     override fun onDestroy() {
         invalidateIntentGeneration()
@@ -513,13 +438,8 @@ class MainActivity : ComponentActivity() {
                     TabulaApp(
                         preferences = preferences,
                         mediaAccessRevision = mediaAccessRevision,
-                        intentBatchGeneration = intentBatchGeneration,
-                        intentAnalysisMutex = intentAnalysisMutex,
+                        intentRuntime = intentRuntime,
                         activityLifecycle = lifecycle,
-                        intentVerdictCache = intentVerdictCache,
-                        intentOcrCache = intentOcrCache,
-                        intentReviewSession = intentReviewSession,
-                        intentReviewPersistence = intentReviewPersistence,
                         isMediaSnapshotCurrent = { revision -> hasPermission && revision == mediaAccessRevision },
                         onThemeChange = { theme -> currentTheme = theme },
                         onRequestDeletePermission = { intentSender, callback ->
@@ -537,7 +457,7 @@ class MainActivity : ComponentActivity() {
                     )
                 } else {
                     LaunchedEffect(Unit) {
-                        intentReviewPersistence.withLock {
+                        intentReviewPersistence.exclusive {
                             intentReviewSession.clear()
                             withContext(Dispatchers.IO) {
                                 intentOcrCache.clear()
@@ -634,39 +554,12 @@ class MainActivity : ComponentActivity() {
  *
  * 包含路由管理和预测性返回动画
  */
-private class BatchRecycleUndo(
-    val records: List<ImageFile>,
-    val source: AppScreen,
-    val groupId: String? = null,
-    val report: String = ""
-) {
-    fun canShowOn(screen: AppScreen): Boolean =
-        screen == source || (source == AppScreen.BURST_SELECTION && screen == AppScreen.DECK) ||
-            (source == AppScreen.INTENT_BATCH && (screen == AppScreen.STAGED_CLEANUP || screen == AppScreen.DECK))
-}
-
-// A claimed commit can finish after the permission gate disposes TabulaApp.
-private var intentBatchSaving by mutableStateOf(false)
-private var intentCommitRevision by mutableIntStateOf(0)
-private fun logIntentUndoTiming(phase: String, receipt: Long, at: Long = SystemClock.elapsedRealtime()) {
-    Log.i("SubmitUndoBenchmark", JSONObject()
-        .put("phase", phase).put("receipt", receipt).put("atElapsedMs", at)
-        .put("mainThread", Looper.myLooper() == Looper.getMainLooper()).toString())
-}
-
-private var intentCommitUndos by mutableStateOf<List<BatchRecycleUndo>>(emptyList())
-
 @Composable
 private fun TabulaApp(
     preferences: AppPreferences,
     mediaAccessRevision: Int,
-    intentBatchGeneration: java.util.concurrent.atomic.AtomicInteger,
-    intentAnalysisMutex: Mutex,
+    intentRuntime: IntentScanRuntime,
     activityLifecycle: Lifecycle,
-    intentVerdictCache: IntentVerdictCache,
-    intentOcrCache: IntentOcrCache,
-    intentReviewSession: IntentReviewSessionStore,
-    intentReviewPersistence: Mutex,
     isMediaSnapshotCurrent: (Int) -> Boolean,
     onThemeChange: (ThemeMode) -> Unit,
     onRequestDeletePermission: (android.content.IntentSender, (Boolean) -> Unit) -> Unit,
@@ -799,97 +692,15 @@ private fun TabulaApp(
     // 当前推荐模式（跟随设置切换；意图只在随机漫步的普通整理模式下生效）
     var currentRecommendMode by remember { mutableStateOf(preferences.recommendMode) }
 
-    // ========== 按整理目的凑一批（路线图第 8 项 / #94） ==========
-    // 范围完全复用上一段的暂存清理候选；这里只多一层「按值得清理的程度排序」。
-    // 三个状态刻意分开：分析中、分析结果、以及「本批次是否启用了文字辅助」——
-    // 最后一项默认 false，且只对当前这批生效，离开页面不复用。
-    var intentBatch by remember { mutableStateOf<IntentBatch?>(null) }
     var preferHomeIntentRanking by remember { mutableStateOf(preferences.preferHomeIntentRanking) }
     var continueIntentOnHome by remember { mutableStateOf(preferences.continueIntentOnHome) }
-    var intentOnHome by remember { mutableStateOf(false) }
     val shownHomeIntentKeys = remember { mutableSetOf<String>() }
     var homeIntentReasons by remember { mutableStateOf(emptyMap<String, String>()) }
-    var intentReviewSource by remember { mutableStateOf<Set<String>?>(null) }
-    var intentCardKey by remember { mutableStateOf<String?>(null) }
-    var restoredIntentCardKey by remember { mutableStateOf<String?>(null) }
-    var intentRecoveredCount by remember { mutableIntStateOf(0) }
-    var changedIntentMediaKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var recoveredReviewCounts by remember {
-        mutableStateOf<Map<String, IntentReviewSessionStore.ReviewCounts>>(emptyMap())
-    }
-    var recoveredIntentVerdicts by remember {
-        mutableStateOf<Map<String, com.tabula.v3.data.intent.IntentVerdict>>(emptyMap())
-    }
-    var intentScan by remember { mutableStateOf<IntentScan?>(null) }
-    val localIntentChecks = remember { linkedMapOf<String, IntentCandidate>() }
-    var pausedIntentScan by remember { mutableStateOf<PausedIntentScan?>(null) }
-    var intentSelectionNotice by remember { mutableStateOf<String?>(null) }
-    var intentMediaRefreshPending by remember { mutableStateOf(false) }
-    var intentMediaRevision by remember { mutableIntStateOf(mediaAccessRevision) }
     var ocrCacheMediaRevision by remember { mutableStateOf<Int?>(null) }
-    var intentBatchSelectedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var intentBatchProgress by remember { mutableStateOf<IntentBatchProgress?>(null) }
-    var intentReviewSummary by remember { mutableStateOf<IntentBatchProgress.ReviewingText?>(null) }
-    var intentReviewSelected by remember { mutableStateOf(false) }
-    var intentBatchEngineNote by remember { mutableStateOf<String?>(null) }
-    var intentBatchStatus by remember { mutableStateOf("") }
-    // 文字辅助的批次授权（纯状态机：区分「用户自己按开关」与「换批重建」）。
-    // **只保留这一份状态**：界面与投递逻辑都读它。多存一份布尔量会在重建批次时
-    // 出现「状态机已吊销、副本仍是 true」的窗口（第 3 轮页面测试抓到过）。
-    val intentAssistAuth = remember { IntentAssistAuthorization() }
-    var detailedReviewProvider by remember { mutableStateOf<IntentAssistService?>(null) }
-    var aggressiveRules by remember { mutableStateOf(preferences.aggressiveIntentRules) }
-    // 仅用于触发重组：状态机内部是普通字段，Compose 不会自动观察到它的变化。
-    var intentAssistRevision by remember { mutableIntStateOf(0) }
     var showIntentAssistKeyDialog by remember { mutableStateOf(false) }
-    // 用户是否已在本批次看过「只发送脱敏文字」的说明（每次进新批次重置）
-
-    // 批次代际号：每次开新批次 / 换批 / 关开关 / 离开页面都 +1。
-    // 分析结果与该值不符时整体作废（IntentBatchAnalyzer.stale），因此
-    // 「旧结果覆盖新批次」不可能发生——这一层不依赖协程取消是否及时。
-    // 在途分析任务：关开关/离开页面时取消它，尽快停掉原生 OCR 与网络 IO。
-    var intentBatchJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-    // 当前批次的文字辅助实例（默认 null = 关闭）。换批/关开关/离开页面时作废。
-    // 类型用 [InvalidatableTextAssist]：两个服务（DeepSeek / OpenCode Go）都能装进来，
-    // 上层只依赖「可作废」这一条契约，不必对每个具体类写一次 when。
-    var intentBatchAssistant by remember { mutableStateOf<InvalidatableTextAssist?>(null) }
-    // 服务选择，与单批及每家服务的长期授权分别保存。
-    var intentAssistService by remember { mutableStateOf(preferences.intentAssistService) }
-    val fastScreeningSupported = remember { FastTextScreening.isSupported() }
-    var fastScreeningInstalled by remember { mutableStateOf(false) }
-    var fastScreeningEnabled by remember { mutableStateOf(preferences.intentFastScreeningEnabled) }
     var fastScreeningDownloadReceived by remember { mutableStateOf<Long?>(null) }
     var fastScreeningDownloadFailed by remember { mutableStateOf(false) }
     var fastScreeningDownloadJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-    LaunchedEffect(context) {
-        fastScreeningInstalled = FastTextScreening.isInstalled(context)
-    }
-    // 每服务一份 Key 存储：两个文件互不影响，换服务不迁移、不删除另一个。
-    val intentAssistKeyStores = remember(context) {
-        IntentAssistService.entries.associateWith { it.keyStore(context) }
-    }
-    // Key 状态的快照 + 版本号。
-    //
-    // 为什么快照：`hasKey()` / `describeState()` 都是读文件，直接在组合里逐次调用就是
-    // 「每帧几次主线程 IO」。为什么需要版本号：文件变化不在 Compose 的观察范围内，
-    // 保存/删除后必须显式 +1，否则界面显示的是上一个服务的 Key 状态。
-    var intentAssistKeyRevision by remember { mutableIntStateOf(0) }
-    val intentAssistKeyStates = remember(intentAssistKeyRevision) {
-        intentAssistKeyStores.mapValues { it.value.hasKey() }
-    }
-    val intentAssistKeyDescriptions = remember(intentAssistKeyRevision) {
-        intentAssistKeyStores.mapValues { it.value.describeState() }
-    }
-    // 当前服务的 Key 存储（所有既有调用点继续用一个入口）。
-    fun currentIntentAssistKeyStore() = intentAssistKeyStores.getValue(intentAssistService)
-    val intentAnalyzer = remember(context) {
-        IntentBatchAnalyzer(
-            context = context,
-            recognizer = IntentTesseractFactory.get(context),
-            cache = intentVerdictCache,
-            batchGeneration = { intentBatchGeneration.get() }
-        )
-    }
 
     // ========== 图片数据状态 ==========
     var allImages by remember { mutableStateOf<List<ImageFile>>(emptyList()) }
@@ -897,6 +708,45 @@ private fun TabulaApp(
     // 这样已归类的照片不会再次出现在待整理列表中
     var imagesForSorting by remember { mutableStateOf<List<ImageFile>>(emptyList()) }
     var deletedImages by remember { mutableStateOf<List<ImageFile>>(emptyList()) }
+    fun isCurrentHomeReviewPhoto(photo: ImageFile): Boolean {
+        val currentSources = preferences.stagedCleanupSourceKeys
+        val key = cleanupIdentityKey(photo)
+        return key !in stagedCleanupRetainedKeys && key !in stagedCleanupSkippedKeys &&
+            allImages.any { row ->
+                cleanupIdentityKey(row) == key && row.dateAdded == photo.dateAdded &&
+                    IntentSelectionSnapshot(photo).matches(row) &&
+                    IntentCommitGuard.inStagedScope(row, currentSources)
+            } && deletedImages.none { cleanupIdentityKey(it) == key }
+    }
+
+    val mediaIsCurrent by rememberUpdatedState(isMediaSnapshotCurrent)
+    val cleanup = remember(scope, intentRuntime, preferences) {
+        IntentScanSession(
+            context = context.applicationContext,
+            scope = scope,
+            preferences = preferences,
+            runtime = intentRuntime,
+            mediaAccessRevision = mediaAccessRevision,
+            isMediaSnapshotCurrent = { mediaIsCurrent(it) },
+            currentImages = { stagedCleanupSelection?.allCandidateImages.orEmpty() },
+            retainedKeys = { stagedCleanupRetainedKeys },
+            isCurrentHomeReviewPhoto = ::isCurrentHomeReviewPhoto,
+            inBatch = { currentScreen == AppScreen.INTENT_BATCH },
+            activeHome = {
+                currentScreen == AppScreen.DECK && continueIntentOnHome &&
+                    activityLifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            },
+            saving = { IntentCommitController.saving }
+        )
+    }
+    LaunchedEffect(context) {
+        cleanup.fastScreeningInstalled = FastTextScreening.isInstalled(context)
+    }
+    val textReview = cleanup.review
+    fun showReviewMessage(message: String?) {
+        if (message != null) Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    }
+
     var isDeletingRecycleBin by remember { mutableStateOf(false) }
     var recycleBinLoadError by remember { mutableStateOf(false) }
     var recycleBinLoadRevision by remember { mutableIntStateOf(0) }
@@ -1294,42 +1144,12 @@ private fun TabulaApp(
         }
     }
 
-    /**
-     * 作废当前批次的一切在途结果。
-     *
-     * 调用点：关开关、换来源、离开页面、删除 Key。三件事同时做，缺一不可：
-     * 1. 代际 +1 → 已经在算的分析即使跑完，`Analysis.stale` 为 true，不会被应用；
-     * 2. 取消在途 Job → 尽快停掉原生 OCR 与网络 IO（省电、省流量）；
-     * 3. 让共用的文字辅助失效 → 它的 classify 之后一律返回空/过期建议。
-     */
-    fun cancelIntentAnalysis() {
-        synchronized(intentVerdictCache) { intentBatchGeneration.incrementAndGet() }
-        intentBatchJob?.cancel()
-        intentBatchJob = null
-        intentBatchAssistant?.invalidate()
-        intentBatchAssistant = null
-        intentBatchProgress = null
-        intentReviewSummary = null
-    }
-
-    fun beginIntentAssistBatch() {
-        detailedReviewProvider = null
-        intentAssistAuth.onRebuild()
-        if (preferences.hasPersistentIntentAssistPermission(intentAssistService) &&
-            intentAssistKeyStores.getValue(intentAssistService).hasKey()
-        ) {
-            intentAssistAuth.acknowledgeNotice()
-            intentAssistAuth.onUserToggle(true)
-        }
-        intentAssistRevision++
-    }
-
     fun setFastScreeningEnabled(enabled: Boolean) {
-        if (!fastScreeningSupported || fastScreeningDownloadReceived != null || intentBatchSaving) return
+        if (!cleanup.fastScreeningSupported || fastScreeningDownloadReceived != null || IntentCommitController.saving) return
         fastScreeningDownloadFailed = false
-        if (!enabled || fastScreeningInstalled) {
+        if (!enabled || cleanup.fastScreeningInstalled) {
             preferences.intentFastScreeningEnabled = enabled
-            fastScreeningEnabled = enabled
+            cleanup.fastScreeningEnabled = enabled
             return
         }
         fastScreeningDownloadReceived = 0L
@@ -1342,10 +1162,10 @@ private fun TabulaApp(
                         scope.launch { if (fastScreeningDownloadReceived != null) fastScreeningDownloadReceived = bytes }
                     }
                 }
-                fastScreeningInstalled = installed
+                cleanup.fastScreeningInstalled = installed
                 if (installed) {
                     preferences.intentFastScreeningEnabled = true
-                    fastScreeningEnabled = true
+                    cleanup.fastScreeningEnabled = true
                 } else {
                     fastScreeningDownloadFailed = true
                 }
@@ -1356,671 +1176,45 @@ private fun TabulaApp(
         }
     }
 
-    fun invalidateIntentBatch() {
-        detailedReviewProvider = null
-        cancelIntentAnalysis()
-        intentScan = null
-        // 离开页面 = 这次授权结束
-        intentAssistAuth.onRebuild()
-        intentAssistRevision++
-    }
-
-    /**
-     * **唯一的**离开批次入口：撤销授权、取消在途分析、作废迟到结果。
-     *
-     * 页面返回按钮与系统返回手势都必须走这里，否则会出现「点按钮走了、
-     * 划手势却还在发请求」的分叉。因此在 `PredictiveBackContainer` 的
-     * 集中返回处理里也调用它（见渲染容器那一节）。
-     */
-    fun intentMediaReady() = !intentMediaRefreshPending && isMediaSnapshotCurrent(intentMediaRevision)
-
-    fun canRunIntentHere() =
-        currentScreen == AppScreen.INTENT_BATCH ||
-            (currentScreen == AppScreen.DECK && intentOnHome && continueIntentOnHome &&
-                activityLifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
-
-    fun isCurrentHomeReviewPhoto(photo: ImageFile): Boolean {
-        val currentSources = preferences.stagedCleanupSourceKeys
-        val key = cleanupIdentityKey(photo)
-        return key !in stagedCleanupRetainedKeys && key !in stagedCleanupSkippedKeys &&
-            allImages.any { row ->
-                cleanupIdentityKey(row) == key && row.dateAdded == photo.dateAdded &&
-                    IntentSelectionSnapshot(photo).matches(row) &&
-                    IntentCommitGuard.inStagedScope(row, currentSources)
-            } && deletedImages.none { cleanupIdentityKey(it) == key }
-    }
-
-    fun intentScopeIsCurrent(source: Set<String>?) =
-        intentMediaReady() && source != null && source == intentReviewSource &&
-            source == preferences.stagedCleanupSourceKeys
-
-    suspend fun refreshIntentReviewCounts(
-        source: Set<String>,
-        provider: String,
-        generation: Int,
-        nowMillis: Long
-    ): Map<String, IntentReviewSessionStore.Review>? {
-        val uncertainImages = localIntentChecks.values.filter {
-            it.verdict.recommendation == com.tabula.v3.data.intent.IntentRecommendation.UNCERTAIN
-        }.map { it.image }
-        val reviews = intentReviewSession.readReviews(
-            source, uncertainImages, IntentTesseractFactory.get(context).engineId, provider, nowMillis
-        )
-        if (intentBatchGeneration.get() != generation || !intentMediaReady() ||
-            source != intentReviewSource || !canRunIntentHere()
-        ) return null
-        recoveredReviewCounts = recoveredReviewCounts + (provider to IntentReviewSessionStore.ReviewCounts(
-            completed = reviews.values.count { it.verdict != null },
-            unfinished = reviews.values.count { it.interrupted }
-        ))
-        return reviews
-    }
-
-    fun persistIntentReview() {
-        val sources = intentReviewSource ?: return
-        if (!intentMediaReady() || sources != preferences.stagedCleanupSourceKeys) return
-        val scan = intentScan ?: return
-        val imagesByKey = scan.images.associateBy(::cleanupIdentityKey)
-        val selected = buildMap {
-            scan.pendingSelections.forEach { (key, snapshot) ->
-                imagesByKey[key]?.takeIf(snapshot::matches)?.let { put(key, it) }
-            }
-            scan.checked.forEach { candidate ->
-                val key = intentIdentityOf(candidate)
-                if (key in intentBatchSelectedKeys && candidate.verdict.recommendation.isCleanable) {
-                    put(key, candidate.image)
-                }
-            }
-        }
-        val checked = localIntentChecks.values.toList()
-        val cursor = intentCardKey
-        val engineId = IntentTesseractFactory.get(context).engineId
-        val aggressiveAtCheckpoint = aggressiveRules
-        scope.launch(NonCancellable, start = CoroutineStart.UNDISPATCHED) {
-            intentReviewPersistence.withLock {
-                intentReviewSession.save(sources, checked, selected, cursor, engineId, aggressive = aggressiveAtCheckpoint)
-            }
-        }
-    }
-
-    val checkpointBeforeBackground by rememberUpdatedState {
-        if (currentScreen == AppScreen.INTENT_BATCH || intentOnHome) persistIntentReview()
-        if (intentOnHome) {
-            intentOnHome = false
-            invalidateIntentBatch()
-        } else {
-            detailedReviewProvider = null
-            intentBatchJob?.cancel()
-        }
-    }
+    val checkpointBeforeBackground by rememberUpdatedState { cleanup.background() }
     DisposableEffect(activityLifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP ||
-                (event == Lifecycle.Event.ON_PAUSE && intentOnHome)
+                (event == Lifecycle.Event.ON_PAUSE && cleanup.intentOnHome)
             ) checkpointBeforeBackground()
         }
         activityLifecycle.addObserver(observer)
         onDispose { activityLifecycle.removeObserver(observer) }
     }
 
-    fun leaveIntentBatch() {
-        intentOnHome = false
-        persistIntentReview()
-        intentReviewSelected = false
-        val selections = intentScan?.pendingSelections.orEmpty() + intentScan?.checked.orEmpty()
-            .filter { intentIdentityOf(it) in intentBatchSelectedKeys }
-            .associate { intentIdentityOf(it) to IntentSelectionSnapshot(it.image) }
-        pausedIntentScan = localIntentChecks.values.takeIf { it.isNotEmpty() }?.let {
-            PausedIntentScan(preferences.stagedCleanupSourceKeys, it.toList(), selections)
-        }
-        invalidateIntentBatch()
-        localIntentChecks.clear()
-        // 离开后不再保留任何一批的界面状态，避免下次进入看到失效的旧列表
-        intentBatch = null
-        intentBatchSelectedKeys = emptySet()
-        intentSelectionNotice = null
-        intentBatchStatus = ""
-        intentBatchEngineNote = null
-    }
-
     /**
      * 系统返回 / 返回手势在凑一批页上要做的事。
      *
-     * 与页面返回按钮调用**同一个** [leaveIntentBatch]；抽成函数是为了让
+     * 与页面返回按钮调用**同一个** [cleanup.leaveIntentBatch]；抽成函数是为了让
      * 设备测试能直接命中这条路径（`PredictiveBackHandler` 只消费手势事件流，
      * 程序化按键与 dispatcher 派发都进不去，见第 4 轮实测记录）。
      */
     fun handleIntentBatchSystemBack(): Boolean {
         if (currentScreen != AppScreen.INTENT_BATCH) return false
-        if (intentReviewSelected) {
-            intentReviewSelected = false
-        } else if (continueIntentOnHome && !intentBatchSaving &&
-            intentScopeIsCurrent(intentReviewSource) && intentScan != null
+        if (cleanup.intentReviewSelected) {
+            cleanup.intentReviewSelected = false
+        } else if (continueIntentOnHome && !IntentCommitController.saving &&
+            cleanup.intentScopeIsCurrent(cleanup.intentReviewSource) && cleanup.intentScan != null
         ) {
-            persistIntentReview()
-            intentOnHome = true
+            cleanup.persistIntentReview()
+            cleanup.intentOnHome = true
             currentScreen = AppScreen.DECK
         } else {
-            leaveIntentBatch()
+            cleanup.leaveIntentBatch()
             currentScreen = AppScreen.STAGED_CLEANUP
         }
         return true
     }
 
-    LaunchedEffect(currentScreen, intentOnHome) {
-        if (intentOnHome && currentScreen != AppScreen.DECK && currentScreen != AppScreen.INTENT_BATCH) {
-            leaveIntentBatch()
+    LaunchedEffect(currentScreen, cleanup.intentOnHome) {
+        if (cleanup.intentOnHome && currentScreen != AppScreen.DECK && currentScreen != AppScreen.INTENT_BATCH) {
+            cleanup.leaveIntentBatch()
         }
-    }
-
-    /**
-     * 跑一轮分析。**两个入口的语义必须分开**，这是「授权只对当前批有效」的关键：
-     *
-     * - [reanalyzeCurrentBatch]：用户在当前批**主动开启或关闭**文字辅助后的重算。
-     *   授权（[intentAssistAuth]）在这一层保持不变——是他刚刚亲手设的。
-     * - [rebuildIntentBatch]：批次内容变了（提交移入回收站、长期保留、来源范围变化、
-     *   手动重新分析）。这**不是同一次授权**：旧授权作废、在途请求作废，
-     *   按本地模式重建，新批默认关闭。
-     *
-     * 两个入口最终都走 [runIntentBatchAnalysis]；差别只在「进之前要不要吊销授权」。
-     */
-    /**
-     * 真正的分析实现。
-     *
-     * @param revokeAssist true = 这是**重建批次**：先吊销文字辅助授权、作废在途请求，
-     *                     再按本地模式分析；false = 用户在当前批手动改开关后的重算。
-     */
-
-    fun manualIntentSegments() =
-        BuildConfig.DEBUG && (MainActivity.manualIntentSegmentsForDebugTest ||
-            MainActivity.intentEarlyPublicationForBenchmark != null)
-
-    fun runIntentBatchAnalysis(
-        revokeAssist: Boolean,
-        continuing: Boolean = false,
-        recheckSelections: Boolean = false,
-        continueToEnd: Boolean = false,
-        undoReceipt: Long? = null,
-        refreshAssist: Boolean = false,
-        retryInterruptedReview: Boolean = false,
-        scanDeferred: Boolean = false
-    ) {
-        if (!intentScopeIsCurrent(intentReviewSource) || !canRunIntentHere()) return
-        val checkpoint = if (continuing) {
-            val current = intentScan ?: return
-            if (scanDeferred) {
-                if (current.deferredImageKeys.isEmpty()) return
-                val checkedKeys = current.checked.mapTo(mutableSetOf(), ::intentIdentityOf)
-                val images = current.checked.map { it.image } +
-                    current.images.filterNot { cleanupIdentityKey(it) in checkedKeys }
-                current.copy(
-                    images = images,
-                    deferredImageKeys = emptySet(),
-                    scanWithoutPrefilter = true,
-                    benchmarkCandidateDigest = intentBenchmarkCandidateDigest(images)
-                )
-            } else current
-        } else null
-        if (checkpoint != null && !refreshAssist &&
-            (intentBatchProgress != null && intentBatchProgress != IntentBatchProgress.Stopped ||
-                intentBatchSaving || checkpoint.processedCount >= checkpoint.images.size)
-        ) return
-        // Capture the checked version before discarding the old batch.
-        val selectionsToRecheck = if (recheckSelections) {
-            intentScan?.pendingSelections.orEmpty() + intentScan?.checked.orEmpty()
-                .filter { intentIdentityOf(it) in intentBatchSelectedKeys }
-                .associate { intentIdentityOf(it) to IntentSelectionSnapshot(it.image) }
-        } else {
-            emptyMap()
-        }
-        cancelIntentAnalysis()
-        if (recheckSelections) intentBatchSelectedKeys = emptySet()
-        if (checkpoint == null) {
-            intentScan = null
-            intentBatch = null
-            intentBatchStatus = ""
-        }
-        if (revokeAssist) beginIntentAssistBatch()
-
-        intentBatchProgress = if (checkpoint == null) IntentBatchProgress.Preparing
-        else IntentBatchProgress.Checking(
-            checkpoint.checked.size, checkpoint.images.size, checkpoint.deferredImageKeys.size
-        )
-        intentBatchEngineNote = null
-        val generationAtStart = intentBatchGeneration.get()
-        val reviewSource = intentReviewSource
-        val assistService = intentAssistService
-        val assistKeyStore = intentAssistKeyStores.getValue(assistService)
-        val reviewProvider = assistService.reviewCachePrefix()
-        val detailed = detailedReviewProvider == assistService
-        val aggressive = aggressiveRules
-        val changedMedia = changedIntentMediaKeys
-
-        // 文字辅助：默认关闭；只有用户在本批次主动打开且 Key 存在时才创建，
-        // 并且创建即绑定当前代际，换批/关开关时作废。
-        // 读状态机（`effective`），而不是任何界面副本
-        val allowAssist = (intentAssistAuth.effective || detailed || retryInterruptedReview) && assistKeyStore.hasKey()
-        val assistant = if (allowAssist) {
-            assistService.createAssistant(context, intentBatchGeneration)
-        } else null
-        intentBatchAssistant = assistant
-
-        // 候选范围 = 暂存清理当前看到的全部照片（含未到期的，排序可以解释它们为什么排后面）
-        if (refreshAssist && !allowAssist && checkpoint != null && checkpoint.processedCount == checkpoint.images.size) {
-            intentBatchProgress = null
-            return
-        }
-        val initialScan = checkpoint?.let {
-            if (!refreshAssist) it else it.copy(
-                usedTextAssist = allowAssist,
-                cacheReader = if (allowAssist) null else intentVerdictCache.snapshotReader()
-            )
-        } ?: IntentScan(
-            images = stagedCleanupSelection?.allCandidateImages.orEmpty(),
-            nowMillis = (if (BuildConfig.DEBUG) MainActivity.intentDecisionTimeForBenchmark else null)
-                ?: System.currentTimeMillis(),
-            timeZone = java.util.TimeZone.getDefault(),
-            retainedKeys = preferences.stagedCleanupRetainedIdentityKeys,
-            usedTextAssist = allowAssist,
-            cacheReader = if (allowAssist) null else intentVerdictCache.snapshotReader(),
-            pendingSelections = selectionsToRecheck
-        )
-        if (initialScan.images.isNotEmpty()) intentScan = initialScan
-        val scanAll = (scanDeferred || continueToEnd || !manualIntentSegments()) && !allowAssist
-        val earlyPublication = checkpoint == null && !allowAssist &&
-            (!BuildConfig.DEBUG || MainActivity.intentEarlyPublicationForBenchmark != false)
-
-        intentBatchJob = scope.launch {
-            try {
-                var scan = initialScan
-                fun publish(
-                    analysis: IntentBatchAnalyzer.Analysis,
-                    segmentStart: IntentScan,
-                    firstSegmentOcrRemaining: Int? = null
-                ) {
-                    val visibleChecks = if (allowAssist || recoveredIntentVerdicts.isEmpty()) analysis.checkedCandidates
-                    else applyRecoveredIntentReviews(analysis.checkedCandidates, recoveredIntentVerdicts)
-                    val checkedByKey = visibleChecks.associateBy(::intentIdentityOf)
-                    val pendingSelections = scan.pendingSelections.filterKeys { key ->
-                        key !in checkedByKey && scan.images.any { cleanupIdentityKey(it) == key }
-                    }
-                    val updatedScan = scan.copy(
-                        checked = visibleChecks,
-                        deferredImageKeys = analysis.deferredImageKeys,
-                        pendingSelections = pendingSelections,
-                        ocrAttempts = segmentStart.ocrAttempts + analysis.ocrAttemptCount,
-                        cacheHits = segmentStart.cacheHits + analysis.usedCacheCount,
-                        elapsedMillis = segmentStart.elapsedMillis + analysis.elapsedMillis,
-                        firstSegmentOcrRemaining = firstSegmentOcrRemaining
-                    )
-                    intentBatch = if (visibleChecks === analysis.checkedCandidates) analysis.batch
-                    else IntentBatchBuilder.assembleCandidates(visibleChecks, MAX_INTENT_BATCH)
-                    intentScan = updatedScan
-                    val validKeys = visibleChecks
-                        .filter { it.verdict.recommendation.isCleanable }
-                        .mapTo(mutableSetOf(), ::intentIdentityOf)
-                    val restoredKeys = scan.pendingSelections.filter { (key, snapshot) ->
-                        key in validKeys && snapshot.matches(checkedByKey.getValue(key).image)
-                    }.keys
-                    val requestedKeys = intentBatchSelectedKeys + scan.pendingSelections.keys
-                    val selectedKeys = intentBatchSelectedKeys.intersect(validKeys) + restoredKeys
-                    val removed = (requestedKeys - selectedKeys - pendingSelections.keys).size
-                    if (removed > 0) intentSelectionNotice = "$removed 张已选照片无法继续提交，已取消勾选"
-                    intentBatchSelectedKeys = selectedKeys
-                    intentBatchStatus = buildString {
-                        append("本地识别 ${updatedScan.ocrAttempts} 张")
-                        if (updatedScan.cacheHits > 0) append("，复用缓存 ${updatedScan.cacheHits} 张")
-                        if (analysis.assistRequestCount > 0) append("，文字辅助 ${analysis.assistRequestCount} 次")
-                        append("，用时 ${updatedScan.elapsedMillis} ms")
-                    }
-                    if (BuildConfig.DEBUG && MainActivity.intentEarlyPublicationForBenchmark != null) {
-                        val selectable = analysis.batch.ordered.size + analysis.batch.uncertain.size
-                        Log.i("IntentBatchBenchmark", "publication=${updatedScan.ocrAttempts} " +
-                            "selectable=$selectable early=${firstSegmentOcrRemaining != null}")
-                    }
-                    scan = updatedScan
-                    if (!allowAssist || intentReviewSummary == null) persistIntentReview()
-                }
-                if (scan.images.isEmpty()) {
-                    if (intentBatchGeneration.get() == generationAtStart) {
-                        intentBatch = IntentBatch(emptyList(), emptyList(), emptyList(), emptyList(), 0)
-                        intentBatchStatus = "这些来源里没有候选"
-                    }
-                    return@launch
-                }
-                if (BuildConfig.DEBUG && undoReceipt != null) logIntentUndoTiming("intent-rebuild-start", undoReceipt)
-                val analyzer = IntentBatchAnalyzer(
-                    context = context,
-                    recognizer = IntentTesseractFactory.get(context),
-                    cache = intentVerdictCache,
-                    ocrCache = intentOcrCache,
-                    textAssist = assistant,
-                    batchGeneration = { intentBatchGeneration.get() },
-                    // 服务进缓存键：换服务后「证据不足」的那些图必须重新判，
-                    // 不能复用另一家算出的结论（assistCachePrefix 见该参数注释）。
-                    assistCachePrefix = reviewProvider
-                )
-                do {
-                    val segmentStart = scan
-                    val ocrBudget = segmentStart.firstSegmentOcrRemaining ?: INTENT_SCAN_OCR_BUDGET
-                    if (scanAll) {
-                        intentBatchProgress = IntentBatchProgress.Checking(
-                            scan.checked.size, scan.images.size, scan.deferredImageKeys.size
-                        )
-                    }
-                    val cachedBefore = scan.benchmarkCandidateDigest?.let {
-                        withContext(Dispatchers.Default) { intentVerdictCache.retainedIdentityKeys() }
-                    }
-                    var timings: IntentBatchTimings? = null
-                    // Local scans allow deferral after publishing a candidate in a prior segment.
-                    // Assisted scans can publish that first candidate inside the analyzer.
-                    val prefilterAllowed = !segmentStart.scanWithoutPrefilter &&
-                        (allowAssist || segmentStart.checked.any { it.verdict.recommendation.isCleanable }) &&
-                        (!BuildConfig.DEBUG || MainActivity.intentEarlyPublicationForBenchmark == null)
-                    // Keep the next segment waiting until any canceled native call has returned.
-                    val analysis = intentAnalysisMutex.withLock {
-                        analyzer.analyze(
-                            images = scan.images,
-                            batchLimit = MAX_INTENT_BATCH,
-                            nowMillis = scan.nowMillis,
-                            retainedIdentityKeys = scan.retainedKeys,
-                            timeZone = scan.timeZone,
-                            allowTextAssist = allowAssist,
-                            startedGeneration = generationAtStart,
-                            onTimings = if (BuildConfig.DEBUG) ({ timings = it }) else null,
-                            maxOcrAttempts = ocrBudget.takeUnless { allowAssist },
-                            previouslyChecked = segmentStart.checked,
-                            cacheReader = segmentStart.cacheReader,
-                            publishAfterOcrAttempts = INTENT_FIRST_PUBLICATION_OCR_ATTEMPTS.takeIf { earlyPublication && segmentStart.checked.isEmpty() },
-                            publishLocalBeforeAssist = INTENT_FIRST_PUBLICATION_OCR_ATTEMPTS.takeIf { allowAssist },
-                            retryInterruptedReview = retryInterruptedReview,
-                            detailedReview = detailed,
-                            canContinueTextReview = {
-                                withContext(Dispatchers.Main.immediate) {
-                                    canRunIntentHere() && intentScopeIsCurrent(reviewSource) &&
-                                        intentAssistService == assistService &&
-                                        intentBatchGeneration.get() == generationAtStart
-                                }
-                            },
-                            isTextReviewPhotoEligible = { photo ->
-                                withContext(Dispatchers.Main.immediate) { isCurrentHomeReviewPhoto(photo) }
-                            },
-                            aggressive = aggressive,
-                            reviewSession = intentReviewSession,
-                            reviewSource = reviewSource,
-                            changedMediaKeys = changedMedia,
-                            previouslyDeferred = segmentStart.deferredImageKeys,
-                            deferWithoutOcr = if (prefilterAllowed) { image ->
-                                val enabled = withContext(Dispatchers.Main.immediate) {
-                                    fastScreeningEnabled && fastScreeningInstalled
-                                }
-                                enabled && cleanupIdentityKey(image) !in segmentStart.pendingSelections &&
-                                    FastTextScreening.shouldDefer(context, image)
-                            } else null,
-                            onLocalChecked = { candidate ->
-                                withContext(Dispatchers.Main.immediate) {
-                                    if (intentBatchGeneration.get() == generationAtStart) {
-                                        localIntentChecks[intentIdentityOf(candidate)] = candidate
-                                    }
-                                }
-                            },
-                            onPartialResult = { partial, commit ->
-                                withContext(Dispatchers.Main.immediate) {
-                                    commit {
-                                        if (!allowAssist) {
-                                            intentBatchProgress = IntentBatchProgress.Checking(
-                                                partial.checkedCandidates.size, segmentStart.images.size,
-                                                partial.deferredImageKeys.size
-                                            )
-                                        }
-                                        publish(partial, segmentStart,
-                                            if (allowAssist) null else ocrBudget - partial.ocrAttemptCount)
-                                    }
-                                }
-                            },
-                            onCompleteResult = { completed, commit ->
-                                withContext(Dispatchers.Main.immediate) {
-                                    val accepted = commit { publish(completed, segmentStart) }
-                                    if (allowAssist && accepted) persistIntentReview()
-                                    accepted
-                                }
-                            }
-                        ) { progress ->
-                            withContext(Dispatchers.Main.immediate) {
-                                if (intentBatchGeneration.get() == generationAtStart) {
-                                    intentBatchProgress = if (progress is IntentBatchProgress.Checking) {
-                                        progress.copy(
-                                            ocrAttempts = segmentStart.ocrAttempts + (progress.ocrAttempts ?: 0),
-                                            reused = segmentStart.cacheHits + (progress.reused ?: 0)
-                                        )
-                                    } else progress
-                                    if (progress is IntentBatchProgress.ReviewingText) intentReviewSummary = progress
-                                }
-                            }
-                        }
-                    }
-                    // 代际不符 = 用户已经换了批/关了开关/离开了页面：**丢弃**，不写界面
-                    if (analysis.stale || intentBatchGeneration.get() != generationAtStart) {
-                        return@launch
-                    }
-                    if (BuildConfig.DEBUG) {
-                        val cacheEvidence = cachedBefore?.let {
-                            withContext(Dispatchers.Default) {
-                                val cachedAfter = intentVerdictCache.retainedIdentityKeys()
-                                " cacheCapacity=${intentVerdictCache.maxEntries} assist=$allowAssist" +
-                                    " candidateDigest=${scan.benchmarkCandidateDigest}" +
-                                    " cachedBefore=${it.size} cachedAfter=${cachedAfter.size}" +
-                                    " cacheAdded=${(cachedAfter - it).size} cacheEvicted=${(it - cachedAfter).size}"
-                            }
-                        }.orEmpty()
-                        if (intentBatchGeneration.get() != generationAtStart) return@launch
-                        Log.i(
-                            "IntentBatchBenchmark",
-                            "finished=${android.os.SystemClock.elapsedRealtime()} " +
-                                "analyzerMs=${analysis.elapsedMillis} attempts=${analysis.ocrAttemptCount} " +
-                                "hits=${analysis.usedCacheCount} decoded=${timings?.decodedSizes?.size ?: 0} " +
-                                "decodeNanos=${timings?.decodeNanos ?: 0} recognitionNanos=${timings?.nativeRecognitionNanos ?: 0} " +
-                                "checked=${analysis.checkedCandidates.size} total=${scan.images.size}" + cacheEvidence +
-                                " deferred=${analysis.deferredImageKeys.size}"
-                        )
-                    }
-                    intentBatchEngineNote = analysis.engineNote
-                    if (!analysis.engineAvailable) return@launch
-                } while (scanAll && scan.processedCount < scan.images.size &&
-                    intentBatchGeneration.get() == generationAtStart && intentMediaReady())
-                if (reviewSource != null && scan.processedCount == scan.images.size) {
-                    val reviews = refreshIntentReviewCounts(
-                        reviewSource, reviewProvider, generationAtStart, scan.nowMillis
-                    )
-                    if (!allowAssist && reviews != null) {
-                        recoveredIntentVerdicts = reviews.mapNotNull { (key, review) ->
-                            review.verdict?.let { key to it }
-                        }.toMap()
-                        val visible = applyRecoveredIntentReviews(scan.checked, recoveredIntentVerdicts)
-                        val selectable = visible.filter { it.verdict.recommendation.isCleanable }
-                            .mapTo(mutableSetOf(), ::intentIdentityOf)
-                        intentBatchSelectedKeys = intentBatchSelectedKeys.intersect(selectable)
-                        intentScan = scan.copy(checked = visible)
-                        intentBatch = IntentBatchBuilder.assembleCandidates(visible, MAX_INTENT_BATCH)
-                        persistIntentReview()
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e("TabulaApp", "Intent batch analysis failed", e)
-                if (intentBatchGeneration.get() == generationAtStart) {
-                    intentBatchEngineNote = "本地识别没能完成，先不排序"
-                }
-            } finally {
-                if (BuildConfig.DEBUG && undoReceipt != null) logIntentUndoTiming("intent-rebuild-end", undoReceipt)
-                if (intentBatchGeneration.get() == generationAtStart) {
-                    intentBatchProgress = null
-                }
-            }
-        }
-    }
-
-    fun restoreLocalIntentBatch(
-        checked: List<IntentCandidate>,
-        fresh: List<ImageFile>,
-        selections: Map<String, IntentSelectionSnapshot>,
-        now: Long,
-        reviews: Map<String, com.tabula.v3.data.intent.IntentVerdict> = emptyMap(),
-        priorLocalScan: IntentScan? = null
-    ) {
-        val visibleChecks = applyRecoveredIntentReviews(checked, reviews)
-        val checkedKeys = checked.mapTo(mutableSetOf(), ::intentIdentityOf)
-        intentBatchSelectedKeys = visibleChecks.filter { candidate ->
-            candidate.verdict.recommendation.isCleanable &&
-                selections[intentIdentityOf(candidate)]?.matches(candidate.image) == true
-        }.mapTo(mutableSetOf(), ::intentIdentityOf)
-        val priorDeferred = priorLocalScan?.images.orEmpty().mapNotNull { image ->
-            val key = cleanupIdentityKey(image)
-            if (key in priorLocalScan?.deferredImageKeys.orEmpty()) key to image else null
-        }.toMap()
-        val deferred = fresh.filter { image ->
-            val key = cleanupIdentityKey(image)
-            key !in checkedKeys && key !in selections && key !in stagedCleanupRetainedKeys &&
-                priorDeferred[key]?.let {
-                    it.dateAdded == image.dateAdded && IntentSelectionSnapshot(it).matches(image)
-                } == true
-        }
-        val deferredKeys = deferred.mapTo(mutableSetOf(), ::cleanupIdentityKey)
-        val resumedImages = checked.map { it.image } + deferred + fresh.filterNot {
-            val key = cleanupIdentityKey(it)
-            key in checkedKeys || key in deferredKeys
-        }
-        localIntentChecks.clear()
-        checked.associateByTo(localIntentChecks, ::intentIdentityOf)
-        intentScan = IntentScan(
-            images = resumedImages,
-            nowMillis = now,
-            timeZone = java.util.TimeZone.getDefault(),
-            retainedKeys = stagedCleanupRetainedKeys,
-            usedTextAssist = false,
-            cacheReader = intentVerdictCache.snapshotReader(),
-            checked = visibleChecks,
-            deferredImageKeys = deferredKeys,
-            scanWithoutPrefilter = priorLocalScan?.scanWithoutPrefilter == true,
-            pendingSelections = selections.filterKeys { it !in checkedKeys }
-        )
-        intentBatch = IntentBatchBuilder.assembleCandidates(visibleChecks, MAX_INTENT_BATCH)
-        intentBatchStatus = "已恢复 ${checked.size} 张检查结果"
-    }
-
-    /**
-     * 用户在当前批**主动改开关**后的重算：授权保持不变（是他刚亲手设的）。
-     *
-     * 与 [rebuildIntentBatch] 的区别是这次调用的全部意义：混用会让「新批次」
-     * 悄悄继承上一批的授权，或让「用户刚打开」被系统立刻关掉。
-     */
-    fun restoreCurrentLocalChecks(
-        preserveRecoveredReviews: Boolean = false,
-        keepLocalScan: Boolean = preserveRecoveredReviews
-    ): Boolean {
-        val fresh = stagedCleanupSelection?.allCandidateImages.orEmpty()
-        val now = System.currentTimeMillis()
-        val currentImages = fresh.associateBy(::cleanupIdentityKey)
-        val previousImages = intentScan?.images.orEmpty().associateBy(::cleanupIdentityKey)
-        val changedKeys = previousImages.mapNotNull { (key, former) ->
-            val current = currentImages[key] ?: return@mapNotNull null
-            key.takeUnless { former.dateAdded == current.dateAdded && IntentSelectionSnapshot(former).matches(current) }
-        }
-        changedIntentMediaKeys = changedIntentMediaKeys + changedKeys
-        recoveredIntentVerdicts = if (preserveRecoveredReviews) {
-            recoveredIntentVerdicts.filter { (key, review) ->
-                key in currentImages && key !in changedIntentMediaKeys && key !in stagedCleanupRetainedKeys &&
-                    (review.expiry != com.tabula.v3.data.intent.ExpiryState.STILL_VALID ||
-                        review.deadlineMillis?.let { it > now } != false) &&
-                    review.recheckAtMillis?.let { it > now } != false
-            }
-        } else emptyMap()
-        val checked = resumeLocalIntentChecks(localIntentChecks.values, fresh, now)
-        if (checked.isEmpty()) return false
-        val selections = intentScan?.pendingSelections.orEmpty() + intentScan?.checked.orEmpty()
-            .filter { intentIdentityOf(it) in intentBatchSelectedKeys }
-            .associate { intentIdentityOf(it) to IntentSelectionSnapshot(it.image) }
-        restoreLocalIntentBatch(
-            checked, fresh, selections, now, recoveredIntentVerdicts,
-            priorLocalScan = intentScan?.takeIf { keepLocalScan }
-        )
-        return true
-    }
-
-    fun reanalyzeCurrentBatch(
-        undoReceipt: Long? = null,
-        retryInterruptedReview: Boolean = false
-    ) {
-        if (!intentMediaReady() || currentScreen != AppScreen.INTENT_BATCH) return
-        val resumed = restoreCurrentLocalChecks(keepLocalScan = true)
-        runIntentBatchAnalysis(
-            revokeAssist = false,
-            continuing = resumed,
-            recheckSelections = !resumed,
-            refreshAssist = resumed,
-            retryInterruptedReview = retryInterruptedReview,
-            undoReceipt = undoReceipt
-        )
-    }
-
-    fun resumeLocalAfterChange(undoReceipt: Long? = null) {
-        detailedReviewProvider = null
-        intentAssistAuth.onRebuild()
-        intentAssistRevision++
-        reanalyzeCurrentBatch(undoReceipt)
-    }
-
-    /** 批次内容变了（提交 / 长期保留 / 范围变化 / 手动重来）：吊销授权后重建。 */
-    fun rebuildIntentBatch(recheckSelections: Boolean = false, undoReceipt: Long? = null) {
-        localIntentChecks.clear()
-        runIntentBatchAnalysis(revokeAssist = true, recheckSelections = recheckSelections, undoReceipt = undoReceipt)
-    }
-
-    /**
-     * 用户切换文字辅助的**服务**（DeepSeek ↔ OpenCode Go）。
-     *
-     * 服务变了就是换了这次外发的对象：用户之前同意的是「发给那一家」，不是「发给任何一家」。
-     * 因此与「换批」走同一条推理，只是触发条件换成服务变更：
-     * 1. 先作废在途请求（[invalidateIntentBatch] 取消 Job、代际 +1、旧辅助实例 invalidate）；
-     * 2. 用现有 [IntentAssistAuthorization.onRebuild] 吊销本批授权并推进 epoch；
-     * 3. 按目标服务的授权重跑。只有已长期授权且已配置 Key 的服务会自动开启。
-     *
-     * 选的是当前服务时什么都不做：[IntentAssistServiceSwitch.revokeForServiceChange]
-     * 返回 false，**不会**推进 epoch（否则用户自己的在途请求会被误判过期）。
-     *
-     * 服务选择、当前批次授权以及各服务的长期授权分别管理。
-     */
-    fun selectIntentAssistService(service: IntentAssistService) {
-        if (service != intentAssistService) detailedReviewProvider = null
-        val changed = IntentAssistServiceSwitch.revokeForServiceChange(
-            current = intentAssistService,
-            next = service,
-            // 吊销**只做这一次**：走既有状态机 onRebuild（granted=false、epoch+1、
-            // noticeAcknowledged 清掉）。代际号由下面的重算推进，两者分工不重叠，
-            // 因此 epoch 每次切换恰好 +1（有测试钉住）。
-            onRebuild = {
-                intentAssistAuth.onRebuild()
-                intentAssistRevision++
-            }
-        )
-        intentAssistService = service
-        preferences.intentAssistService = service
-        if (!changed) return
-        if (preferences.hasPersistentIntentAssistPermission(service) &&
-            intentAssistKeyStores.getValue(service).hasKey()
-        ) {
-            intentAssistAuth.acknowledgeNotice()
-            intentAssistAuth.onUserToggle(true)
-        }
-        Toast.makeText(
-            context,
-            if (intentAssistAuth.effective) "已切换到 ${service.displayName}，使用已确认的长期授权"
-            else "已切换到 ${service.displayName}，文字辅助已关闭",
-            Toast.LENGTH_SHORT
-        ).show()
-        // 作废旧服务的在途请求，再用目标服务当前的授权重算。
-        reanalyzeCurrentBatch()
     }
 
     /**
@@ -2031,11 +1225,11 @@ private fun TabulaApp(
      * 用户没有先选过来源时，退回来源选择页，避免拿空集合去分析。
      */
     fun openIntentBatch() {
-        if (!intentMediaReady()) {
+        if (!cleanup.intentMediaReady()) {
             Toast.makeText(context, "正在刷新图库，请稍后再试", Toast.LENGTH_SHORT).show()
             return
         }
-        if (intentBatchSaving) {
+        if (IntentCommitController.saving) {
             Toast.makeText(context, "正在保存回收站，请稍后再试", Toast.LENGTH_SHORT).show()
             return
         }
@@ -2043,112 +1237,8 @@ private fun TabulaApp(
             Toast.makeText(context, "先选好要清理的来源，再来凑这一批", Toast.LENGTH_SHORT).show()
             return
         }
-        if (intentOnHome && intentScopeIsCurrent(intentReviewSource) && intentScan != null) {
-            currentScreen = AppScreen.INTENT_BATCH
-            intentOnHome = false
-            return
-        }
-        intentOnHome = false
-        // Reset the previous batch's permission while restoring its local checkpoint.
-        invalidateIntentBatch()
-        intentBatch = null
-        intentBatchSelectedKeys = emptySet()
-        intentBatchEngineNote = null
-        intentBatchStatus = ""
         currentScreen = AppScreen.INTENT_BATCH
-        val paused = pausedIntentScan
-        pausedIntentScan = null
-        val fresh = stagedCleanupSelection?.allCandidateImages.orEmpty()
-        val now = System.currentTimeMillis()
-        val sources = preferences.stagedCleanupSourceKeys.toSet()
-        val generation = intentBatchGeneration.get()
-        intentReviewSource = null
-        intentCardKey = null
-        restoredIntentCardKey = null
-        intentRecoveredCount = 0
-        changedIntentMediaKeys = emptySet()
-        recoveredReviewCounts = emptyMap()
-        recoveredIntentVerdicts = emptyMap()
-        intentBatchProgress = IntentBatchProgress.Preparing
-        intentBatchJob = scope.launch {
-            val saved = intentReviewPersistence.withLock {
-                if (!intentReviewSession.activate(sources)) null
-                else intentReviewSession.restore(
-                    sources, fresh, IntentTesseractFactory.get(context).engineId, now,
-                    activeProvider = intentAssistService.reviewCachePrefix(), aggressive = aggressiveRules
-                )
-            }
-            if (intentBatchGeneration.get() != generation || !intentMediaReady() ||
-                sources != preferences.stagedCleanupSourceKeys
-            ) return@launch
-            intentReviewSource = sources
-            val inMemory = paused?.takeIf { it.sourceKeys == sources }
-            val checked = saved?.checked ?: resumeLocalIntentChecks(inMemory?.checked.orEmpty(), fresh, now)
-            val selections = saved?.selections?.mapValues { IntentSelectionSnapshot(it.value) }
-                ?: inMemory?.selections.orEmpty()
-            val hadSession = checked.isNotEmpty() || selections.isNotEmpty() || saved?.cursor != null
-            intentCardKey = saved?.cursor
-            restoredIntentCardKey = saved?.cursor
-            intentRecoveredCount = checked.size
-            changedIntentMediaKeys = saved?.changedMediaKeys.orEmpty()
-            recoveredReviewCounts = saved?.reviewCounts.orEmpty()
-            recoveredIntentVerdicts = saved?.completedReviews?.get(intentAssistService.reviewCachePrefix()).orEmpty()
-            intentBatchProgress = null
-            if (!hadSession) {
-                rebuildIntentBatch()
-            } else {
-                restoreLocalIntentBatch(checked, fresh, selections, now, recoveredIntentVerdicts)
-                beginIntentAssistBatch()
-                if (checked.size < fresh.size || intentAssistAuth.effective) {
-                    runIntentBatchAnalysis(
-                        revokeAssist = false,
-                        continuing = true,
-                        continueToEnd = true,
-                        refreshAssist = intentAssistAuth.effective
-                    )
-                }
-            }
-        }
-    }
-
-    fun reconcilePublishedIntentScan() {
-        val scan = intentScan ?: return
-        val fresh = stagedCleanupSelection?.allCandidateImages.orEmpty()
-        val freshByKey = fresh.associateBy(::cleanupIdentityKey)
-        val checked = scan.checked.mapNotNull { candidate ->
-            val image = freshByKey[intentIdentityOf(candidate)] ?: return@mapNotNull null
-            if (!IntentSelectionSnapshot(candidate.image).matches(image)) return@mapNotNull null
-            candidate.copy(image = image)
-        }
-        val checkedKeys = checked.mapTo(mutableSetOf(), ::intentIdentityOf)
-        val changedSavedTime = scan.images.mapNotNullTo(mutableSetOf()) { original ->
-            val key = cleanupIdentityKey(original)
-            key.takeIf { freshByKey[key]?.let { it.dateAdded != original.dateAdded } == true }
-        }
-        val readCache = scan.cacheReader ?: intentVerdictCache.snapshotReader()
-        // The cache fingerprint covers content bytes. Saved-time changes also require a fresh verdict.
-        val cacheReader = if (changedSavedTime.isEmpty()) readCache else { key, fingerprint, engine, assist, now ->
-            if (key in changedSavedTime) null else readCache(key, fingerprint, engine, assist, now)
-        }
-        // The analyzer resumes after the checked prefix. Unchecked photos follow fresh source order.
-        val resumedImages = checked.map { it.image } + fresh.filterNot { cleanupIdentityKey(it) in checkedKeys }
-        intentScan = scan.copy(
-            images = resumedImages,
-            benchmarkCandidateDigest = intentBenchmarkCandidateDigest(resumedImages),
-            retainedKeys = stagedCleanupRetainedKeys,
-            cacheReader = cacheReader,
-            checked = checked,
-            deferredImageKeys = emptySet(),
-            pendingSelections = scan.pendingSelections.filterKeys { it in freshByKey }
-        )
-        intentBatch = IntentBatchBuilder.assembleCandidates(checked, MAX_INTENT_BATCH)
-        val removed = intentBatchSelectedKeys - checkedKeys
-        if (removed.isNotEmpty()) {
-            val names = scan.checked.filter { intentIdentityOf(it) in removed }
-                .joinToString("、") { it.image.displayName }
-            intentSelectionNotice = "${removed.size} 张已选照片已失效，已取消勾选：$names"
-            intentBatchSelectedKeys -= removed
-        }
+        cleanup.open()
     }
 
     // A restored system request must finish before we classify its pending journal.
@@ -2164,25 +1254,13 @@ private fun TabulaApp(
         deletionRecoveryRevision,
         deletePermissionInFlight,
         recycleBinLoadRevision,
-        intentCommitRevision,
+        IntentCommitController.revision,
         isDeletingRecycleBin
     ) {
         val loadRevision = recycleBinLoadRevision
-        val commitRevision = intentCommitRevision
-        val intentMediaChanged = intentMediaRevision != mediaAccessRevision
-        if (intentMediaChanged && !intentMediaRefreshPending) {
-            intentMediaRefreshPending = true
-            if (intentOnHome) {
-                leaveIntentBatch()
-            }
-            if (currentScreen == AppScreen.INTENT_BATCH) {
-                cancelIntentAnalysis()
-                detailedReviewProvider = null
-                intentAssistAuth.onRebuild()
-                intentAssistRevision++
-                intentBatchProgress = IntentBatchProgress.Preparing
-            }
-        }
+        val commitRevision = IntentCommitController.revision
+        val intentMediaChanged = cleanup.intentMediaRevision != mediaAccessRevision
+        if (intentMediaChanged) cleanup.beforeMediaRefresh()
         if (isDeletingRecycleBin) return@LaunchedEffect
         loadAndApplyMediaSnapshot(
             context = context,
@@ -2198,9 +1276,9 @@ private fun TabulaApp(
                 Toast.makeText(context, "回收站记录未能读取或核对，原记录已保留，请重试", Toast.LENGTH_LONG).show()
             },
             onFinally = { isLoading = false },
-            onLibraryLoaded = (intentOcrCache::retainAccessible).takeIf { ocrCacheMediaRevision != mediaAccessRevision },
+            onLibraryLoaded = (intentRuntime.ocrCache::retainAccessible).takeIf { ocrCacheMediaRevision != mediaAccessRevision },
             apply = applySnapshot@{ projected, deleted ->
-                if (loadRevision != recycleBinLoadRevision || commitRevision != intentCommitRevision ||
+                if (loadRevision != recycleBinLoadRevision || commitRevision != IntentCommitController.revision ||
                     !isMediaSnapshotCurrent(mediaAccessRevision)
                 ) return@applySnapshot
                 ocrCacheMediaRevision = mediaAccessRevision
@@ -2212,24 +1290,7 @@ private fun TabulaApp(
                 if (intentMediaChanged && isMediaSnapshotCurrent(mediaAccessRevision)) {
                     recomputeStagedCleanupSelection {
                         if (!isMediaSnapshotCurrent(mediaAccessRevision)) return@recomputeStagedCleanupSelection
-                        intentMediaRevision = mediaAccessRevision
-                        intentMediaRefreshPending = false
-                        if (currentScreen == AppScreen.INTENT_BATCH) {
-                            intentBatchProgress = null
-                            if (intentReviewSource == null) {
-                                openIntentBatch()
-                            } else if (intentScan?.usedTextAssist == false) {
-                                val interruptedFirstSegment = intentScan?.let {
-                                    it.checked.isEmpty() && it.pendingSelections.isNotEmpty()
-                                } == true
-                                if (!restoreCurrentLocalChecks(preserveRecoveredReviews = true)) reconcilePublishedIntentScan()
-                                if (interruptedFirstSegment) {
-                                    runIntentBatchAnalysis(revokeAssist = false, continuing = true)
-                                }
-                            } else {
-                                reanalyzeCurrentBatch()
-                            }
-                        }
+                        cleanup.afterMediaRefresh(mediaAccessRevision, ::openIntentBatch)
                     }
                 }
             }
@@ -2349,14 +1410,14 @@ private fun TabulaApp(
                     fileOperationManager.verifyDeletionState(verifiable.map { it.uri })
                 }
                 val verifyEnd = if (measureUndo) SystemClock.elapsedRealtime() else 0L
-                // The deletion probe also sees entries in Android's system trash. For
-                // undo, require the exact photo to be visible in the normal media query.
-                val checkVisibility = undo != null && verifiable.any {
+                // Both manual restore and undo must also see the photo in the ordinary gallery.
+                val present = verifiable.filter {
                     decideRestoreAction(it.uri, verification) == RestoreDecision.PROCEED_RESTORE
                 }
+                val checkVisibility = present.isNotEmpty()
                 val visibilityStart = if (measureUndo && checkVisibility) SystemClock.elapsedRealtime() else 0L
                 val visibleByIdentity = if (checkVisibility) {
-                    LocalImageRepository(context).loadAllData().allImages.associateBy { it.mediaIdentityKey() }
+                    LocalImageRepository(context).visibleRestoreRows(present)
                 } else emptyMap()
                 val visibilityEnd = if (measureUndo) SystemClock.elapsedRealtime() else 0L
                 if (measureUndo) {
@@ -2370,13 +1431,16 @@ private fun TabulaApp(
                 }
                 val restorable = mutableListOf<ImageFile>()
                 val missing = mutableListOf<ImageFile>()
-                var keptUnknown = images.count { it.uri in recovered.unknown } + unconfirmedUris.size
+                var keptUnknown = images.count { it.uri in recovered.unknown || it.uri in unconfirmedUris }
                 candidates.forEach { image ->
                     if (image.uri !in confirmedSet) return@forEach
                     when (decideRestoreAction(image.uri, verification)) {
                         RestoreDecision.PROCEED_RESTORE -> {
-                            if (undo == null || visibleByIdentity[image.mediaIdentityKey()]?.uri == image.uri) {
+                            val visible = visibleByIdentity[image.mediaIdentityKey()]
+                            if (visible != null && (undo == null || visible.uri == image.uri)) {
                                 restorable += image
+                            } else {
+                                keptUnknown++
                             }
                         }
                         RestoreDecision.DROP_MISSING -> missing += image
@@ -2392,35 +1456,25 @@ private fun TabulaApp(
                         .toString())
                 }
                 // 单一记录事务：只移除核验通过的条目；未知项原样保留。
-                val restored: List<ImageFile>
-                val dropped: List<ImageFile>
-                val alreadyRestored: Int
-                if (undo != null) {
-                    val removeStart = if (BuildConfig.DEBUG) SystemClock.elapsedRealtime() else 0L
-                    val result = recycleBinManager.removeBatchRecords(restorable, missing)
-                    if (BuildConfig.DEBUG) {
-                        val end = SystemClock.elapsedRealtime()
-                        Log.i("SubmitUndoBenchmark", JSONObject()
-                            .put("phase", "undo-record-removal")
-                            .put("atElapsedMs", end)
-                            .put("recordRemovalMs", end - removeStart)
-                            .put("restoredIdentityKeys", JSONArray(result.restored.map { it.mediaIdentityKey() }.sorted()))
-                            .put("missingIdentityKeys", JSONArray(result.missing.map { it.mediaIdentityKey() }.sorted()))
-                            .put("removedIdentityKeys", JSONArray(
-                                (result.restored + result.missing).map { it.mediaIdentityKey() }.sorted()
-                            ))
-                            .toString())
-                    }
-                    restored = result.restored
-                    dropped = result.missing
-                    alreadyRestored = result.alreadyRestored
-                } else {
-                    if (restorable.isNotEmpty()) recycleBinManager.removeAllFromRecycleBin(restorable)
-                    if (missing.isNotEmpty()) recycleBinManager.removeAllFromRecycleBin(missing, permanentlyRemoved = true)
-                    restored = restorable
-                    dropped = missing
-                    alreadyRestored = 0
+                val removeStart = if (measureUndo) SystemClock.elapsedRealtime() else 0L
+                val result = recycleBinManager.removeBatchRecords(restorable, missing)
+                if (measureUndo) {
+                    val end = SystemClock.elapsedRealtime()
+                    Log.i("SubmitUndoBenchmark", JSONObject()
+                        .put("phase", "undo-record-removal")
+                        .put("atElapsedMs", end)
+                        .put("recordRemovalMs", end - removeStart)
+                        .put("restoredIdentityKeys", JSONArray(result.restored.map { it.mediaIdentityKey() }.sorted()))
+                        .put("missingIdentityKeys", JSONArray(result.missing.map { it.mediaIdentityKey() }.sorted()))
+                        .put("removedIdentityKeys", JSONArray(
+                            (result.restored + result.missing).map { it.mediaIdentityKey() }.sorted()
+                        ))
+                        .toString())
                 }
+                val restored = result.restored
+                val dropped = result.missing
+                val alreadyRestored = result.alreadyRestored
+                keptUnknown += restorable.size + missing.size - restored.size - dropped.size - alreadyRestored
                 // T03：内存态与持久层同口径——按媒体身份移除/回插，跨卷同数值
                 // ID 记录互不影响。
                 val removed = restored + dropped
@@ -2435,13 +1489,9 @@ private fun TabulaApp(
                         "dropped=${dropped.map { it.mediaIdentityKey() }} alreadyRestored=$alreadyRestored"
                 }
                 deletedImages = deletedImages.filterNot { row ->
-                    removed.any {
-                        if (undo != null) it.isSameRecycleRecord(row) else it.matchesSameMediaIdentity(row)
-                    }
+                    removed.any { it.isSameRecycleRecord(row) }
                 }
-                val restoredImages = if (undo != null) {
-                    restored.map { visibleByIdentity.getValue(it.mediaIdentityKey()) }
-                } else restored
+                val restoredImages = restored.map { visibleByIdentity.getValue(it.mediaIdentityKey()) }
                 restoredImages.forEach { image ->
                     if (allImages.none { it.matchesSameMediaIdentity(image) }) allImages = allImages + image
                     val isInTabulaAlbum = albums.any { album ->
@@ -2454,18 +1504,18 @@ private fun TabulaApp(
                 // 恢复改变软删除集合，推荐派生集合同步失效（与移除路径对称）。
                 if (restored.isNotEmpty()) recommendationEngine.invalidateSimilarGroupCache()
                 // 重新查询媒体与持久回收站，统一刷新照片、相册数量和封面。
-                if (restored.isNotEmpty() || (undo != null && dropped.isNotEmpty())) recycleBinLoadRevision++
+                if (removed.isNotEmpty() || alreadyRestored > 0) recycleBinLoadRevision++
                 if (undo != null) {
                     if (restored.isNotEmpty()) {
                         when (currentScreen) {
                             AppScreen.INTENT_BATCH, AppScreen.STAGED_CLEANUP -> {
-                                val intentGeneration = intentBatchGeneration.get()
+                                val intentGeneration = intentRuntime.generation.get()
                                     .takeIf { currentScreen == AppScreen.INTENT_BATCH }
                                 recomputeStagedCleanupSelection {
-                                    if (intentGeneration == intentBatchGeneration.get() &&
+                                    if (intentGeneration == intentRuntime.generation.get() &&
                                         currentScreen == AppScreen.INTENT_BATCH
                                     ) {
-                                        resumeLocalAfterChange()
+                                        cleanup.resumeLocalAfterChange()
                                     }
                                 }
                             }
@@ -2496,17 +1546,18 @@ private fun TabulaApp(
                     Toast.makeText(context, message, Toast.LENGTH_LONG).show()
                     return@launch
                 }
-                val message = buildString {
-                    if (restorable.isNotEmpty()) append("已恢复 ${restorable.size} 张")
-                    if (missing.isNotEmpty()) append(if (isEmpty()) "${missing.size} 张已不在媒体库" else "，${missing.size} 张已不在媒体库")
-                    if (keptUnknown > 0) append(if (isEmpty()) "${keptUnknown} 张状态未核对已保留" else "，${keptUnknown} 张状态未核对已保留")
-                }
+                val message = listOfNotNull(
+                    restored.size.takeIf { it > 0 }?.let { "已恢复 $it 张" },
+                    alreadyRestored.takeIf { it > 0 }?.let { "$it 张已在图库中" },
+                    dropped.size.takeIf { it > 0 }?.let { "$it 张已不在媒体库" },
+                    keptUnknown.takeIf { it > 0 }?.let { "$it 张暂时不可见，已保留记录" }
+                ).joinToString("，")
                 if (images.size > 1 && message.isNotEmpty()) {
                     Toast.makeText(context, message, Toast.LENGTH_LONG).show()
-                } else if (missing.isNotEmpty()) {
+                } else if (dropped.isNotEmpty()) {
                     Toast.makeText(context, "照片已不在媒体库中，已清除对应回收站记录", Toast.LENGTH_LONG).show()
                 } else if (keptUnknown > 0) {
-                    Toast.makeText(context, "照片状态尚未核对，暂不能恢复，请检查照片访问权限或存储卷后重试", Toast.LENGTH_LONG).show()
+                    Toast.makeText(context, "照片暂时不可见，已保留记录。请检查系统回收站或相册权限后重试", Toast.LENGTH_LONG).show()
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -2664,14 +1715,14 @@ private fun TabulaApp(
     LaunchedEffect(currentScreen) {
         pendingBatchUndos = pendingBatchUndos.filter { it.canShowOn(currentScreen) }
     }
-    val currentBatchUndo = (pendingBatchUndos + intentCommitUndos).firstOrNull { it.canShowOn(currentScreen) }
+    val currentBatchUndo = (pendingBatchUndos + IntentCommitController.undos).firstOrNull { it.canShowOn(currentScreen) }
         ?.takeUnless { batchUndoInFlight }
     // Keep a receipt's timeout attached to that receipt when the burst picker closes.
     LaunchedEffect(currentBatchUndo) {
         if (currentBatchUndo != null) {
             kotlinx.coroutines.delay(UNDO_SNACKBAR_DURATION_MS)
             pendingBatchUndos -= currentBatchUndo
-            intentCommitUndos -= currentBatchUndo
+            IntentCommitController.dismiss(currentBatchUndo)
         }
     }
     val batchUndoContent: @Composable (Modifier) -> Unit = { modifier ->
@@ -2684,10 +1735,10 @@ private fun TabulaApp(
                     undo.records.firstOrNull()?.deletedAt
                 } else null
                 val onUndoButtonLayout: (() -> Unit)? = receipt?.let { id ->
-                    val canUndo = (undo in pendingBatchUndos || undo in intentCommitUndos) &&
+                    val canUndo = (undo in pendingBatchUndos || undo in IntentCommitController.undos) &&
                         undo.canShowOn(currentScreen) &&
                         !batchUndoInFlight && !isDeletingRecycleBin && !deletePermissionInFlight &&
-                        !intentBatchSaving && !burstCommitting
+                        !IntentCommitController.saving && !burstCommitting
                     val observed = remember { booleanArrayOf(false, false) }
                     SideEffect {
                         if (canUndo && !observed[0]) {
@@ -2709,19 +1760,20 @@ private fun TabulaApp(
                         if (isOnDeck && isBurst) append("选片：")
                         append("已移入回收站 ${undo.records.size} 张")
                         if (undo.report.isNotEmpty()) append("\n${undo.report}")
+                        else if (undo.source == AppScreen.INTENT_BATCH) append("，稍后可恢复")
                     },
                     undoText = if (isOnDeck) "撤销整批" else "撤销",
                     onUndo = {
-                        val pending = undo in pendingBatchUndos || undo in intentCommitUndos
+                        val pending = undo in pendingBatchUndos || undo in IntentCommitController.undos
                         val accepted = pending && undo.canShowOn(currentScreen) &&
                             !batchUndoInFlight && !isDeletingRecycleBin && !deletePermissionInFlight &&
-                            !intentBatchSaving && !burstCommitting
+                            !IntentCommitController.saving && !burstCommitting
                         if (isBurst) BurstCommitTestHook.traceUndo {
                             "undo-click accepted=$accepted receipt=${undo.records.first().deletedAt} " +
                                 "keys=${undo.records.map { it.mediaIdentityKey() }} " +
                                 "screen=$currentScreen pending=$pending undoInFlight=$batchUndoInFlight " +
                                 "deleting=$isDeletingRecycleBin permissionInFlight=$deletePermissionInFlight " +
-                                "intentSaving=$intentBatchSaving burstCommitting=$burstCommitting"
+                                "intentSaving=${IntentCommitController.saving} burstCommitting=$burstCommitting"
                         }
                         if (accepted) {
                             if (BuildConfig.DEBUG && receipt != null) {
@@ -2733,7 +1785,7 @@ private fun TabulaApp(
                                     .toString())
                             }
                             pendingBatchUndos -= undo
-                            intentCommitUndos -= undo
+                            IntentCommitController.dismiss(undo)
                             restoreImagesInOneTransaction(undo.records, undo)
                         }
                     },
@@ -2810,8 +1862,8 @@ private fun TabulaApp(
                         imagesForSorting =
                             imagesForSorting.filterNot { row -> persisted.any { it.matchesSameMediaIdentity(row) } }
                         deletedImages = persisted
-                        if (intentOnHome && intentScan?.images.orEmpty().any { it.matchesSameMediaIdentity(image) }) {
-                            leaveIntentBatch()
+                        if (cleanup.intentOnHome && cleanup.intentScan?.images.orEmpty().any { it.matchesSameMediaIdentity(image) }) {
+                            cleanup.leaveIntentBatch()
                         }
                         preferences.totalReviewedCount++
                         preferences.totalDeletedCount++
@@ -2926,68 +1978,50 @@ private fun TabulaApp(
                 selectedBucketName = bucketName
                 currentScreen = AppScreen.SYSTEM_ALBUM_VIEW
             },
-            homeIntentStatus = if (currentScreen != AppScreen.DECK || !intentOnHome) null else {
-                when (val progress = intentBatchProgress) {
+            homeIntentStatus = if (currentScreen != AppScreen.DECK || !cleanup.intentOnHome) null else {
+                when (val progress = cleanup.intentBatchProgress) {
                     is IntentBatchProgress.Checking -> "本地检查 ${progress.checked}/${progress.total}"
                     is IntentBatchProgress.ReviewingText -> "文字复核 ${progress.completed}/${progress.total}"
                     IntentBatchProgress.Stopped -> "本批已暂停"
-                    null -> if (intentScan?.let { it.processedCount >= it.images.size } == true) {
+                    null -> if (cleanup.intentScan?.let { it.processedCount >= it.images.size } == true) {
                         null
                     } else "本批待继续"
                     else -> "正在整理本批"
                 }
             },
-            onPauseHomeIntent = if (intentOnHome && intentBatchProgress != null &&
-                intentBatchProgress != IntentBatchProgress.Stopped
-            ) ({
-                if (intentOnHome && currentScreen == AppScreen.DECK) {
-                    val stoppedReview = intentReviewSummary
-                    recoveredIntentVerdicts = recoveredIntentVerdicts + intentScan?.checked.orEmpty()
-                        .filter { it.verdict.assistantUsed && isCurrentHomeReviewPhoto(it.image) }
-                        .associate { intentIdentityOf(it) to it.verdict }
-                    cancelIntentAnalysis()
-                    restoreCurrentLocalChecks(keepLocalScan = true, preserveRecoveredReviews = true)
-                    persistIntentReview()
-                    intentReviewSummary = stoppedReview
-                    intentBatchProgress = IntentBatchProgress.Stopped
-                    val source = intentReviewSource
-                    val provider = intentAssistService.reviewCachePrefix()
-                    val generation = intentBatchGeneration.get()
-                    if (source != null) scope.launch {
-                        refreshIntentReviewCounts(source, provider, generation, System.currentTimeMillis())
-                    }
-                }
-            }) else null,
+            onPauseHomeIntent = if (cleanup.intentOnHome && cleanup.intentBatchProgress != null &&
+                cleanup.intentBatchProgress != IntentBatchProgress.Stopped
+            ) ({ textReview.pause(fromHome = true) }) else null,
             homeIntentReasons = homeIntentReasons,
-            onOpenHomeIntent = if (intentOnHome) ({ openIntentBatch() }) else null,
+            onOpenHomeIntent = if (cleanup.intentOnHome) ({ openIntentBatch() }) else null,
             // 推荐算法回调 - 使用 RecommendationEngine
             getRecommendedBatch = { images, size ->
                 // 审计修复（#87）：用带组身份的入口，把推荐引擎实际用到的
                 // SimilarGroup 记下来交给 DeckScreen；不再让 UI 猜组。
                 val sourceKeys = preferences.stagedCleanupSourceKeys
-                val mediaAtRequest = intentMediaRevision
-                val provider = intentAssistService.reviewCachePrefix()
-                val useAggressive = aggressiveRules
-                val rankedCandidates = if (preferHomeIntentRanking && intentMediaReady() && sourceKeys.isNotEmpty()) {
+                val mediaAtRequest = cleanup.intentMediaRevision
+                val provider = textReview.provider
+                val useAggressive = cleanup.aggressiveRules
+                val rankedCandidates = if (preferHomeIntentRanking && cleanup.intentMediaReady() && sourceKeys.isNotEmpty()) {
                     val now = System.currentTimeMillis()
                     val excluded = stagedCleanupRetainedKeys + stagedCleanupSkippedKeys
                     val eligible = images.filterNot { cleanupIdentityKey(it) in excluded }
-                    val saved = intentReviewSession.restore(
+                    val saved = intentRuntime.store.restore(
                         sourceKeys, eligible, IntentTesseractFactory.get(context).engineId, now,
                         activeProvider = provider, aggressive = useAggressive
                     )
-                    if (!preferHomeIntentRanking || !intentMediaReady() || sourceKeys != preferences.stagedCleanupSourceKeys ||
-                        provider != intentAssistService.reviewCachePrefix() || useAggressive != aggressiveRules
+                    if (!preferHomeIntentRanking || !cleanup.intentMediaReady() || sourceKeys != preferences.stagedCleanupSourceKeys ||
+                        provider != textReview.provider || useAggressive != cleanup.aggressiveRules
                     ) emptyList()
                     else {
                         val savedChecks = saved?.checked.orEmpty().associateBy(::intentIdentityOf)
-                        val live = if (intentScopeIsCurrent(sourceKeys)) {
-                            resumeLocalIntentChecks(localIntentChecks.values, eligible, now)
+                        val live = if (cleanup.intentScopeIsCurrent(sourceKeys)) {
+                            resumeLocalIntentChecks(cleanup.localIntentChecks.values, eligible, now)
                         } else emptyList()
                         val local = savedChecks + live.associateBy(::intentIdentityOf)
                         val excludedLive = stagedCleanupRetainedKeys + stagedCleanupSkippedKeys
                         val reviews = saved?.completedReviews?.get(provider).orEmpty() +
-                            (if (intentScopeIsCurrent(sourceKeys)) intentScan?.checked.orEmpty().mapNotNull {
+                            (if (cleanup.intentScopeIsCurrent(sourceKeys)) cleanup.intentScan?.checked.orEmpty().mapNotNull {
                                 val key = intentIdentityOf(it)
                                 val localCandidate = local[key]
                                 if (it.verdict.assistantUsed && localCandidate != null &&
@@ -3012,16 +2046,16 @@ private fun TabulaApp(
                         it.verdict.recommendation == com.tabula.v3.data.intent.IntentRecommendation.LOWER_PRIORITY
                 }.associateBy(::intentIdentityOf)
                 val published = if (!result.intentRanked) result.images else {
-                    val currentSnapshot = mediaAtRequest == intentMediaRevision && intentMediaReady()
+                    val currentSnapshot = mediaAtRequest == cleanup.intentMediaRevision && cleanup.intentMediaReady()
                     if (!currentSnapshot) emptyList()
                     else if (!preferHomeIntentRanking || sourceKeys != preferences.stagedCleanupSourceKeys ||
-                        provider != intentAssistService.reviewCachePrefix() || useAggressive != aggressiveRules
+                        provider != textReview.provider || useAggressive != cleanup.aggressiveRules
                     ) {
                         homeIntentReasons = emptyMap()
                         recommendationEngine.getRecommendedBatchWithGroup(
                             images, size, identityCandidates = allImages + deletedImages
                         ).also { activeSimilarGroup = it.group }.images
-                            .filter { photo -> mediaAtRequest == intentMediaRevision && intentMediaReady() &&
+                            .filter { photo -> mediaAtRequest == cleanup.intentMediaRevision && cleanup.intentMediaReady() &&
                                 imagesForSorting.any { it.matchesSameMediaIdentity(photo) }
                             }.let { return@DeckScreen it }
                     } else result.images.filter(::isCurrentHomeReviewPhoto)
@@ -3780,12 +2814,8 @@ private fun TabulaApp(
                     if (preferences.hasStagedCleanupSourceChoice &&
                         sourceKeys == preferences.stagedCleanupSourceKeys
                     ) return@StagedCleanupSourcePickerContent
-                    if (intentReviewSource != null) leaveIntentBatch()
-                    intentReviewSource = null
+                    cleanup.changeSources(sourceKeys)
                     shownHomeIntentKeys.clear()
-                    pausedIntentScan = null
-                    preferences.stagedCleanupSourceKeys = sourceKeys
-                    preferences.hasStagedCleanupSourceChoice = true
                     stagedCleanupSelectedKeys = emptySet()
                     recomputeStagedCleanupSelection()
                 },
@@ -3890,7 +2920,7 @@ private fun TabulaApp(
                 onNavigateBack = { currentScreen = AppScreen.DECK },
                 onChangeSources = { stagedCleanupSourceDraft = preferences.stagedCleanupSourceKeys },
                 onOpenIntentBatch = { openIntentBatch() },
-                intentBatchOpeningEnabled = !intentBatchSaving && intentMediaReady(),
+                intentBatchOpeningEnabled = !IntentCommitController.saving && cleanup.intentMediaReady(),
                 batchUndo = { modifier ->
                     if (currentScreen == AppScreen.STAGED_CLEANUP) batchUndoContent(modifier)
                 },
@@ -3904,460 +2934,171 @@ private fun TabulaApp(
     // 与暂存清理共用一个回收站入口：勾选后走 preferences 的「长期保留」或
     // recycleBinManager.addAllToRecycleBin，因此回收站恢复、撤销语义与其它入口一致。
     val intentBatchContent: @Composable () -> Unit = {
-        val mediaReady = intentMediaReady()
-        val visibleKeys = intentBatch?.let { batch ->
+        val mediaReady = cleanup.intentMediaReady()
+        val visibleKeys = cleanup.intentBatch?.let { batch ->
             (batch.ordered + batch.uncertain).mapTo(mutableSetOf(), ::intentIdentityOf)
         }.orEmpty()
-        val restoredUnfinished = recoveredReviewCounts[intentAssistService.reviewCachePrefix()]?.unfinished ?: 0
-        val publishedSelectionKeys = intentBatchSelectedKeys
-        val reviewProgress = intentBatchProgress
-        val waitingSelectedCount = when {
-            reviewProgress == null || reviewProgress == IntentBatchProgress.Stopped -> 0
-            reviewProgress is IntentBatchProgress.ReviewingText ->
-                publishedSelectionKeys.count { it in reviewProgress.waitingIdentities }
-            !intentAssistAuth.effective && detailedReviewProvider != intentAssistService -> 0
-            else -> intentScan?.checked.orEmpty().count {
-                it.verdict.recommendation == com.tabula.v3.data.intent.IntentRecommendation.UNCERTAIN &&
-                    intentIdentityOf(it) in publishedSelectionKeys
-            }
-        }
+        val restoredUnfinished = textReview.currentCounts?.unfinished ?: 0
+        val publishedSelectionKeys = cleanup.intentBatchSelectedKeys
+        val reviewProgress = cleanup.intentBatchProgress
+        val waitingSelectedCount = cleanup.waitingSelectedCount()
         IntentBatchContent(
             batchUndo = { modifier ->
                 if (currentScreen == AppScreen.INTENT_BATCH) batchUndoContent(modifier)
             },
-            title = "按整理目的凑一批",
+            title = "凑一批",
             navigationTabs = {
                 StagedCleanupTabs(
                     intentSelected = true,
                     onSelectByAge = {
-                        if (!intentBatchSaving) {
-                            leaveIntentBatch()
+                        if (!IntentCommitController.saving) {
+                            cleanup.leaveIntentBatch()
                             currentScreen = AppScreen.STAGED_CLEANUP
                         }
                     }
                 )
             },
-            continueOnHome = continueIntentOnHome && preferHomeIntentRanking,
+            continueOnHome = continueIntentOnHome,
             onContinueOnHomeChange = { value ->
                 preferences.continueIntentOnHome = value
                 continueIntentOnHome = value
+            },
+            preferHomeRanking = preferHomeIntentRanking,
+            onPreferHomeRankingChange = { value ->
                 preferences.preferHomeIntentRanking = value
                 preferHomeIntentRanking = value
             },
             swipeStyle = preferences.swipeStyle,
             adaptiveCards = preferences.cardStyleMode == CardStyleMode.ADAPTIVE,
-            checkedCards = intentScan?.checked.orEmpty().takeIf { mediaReady }.orEmpty(),
-            resumeCardKey = restoredIntentCardKey.takeIf { mediaReady },
-            onCardKeyChanged = { key ->
-                if (currentScreen != AppScreen.INTENT_BATCH || intentCardKey == key) return@IntentBatchContent
-                intentCardKey = key
-                val source = intentReviewSource
-                if (source != null && intentMediaReady()) {
-                    scope.launch(NonCancellable, start = CoroutineStart.UNDISPATCHED) {
-                        intentReviewPersistence.withLock { intentReviewSession.saveCursor(source, key) }
-                    }
-                }
-            },
-            recoveryStatusLine = if (mediaReady && intentRecoveredCount > 0) {
-                "从上次恢复 $intentRecoveredCount 张本地检查结果"
+            checkedCards = cleanup.intentScan?.checked.orEmpty().takeIf { mediaReady }.orEmpty(),
+            resumeCardKey = cleanup.restoredIntentCardKey.takeIf { mediaReady },
+            onCardKeyChanged = cleanup::viewCard,
+            recoveryStatusLine = if (mediaReady && cleanup.intentRecoveredCount > 0) {
+                "从上次恢复 ${cleanup.intentRecoveredCount} 张本地检查结果"
             } else null,
-            onMarkImage = { candidate ->
-                if (intentBatchSaving || !intentMediaReady() || candidate !in intentScan?.checked.orEmpty() ||
-                    !candidate.verdict.recommendation.isCleanable
-                ) {
-                    false
-                } else {
-                    intentBatchSelectedKeys += intentIdentityOf(candidate)
-                    persistIntentReview()
-                    true
-                }
-            },
-            batch = intentBatch.takeIf { mediaReady },
-            checkedCount = intentScan?.checked?.size ?: 0,
-            totalCount = intentScan?.images?.size?.takeIf { mediaReady },
-            deferredCount = intentScan?.deferredImageKeys?.size?.takeIf { mediaReady } ?: 0,
+            onMarkImage = { candidate -> cleanup.select(candidate, toggle = false) },
+            batch = cleanup.intentBatch.takeIf { mediaReady },
+            checkedCount = cleanup.intentScan?.checked?.size ?: 0,
+            totalCount = cleanup.intentScan?.images?.size?.takeIf { mediaReady },
+            deferredCount = cleanup.intentScan?.deferredImageKeys?.size?.takeIf { mediaReady } ?: 0,
             onScanDeferred = {
-                runIntentBatchAnalysis(revokeAssist = false, continuing = true, scanDeferred = true)
+                cleanup.continueScan(scanDeferred = true)
             },
-            selectionNotice = intentSelectionNotice.takeIf { mediaReady },
-            selectedOutsideResult = intentScan?.checked.orEmpty().filter { candidate ->
+            selectionNotice = cleanup.intentSelectionNotice.takeIf { mediaReady },
+            selectedOutsideResult = cleanup.intentScan?.checked.orEmpty().filter { candidate ->
                 val key = intentIdentityOf(candidate)
-                mediaReady && key in intentBatchSelectedKeys && key !in visibleKeys
+                mediaReady && key in cleanup.intentBatchSelectedKeys && key !in visibleKeys
             },
-            onContinue = { runIntentBatchAnalysis(revokeAssist = false, continuing = true) },
-            onContinueAll = if (manualIntentSegments() && intentScan?.usedTextAssist == false) {
-                { runIntentBatchAnalysis(revokeAssist = false, continuing = true, continueToEnd = true) }
+            onContinue = { cleanup.continueScan() },
+            onContinueAll = if (cleanup.manualIntentSegments() && cleanup.intentScan?.usedTextAssist == false) {
+                { cleanup.continueScan(toEnd = true) }
             } else {
                 null
             },
             selectedIdentityKeys = publishedSelectionKeys,
-            analysisProgress = if (mediaReady) intentBatchProgress else IntentBatchProgress.Preparing,
-            isSaving = intentBatchSaving,
-            engineNote = intentBatchEngineNote.takeIf { mediaReady },
-            statusLine = if (mediaReady) intentBatchStatus else "正在刷新图库",
-            fastScreeningSupported = fastScreeningSupported,
-            fastScreeningEnabled = fastScreeningEnabled,
-            fastScreeningInstalled = fastScreeningInstalled,
+            analysisProgress = if (mediaReady) cleanup.intentBatchProgress else IntentBatchProgress.Preparing,
+            isSaving = IntentCommitController.saving,
+            engineNote = cleanup.intentBatchEngineNote.takeIf { mediaReady },
+            statusLine = if (mediaReady) cleanup.intentBatchStatus else "正在刷新图库",
+            fastScreeningSupported = cleanup.fastScreeningSupported,
+            fastScreeningEnabled = cleanup.fastScreeningEnabled,
+            fastScreeningInstalled = cleanup.fastScreeningInstalled,
             fastScreeningDownloadBytes = FastTextScreening.downloadBytes,
             fastScreeningDownloadReceived = fastScreeningDownloadReceived,
             fastScreeningDownloadFailed = fastScreeningDownloadFailed,
             onFastScreeningChange = ::setFastScreeningEnabled,
             onCancelFastScreeningDownload = { fastScreeningDownloadJob?.cancel() },
-            assistAvailable = intentReviewSource != null,
-            persistentAssistAuthorized =
-                preferences.hasPersistentIntentAssistPermission(intentAssistService).also { intentAssistRevision },
-            onPersistentAssistChange = { provider, allowed ->
-                if (provider != intentAssistService || intentBatchSaving ||
-                    (allowed && (intentReviewSource == null || !intentMediaReady() ||
-                        !intentAssistKeyStores.getValue(provider).hasKey()))
-                ) return@IntentBatchContent
-                preferences.setPersistentIntentAssistPermission(provider, allowed)
-                if (allowed) intentAssistAuth.acknowledgeNotice()
-                detailedReviewProvider = null
-                intentAssistAuth.onUserToggle(allowed)
-                intentAssistRevision++
-                if (!allowed) cancelIntentAnalysis()
-                reanalyzeCurrentBatch()
-            },
-            assistKeyConfigured = intentAssistKeyStates[intentAssistService] == true,
-            // 两个服务各自的 Key 状态：界面据此显示「哪家已配 Key」，也让对话框并列展示。
-            assistKeyConfiguredByService = intentAssistKeyStates,
-            assistService = intentAssistService,
-            onSelectAssistService = { service ->
-                if (!intentBatchSaving && intentMediaReady()) selectIntentAssistService(service)
-            },
-            // 单一事实来源：直接读授权状态机。intentAssistRevision 让重组能观察到变化。
-            assistEnabledForBatch = intentAssistAuth.granted.also { intentAssistRevision },
-            // NOTE: `intentAssistRevision` 只是读取以建立 Compose 依赖关系；值本身不参与渲染。
-            assistNoticeAcknowledged = intentAssistAuth.noticeAcknowledged.also { intentAssistRevision },
-            onAcknowledgeAssistNotice = { intentAssistAuth.acknowledgeNotice() },
+            assistAvailable = cleanup.intentReviewSource != null,
+            persistentAssistAuthorized = textReview.persistent,
+            onPersistentAssistChange = textReview::setPersistent,
+            assistKeyConfigured = textReview.configured[textReview.service] == true,
+            assistKeyConfiguredByService = textReview.configured,
+            assistService = textReview.service,
+            onSelectAssistService = { showReviewMessage(textReview.select(it)) },
+            assistEnabledForBatch = textReview.enabled,
+            assistNoticeAcknowledged = textReview.acknowledged,
+            onAcknowledgeAssistNotice = textReview::acknowledge,
             onToggleAssistForBatch = { enabled ->
-                if (intentBatchSaving || intentReviewSource == null || !intentMediaReady()) return@IntentBatchContent
-                // 用户自己的动作：授权随他设置，不当成换批
-                detailedReviewProvider = null
-                intentAssistAuth.onUserToggle(enabled)
-                intentAssistRevision++
-                if (enabled) {
-                    // 用户在本批主动打开：这是他的授权，重算时保留
-                    if (!currentIntentAssistKeyStore().hasKey()) {
-                        showIntentAssistKeyDialog = true
-                    }
-                    reanalyzeCurrentBatch()
-                } else {
-                    // 用户在本批主动关闭：停止后续请求 + 作废在途 + 用本地结果重算
-                    reanalyzeCurrentBatch()
-                }
+                if (textReview.toggle(enabled)) showIntentAssistKeyDialog = true
             },
-            onOpenAssistSettings = { if (!intentBatchSaving) showIntentAssistKeyDialog = true },
-            onToggleImage = { candidate ->
-                if (intentBatchSaving || !intentMediaReady() || candidate !in intentScan?.checked.orEmpty() ||
-                    !candidate.verdict.recommendation.isCleanable
-                ) return@IntentBatchContent
-                val key = intentIdentityOf(candidate)
-                intentBatchSelectedKeys = if (key in intentBatchSelectedKeys) {
-                    intentBatchSelectedKeys - key
-                } else {
-                    intentBatchSelectedKeys + key
-                }
-                persistIntentReview()
-            },
+            onOpenAssistSettings = { if (!IntentCommitController.saving) showIntentAssistKeyDialog = true },
+            onToggleImage = { candidate -> cleanup.select(candidate, toggle = true) },
             onRetainSelected = {
-                if (intentBatchSaving || !intentMediaReady()) return@IntentBatchContent
-                val keys = intentScan?.checked.orEmpty()
-                    .filter { it.verdict.recommendation.isCleanable && intentIdentityOf(it) in intentBatchSelectedKeys }
+                if (IntentCommitController.saving || !cleanup.intentMediaReady()) return@IntentBatchContent
+                val keys = cleanup.intentScan?.checked.orEmpty()
+                    .filter { it.verdict.isSelectable && intentIdentityOf(it) in cleanup.intentBatchSelectedKeys }
                     .map { intentIdentityOf(it) }
                 if (keys.isNotEmpty()) {
                     preferences.retainStagedCleanupImages(keys)
                     stagedCleanupRetainedKeys = preferences.stagedCleanupRetainedIdentityKeys
-                    intentBatchSelectedKeys = emptySet()
+                    cleanup.clearSelection()
                     Toast.makeText(context, "${keys.size} 张已长期保留", Toast.LENGTH_SHORT).show()
-                    cancelIntentAnalysis()
+                    cleanup.cancelIntentAnalysis()
                     recomputeStagedCleanupSelection {
-                        if (currentScreen == AppScreen.INTENT_BATCH) resumeLocalAfterChange()
+                        if (currentScreen == AppScreen.INTENT_BATCH) cleanup.resumeLocalAfterChange()
                     }
                 }
             },
             awaitingAssistReview = waitingSelectedCount > 0,
             waitingSelectedCount = waitingSelectedCount,
-            reviewSelected = intentReviewSelected,
-            onReviewSelected = { intentReviewSelected = it },
-            autoContinueLocal = !manualIntentSegments(),
-            textReviewSummary = intentReviewSummary,
+            reviewSelected = cleanup.intentReviewSelected,
+            onReviewSelected = { cleanup.intentReviewSelected = it },
+            autoContinueLocal = !cleanup.manualIntentSegments(),
+            textReviewSummary = textReview.summary,
             localOcrCount = if (!mediaReady) 0 else
-                (reviewProgress as? IntentBatchProgress.Checking)?.ocrAttempts ?: (intentScan?.ocrAttempts ?: 0),
+                (reviewProgress as? IntentBatchProgress.Checking)?.ocrAttempts ?: (cleanup.intentScan?.ocrAttempts ?: 0),
             localReuseCount = if (!mediaReady) 0 else
-                intentRecoveredCount + ((reviewProgress as? IntentBatchProgress.Checking)?.reused
-                    ?: (intentScan?.cacheHits ?: 0)),
+                cleanup.intentRecoveredCount + ((reviewProgress as? IntentBatchProgress.Checking)?.reused
+                    ?: (cleanup.intentScan?.cacheHits ?: 0)),
             providerCompletedCount = if (!mediaReady) 0 else maxOf(
-                recoveredReviewCounts[intentAssistService.reviewCachePrefix()]?.completed ?: 0,
-                intentReviewSummary?.let { it.completed - it.failed } ?: 0
+                textReview.currentCounts?.completed ?: 0,
+                textReview.summary?.let { it.completed - it.failed } ?: 0
             ),
             providerPendingCount = if (!mediaReady) 0 else
                 if (reviewProgress is IntentBatchProgress.ReviewingText) {
                     reviewProgress.total - reviewProgress.completed + reviewProgress.failed
-                } else maxOf(restoredUnfinished, intentReviewSummary?.failed ?: 0),
+                } else maxOf(restoredUnfinished, textReview.summary?.failed ?: 0),
             submitUnavailable = !mediaReady || batchUndoInFlight,
             onConfirm = {
-                if (intentBatchSaving || batchUndoInFlight || !intentMediaReady() || waitingSelectedCount > 0) {
-                    return@IntentBatchContent
-                }
-                val selected = intentScan?.checked.orEmpty().filter {
-                    val key = intentIdentityOf(it)
-                    it.verdict.recommendation.isCleanable &&
-                        key in publishedSelectionKeys && key in intentBatchSelectedKeys
-                }
-                if (selected.isEmpty()) return@IntentBatchContent
-
-                // Freeze the checked selection and prevent an in-flight segment from publishing.
-                cancelIntentAnalysis()
-                val commitGeneration = intentBatchGeneration.get()
-                val selectedByIdentity = selected.associateBy(::intentIdentityOf)
-                intentBatchSaving = true
-                scope.launch {
-                    try {
-                        // ---------- 1. 提交前复核 ----------
-                        // 分析是过去某一刻做的：这期间用户可能滚到别的 App 改了图、
-                        // 在别处标了长期保留、或权限被收窄。因此**按当前快照重查一遍**，
-                        // 不拿分析那一刻的列表直接写回收站。
-                        val reviewStart = if (BuildConfig.DEBUG) SystemClock.elapsedRealtime() else 0L
-                        val latest = LocalImageRepository(context).loadAllData().allImages
-                        val galleryLoaded = if (BuildConfig.DEBUG) SystemClock.elapsedRealtime() else 0L
-                        val latestRecycled = recycleBinManager.readRecycleBinForReview()
-                        if (BuildConfig.DEBUG) {
-                            val end = SystemClock.elapsedRealtime()
-                            Log.i("SubmitUndoBenchmark", JSONObject()
-                                .put("phase", "submit-review")
-                                .put("atElapsedMs", end)
-                                .put("libraryRows", latest.size)
-                                .put("loadAllDataMs", galleryLoaded - reviewStart)
-                                .put("loadRecycleBinMs", end - galleryLoaded)
-                                .put("binRows", latestRecycled.size)
-                                .put("selectedIdentityKeys", JSONArray(selected.map { it.image.mediaIdentityKey() }.sorted()))
-                                .toString())
-                        }
-                        val retainedNow = preferences.stagedCleanupRetainedIdentityKeys
-                        val recycledNow = latestRecycled.map { cleanupIdentityKey(it) }.toSet()
-                        val sourceKeysNow = preferences.stagedCleanupSourceKeys
-
-                        val report = IntentCommitGuard.review(
-                            selected = selected.map { it.image },
-                            currentLibrary = latest,
-                            retainedIdentityKeys = retainedNow,
-                            recycledIdentityKeys = recycledNow,
-                            stagedSourceKeys = sourceKeysNow,
-                            // 保护规则再看一遍：图没变但用户可能刚把它归到保护类场景
-                            protectCandidate = { candidate ->
-                                selectedByIdentity[cleanupIdentityKey(candidate)]?.verdict?.category?.isProtected == true
-                            }
-                        )
-
-                        if (intentBatchGeneration.get() != commitGeneration) {
-                            Toast.makeText(context, "图库访问范围或批次已变化，本次未提交", Toast.LENGTH_LONG).show()
-                            return@launch
-                        }
-                        if (report.eligible.isEmpty()) {
-                            Toast.makeText(
-                                context,
-                                "没有可移入的照片：" + report.describe(),
-                                Toast.LENGTH_LONG
-                            ).show()
-                            intentBatchSelectedKeys = emptySet()
-                            intentSelectionNotice = report.describe()
-                            recomputeStagedCleanupSelection {
-                                if (currentScreen == AppScreen.INTENT_BATCH) resumeLocalAfterChange()
-                            }
-                            return@launch
-                        }
-
-                        // A claimed write must publish its accounting even if this composition is disposed.
-                        withContext(NonCancellable) {
-                            // ---------- 2. 只写通过复核的那些 ----------
-                            val binWriteStart = if (BuildConfig.DEBUG) SystemClock.elapsedRealtime() else 0L
-                            val addition = recycleBinManager.addBatchToRecycleBin(report.eligible.toList()) {
-                                synchronized(intentVerdictCache) {
-                                    intentBatchGeneration.get() == commitGeneration
-                                }
-                            }
-                            if (BuildConfig.DEBUG) {
-                                val end = SystemClock.elapsedRealtime()
-                                Log.i("SubmitUndoBenchmark", JSONObject()
-                                    .put("phase", "submit-bin-write")
-                                    .put("atElapsedMs", end)
-                                    .put("binWriteMs", end - binWriteStart)
-                                    .put("addedRows", addition.added.size)
-                                    .put("receipt", addition.added.firstOrNull()?.deletedAt)
-                                    .put("addedIdentityKeys", JSONArray(addition.added.map { it.mediaIdentityKey() }.sorted()))
-                                    .toString())
-                            }
-                            if (addition.stale) {
-                                Toast.makeText(context, "图库访问范围或批次已变化，本次未提交", Toast.LENGTH_LONG).show()
-                                return@withContext
-                            }
-
-                            // ---------- 3. 按本次实际新增的记录更新状态 ----------
-                            val confirmed = addition.added
-                            val undoReceipt = if (BuildConfig.DEBUG) confirmed.firstOrNull()?.deletedAt else null
-                            if (undoReceipt != null) logIntentUndoTiming("intent-postwrite-main-start", undoReceipt)
-                            val confirmedKeys = confirmed.map { cleanupIdentityKey(it) }.toSet()
-                            val notConfirmed = report.eligible.count { cleanupIdentityKey(it) !in confirmedKeys }
-                            allImages = allImages.filterNot { cleanupIdentityKey(it) in confirmedKeys }
-                            imagesForSorting = imagesForSorting.filterNot { cleanupIdentityKey(it) in confirmedKeys }
-                            deletedImages = addition.records
-                            if (confirmed.isNotEmpty()) intentCommitRevision++
-                            preferences.totalReviewedCount += confirmed.size
-                            preferences.totalDeletedCount += confirmed.size
-                            recommendationEngine.invalidateSimilarGroupCache()
-
-                            val stillCurrent = intentBatchGeneration.get() == commitGeneration
-                            if (stillCurrent) {
-                                intentBatchSelectedKeys = emptySet()
-                                intentSelectionNotice = report.describe().takeIf { it.isNotEmpty() }
-                            }
-                            recomputeStagedCleanupSelection(undoReceipt) {
-                                if (currentScreen == AppScreen.INTENT_BATCH && intentMediaReady()) {
-                                    if (stillCurrent && intentBatchGeneration.get() == commitGeneration) {
-                                        resumeLocalAfterChange(undoReceipt)
-                                    } else {
-                                        intentBatchSelectedKeys -= confirmedKeys
-                                        reconcilePublishedIntentScan()
-                                    }
-                                }
-                            }
-
-                            // ---------- 4. 部分成功分别说明 ----------
-                            val skippedText = report.describe()
-                            val message = listOfNotNull(
-                                notConfirmed.takeIf { it > 0 }?.let { "$it 张未能移入回收站" },
-                                skippedText.takeIf { it.isNotEmpty() }?.let { "跳过 ${report.skipped.size} 张：$it" }
-                            ).joinToString("，")
-                            if (confirmed.isNotEmpty()) {
-                                intentCommitUndos += BatchRecycleUndo(
-                                    confirmed, AppScreen.INTENT_BATCH, report = message
-                                )
-                                if (undoReceipt != null) {
-                                    Log.i("SubmitUndoBenchmark", JSONObject()
-                                        .put("phase", "intent-undo-published").put("receipt", undoReceipt)
-                                        .put("atElapsedMs", SystemClock.elapsedRealtime())
-                                        .put("identityKeys", JSONArray(confirmed.map { it.mediaIdentityKey() }.sorted()))
-                                        .toString())
-                                }
-                            } else if (message.isNotEmpty()) {
-                                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
-                            }
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Log.e("TabulaApp", "Intent batch could not reach the recycle bin", e)
-                        val failure = "未能保存回收站记录，照片未移入；请重试"
-                        if (intentBatchGeneration.get() == commitGeneration) intentSelectionNotice = failure
-                        Toast.makeText(context, failure, Toast.LENGTH_LONG).show()
-                    } finally {
-                        intentBatchSaving = false
-                    }
-                }
+                IntentCommitController.submit(
+                    cleanup, publishedSelectionKeys, batchUndoInFlight, recycleBinManager,
+                    applyReceipt = { receipt ->
+                        allImages = allImages.filterNot { cleanupIdentityKey(it) in receipt.confirmedKeys }
+                        imagesForSorting = imagesForSorting.filterNot { cleanupIdentityKey(it) in receipt.confirmedKeys }
+                        deletedImages = receipt.addition.records
+                        recommendationEngine.invalidateSimilarGroupCache()
+                    },
+                    refresh = ::recomputeStagedCleanupSelection,
+                    notify = { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
+                )
             },
-            onAnalyze = { if (!intentBatchSaving) rebuildIntentBatch() },
+            onAnalyze = { if (!IntentCommitController.saving) cleanup.rebuildIntentBatch() },
             onResumeAnalysis = {
-                if (!intentBatchSaving) {
-                    reanalyzeCurrentBatch()
+                if (!IntentCommitController.saving) {
+                    cleanup.reanalyzeCurrentBatch()
                 }
             },
             restoredUnfinishedReviews = restoredUnfinished,
-            aggressiveRules = aggressiveRules,
-            onAggressiveRulesChange = { enabled ->
-                if (!intentMediaReady() || intentReviewSource == null || intentBatchSaving ||
-                    intentBatchProgress != null || enabled == aggressiveRules
-                ) return@IntentBatchContent
-                aggressiveRules = enabled
-                preferences.aggressiveIntentRules = enabled
-                recoveredIntentVerdicts = emptyMap()
-                localIntentChecks.clear()
-                runIntentBatchAnalysis(revokeAssist = false, recheckSelections = true)
-            },
-            detailedReviewEnabled = detailedReviewProvider == intentAssistService,
-            onDetailedReviewChange = { provider, enabled ->
-                if (provider != intentAssistService || !intentMediaReady() || intentReviewSource == null ||
-                    intentBatchSaving || (enabled && !intentAssistKeyStores.getValue(provider).hasKey())
-                ) return@IntentBatchContent
-                detailedReviewProvider = provider.takeIf { enabled }
-                if (!enabled) {
-                    intentAssistAuth.onUserToggle(false)
-                    cancelIntentAnalysis()
-                }
-                intentAssistRevision++
-                reanalyzeCurrentBatch()
-            },
-            onRetryTextReview = {
-                if (intentBatchSaving || !intentMediaReady() || intentReviewSource == null ||
-                    !intentAssistKeyStores.getValue(intentAssistService).hasKey()
-                ) return@IntentBatchContent
-                detailedReviewProvider = null
-                reanalyzeCurrentBatch(retryInterruptedReview = true)
-            },
-            onStopAnalysis = {
-                if (!intentMediaReady() || intentBatchSaving) return@IntentBatchContent
-                val stoppedReview = intentReviewSummary
-                cancelIntentAnalysis()
-                restoreCurrentLocalChecks(keepLocalScan = true)
-                persistIntentReview()
-                intentReviewSummary = stoppedReview
-                intentBatchProgress = IntentBatchProgress.Stopped
-                val source = intentReviewSource ?: return@IntentBatchContent
-                val provider = intentAssistService.reviewCachePrefix()
-                val generation = intentBatchGeneration.get()
-                scope.launch {
-                    refreshIntentReviewCounts(source, provider, generation, System.currentTimeMillis())
-                }
-            },
+            aggressiveRules = cleanup.aggressiveRules,
+            onAggressiveRulesChange = cleanup::changeRules,
+            detailedReviewEnabled = textReview.detailed,
+            onDetailedReviewChange = textReview::detail,
+            onRetryTextReview = textReview::retry,
+            onStopAnalysis = { textReview.pause(fromHome = false) },
             onNavigateBack = { handleIntentBatchSystemBack() }
         )
         if (showIntentAssistKeyDialog) {
             IntentAssistKeyDialog(
-                currentState = intentAssistKeyDescriptions[intentAssistService] ?: "未配置",
-                // 逐服务：对话框里可以切着看/改，两个 Key 文件互不影响。
-                service = intentAssistService,
-                serviceStates = intentAssistKeyDescriptions,
-                onSave = { key ->
-                    if (!currentIntentAssistKeyStore().write(key)) {
-                        Toast.makeText(context, "Key 未能保存", Toast.LENGTH_SHORT).show()
-                    }
-                    intentAssistKeyRevision++
-                },
-                onSaveForService = { service, key ->
-                    val store = intentAssistKeyStores.getValue(service)
-                    if (!store.write(key)) {
-                        Toast.makeText(context, "Key 未能保存", Toast.LENGTH_SHORT).show()
-                    } else if (service != intentAssistService) {
-                        // 存的是另一家的 Key：本批不受影响（当前实例仍用当前服务的 Key）
-                        Toast.makeText(context, "${service.displayName} 的 Key 已保存", Toast.LENGTH_SHORT).show()
-                    }
-                    // 文件变化不在 Compose 的观察范围内：显式让界面重读状态
-                    intentAssistKeyRevision++
-                },
-                onDelete = {
-                    currentIntentAssistKeyStore().delete()
-                    preferences.setPersistentIntentAssistPermission(intentAssistService, false)
-                    intentAssistKeyRevision++
-                    // 删除凭据后撤销授权，继续保留有效的本地检查。
-                    resumeLocalAfterChange()
-                },
-                onDeleteForService = { service ->
-                    intentAssistKeyStores.getValue(service).delete()
-                    preferences.setPersistentIntentAssistPermission(service, false)
-                    intentAssistKeyRevision++
-                    // 只有删的是当前服务的 Key 才影响本批；另一家的 Key 删了不影响外发
-                    if (service == intentAssistService) {
-                        resumeLocalAfterChange()
-                    }
-                },
+                currentState = textReview.descriptions[textReview.service] ?: "未配置",
+                service = textReview.service,
+                serviceStates = textReview.descriptions,
+                onSave = { showReviewMessage(textReview.saveKey(textReview.service, it)) },
+                onSaveForService = { service, key -> showReviewMessage(textReview.saveKey(service, key)) },
+                onDelete = { textReview.deleteKey(textReview.service) },
+                onDeleteForService = textReview::deleteKey,
                 onDismiss = { showIntentAssistKeyDialog = false },
-                // 「使用此服务」：这是**切换外发对象**的唯一界面入口。
-                // 与「编辑 Key」分开：编辑只影响文件，这里才改这一批用谁。
-                // 走 selectIntentAssistService（吊销本批授权 + 作废在途 + 关闭态重算），
-                // 没有长期授权的服务仍需主动开启。
-                activeService = intentAssistService,
-                onUseService = { service -> selectIntentAssistService(service) }
+                activeService = textReview.service,
+                onUseService = { showReviewMessage(textReview.select(it)) }
             )
         }
     }

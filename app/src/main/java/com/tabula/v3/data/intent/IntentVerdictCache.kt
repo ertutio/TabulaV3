@@ -91,7 +91,7 @@ class IntentVerdictCache(
             cached.deadlineMillis != null && cached.deadlineMillis <= nowMillis
         val recheckIsDue = cached.recheckAtMillis != null && cached.recheckAtMillis <= nowMillis
         val fresh = !deadlineHasPassed && !recheckIsDue && cached.mediaFingerprint == mediaFingerprint &&
-            cached.rulesVersion == IntentRules.RULES_VERSION &&
+            IntentRules.canReuseEvidence(cached.rulesVersion) &&
             cached.engineId == engineId &&
             cached.assistTag == assistTag
         return if (fresh) {
@@ -105,7 +105,7 @@ class IntentVerdictCache(
                 deadlineMillis = cached.deadlineMillis,
                 assistantUsed = cached.assistantUsed,
                 recheckAtMillis = cached.recheckAtMillis
-            )
+            ).withCurrentProtection()
         } else {
             null
         }
@@ -212,9 +212,12 @@ class IntentVerdictCache(
     }
 
     /** 移除陈旧条目（例如权限被撤回、目录已不可访问）。下次读取返回 null。 */
-    fun invalidate(identityKey: String) = synchronized(prefs) {
-        val editor = prefs.edit().remove(keyOf(identityKey))
-        prefs.all.keys.filter { it.startsWith(ASSIST_PREFIX) && it.substringAfter(':') == identityKey }
+    fun invalidate(identityKey: String) = invalidate(setOf(identityKey))
+
+    internal fun invalidate(identities: Set<String>) = synchronized(prefs) {
+        val editor = prefs.edit()
+        identities.forEach { editor.remove(keyOf(it)) }
+        prefs.all.keys.filter { it.startsWith(ASSIST_PREFIX) && it.substringAfter(':') in identities }
             .forEach { editor.remove(it) }
         editor.apply()
         revision.incrementAndGet()
