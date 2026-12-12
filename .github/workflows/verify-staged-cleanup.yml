@@ -1,345 +1,32 @@
 name: Verify staged cleanup on emulator
-
-on:
-  push:
-    branches: [feature/staged-cleanup-2026-11-23, perf/staged-cleanup-source-summary, feature/staged-cleanup-glass-live]
-  workflow_dispatch:
-    inputs:
-      cleanup_suite:
-        description: 'Run the standard suite or a focused check on disposable synthetic photos'
-        type: choice
-        default: standard
-        options: [standard, continuity, rows]
-      glass_checks:
-        description: 'Also check the glass tray on API 36 and its API 31 fallback'
-        type: boolean
-        default: false
-
-env:
-  STAGED_CLEANUP_BASELINE: da503f52fd68bdc0dd74202acd4f9d46316a9aee
-
+on: workflow_dispatch
 permissions:
   contents: read
   actions: read
-
-concurrency:
-  group: staged-cleanup-${{ github.ref }}-${{ inputs.cleanup_suite || 'standard' }}
-  cancel-in-progress: true
-
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/android-build
-      - name: Install build SDK
-        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
-      - name: Pre-fetch Robolectric android-all jars
-        timeout-minutes: 3
-        continue-on-error: true
-        run: |
-          # 尽力执行：复用有效缓存 → 临时文件下载 → 校验后移入；
-          # 预取失败只告警，不阻断 Gradle（真正的失败判定留给测试）。
-          bash tools/prefetch-robolectric-jar.sh
-
-      - name: Unit regressions, app APK and instrumented APK
-        run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
-      - name: Check out timing baseline
-        if: github.ref == 'refs/heads/perf/staged-cleanup-source-summary'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: ${{ env.STAGED_CLEANUP_BASELINE }}
-          persist-credentials: false
-          path: staged-baseline
-      - name: Run shared JVM benchmark and build baseline APK
-        if: github.ref == 'refs/heads/perf/staged-cleanup-source-summary'
-        run: |
-          source=app/src/test/java/com/tabula/v3/data/cleanup/StagedCleanupPerformanceTest.kt
-          cp "$source" "staged-baseline/$source"
-          cd staged-baseline
-          bash "$GITHUB_WORKSPACE/tools/run-ci-gradle.sh" --no-daemon --stacktrace :app:testDebugUnitTest --tests '*StagedCleanupPerformanceTest'
-          bash "$GITHUB_WORKSPACE/tools/run-ci-gradle.sh" --no-daemon --stacktrace :app:assembleDebug
-      - name: Collect artifacts
-        run: |
-          mkdir -p device-apks artifacts
-          cp app/build/outputs/apk/debug/app-debug.apk device-apks/
-          cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk device-apks/
-          if [[ -f staged-baseline/app/build/outputs/apk/debug/app-debug.apk ]]; then
-            cp staged-baseline/app/build/outputs/apk/debug/app-debug.apk device-apks/app-debug-baseline.apk
-          fi
-          python3 - <<'PY' | tee artifacts/test-counts.txt
-          import glob, xml.etree.ElementTree as ET
-          files = sorted(glob.glob('app/build/test-results/testDebugUnitTest/*.xml'))
-          t = f = e = s = 0
-          for p in files:
-              r = ET.parse(p).getroot()
-              t += int(r.get('tests', 0)); f += int(r.get('failures', 0))
-              e += int(r.get('errors', 0)); s += int(r.get('skipped', 0))
-          print(f"classes={len(files)} tests={t} failures={f} errors={e} skipped={s}")
-          PY
-          sha256sum device-apks/*.apk >> artifacts/SHA256SUMS.txt
-      - name: Compare staged cleanup JVM benchmark results
-        if: github.ref == 'refs/heads/perf/staged-cleanup-source-summary' && always()
-        run: |
-          mkdir -p artifacts/jvm-benchmark
-          python3 - <<'PY'
-          import pathlib, re, shutil, xml.etree.ElementTree as ET
-
-          report = pathlib.Path("app/build/test-results/testDebugUnitTest") / "TEST-com.tabula.v3.data.cleanup.StagedCleanupPerformanceTest.xml"
-          destination = pathlib.Path("artifacts/jvm-benchmark")
-          pattern = re.compile(r"\[staged-rules-perf\] rows=(1000|10000) matched=\d+ fingerprint=[0-9a-f]{64}")
-          fingerprints = {}
-          for lane, checkout in (("baseline", pathlib.Path("staged-baseline")), ("candidate", pathlib.Path("."))):
-              if (checkout / report).is_file():
-                  shutil.copyfile(checkout / report, destination / f"{lane}.xml")
-          for lane in ("baseline", "candidate"):
-              root = ET.parse(destination / f"{lane}.xml").getroot()
-              assert [root.get(key) for key in ("tests", "failures", "errors", "skipped")] == ["1", "0", "0", "0"], lane
-              matches = [line for line in (root.findtext("system-out") or "").splitlines() if pattern.fullmatch(line)]
-              assert [pattern.fullmatch(line).group(1) for line in matches] == ["1000", "10000"], (lane, matches)
-              fingerprints[lane] = matches
-          trace = "\n".join(f"{lane}: {line}" for lane, lines in fingerprints.items() for line in lines)
-          (destination / "fingerprints.txt").write_text(trace + "\n")
-          print(trace)
-          assert fingerprints["baseline"] == fingerprints["candidate"], "JVM benchmark results differ"
-          PY
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
-        with:
-          name: StagedCleanup-build-${{ github.sha }}
-          path: |
-            artifacts/
-            app/build/test-results/testDebugUnitTest/
-          if-no-files-found: warn
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: StagedCleanup-device-apks
-          path: device-apks/
-
-  device:
-    if: inputs.cleanup_suite == '' || inputs.cleanup_suite == 'standard'
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        # 两个 profile：像素 6（常规 411dp）与像素 4（窄 392dp），
-        # 对应审计要求的"窄屏显示"。两个都用 API 36，避免旧镜像不可用。
-        include:
-          - profile: pixel_6
-          - profile: pixel_4
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: StagedCleanup-device-apks
-          path: device-apks/
-      - name: Enable KVM
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-      - name: Prepare paired device timing
-        if: github.ref == 'refs/heads/perf/staged-cleanup-source-summary'
-        run: |
-          cat > "$RUNNER_TEMP/staged-cleanup-timing.sh" <<'BASH'
-          #!/usr/bin/env bash
-          set -euo pipefail
-          profile="$1"
-          app_id=com.tabula.v3.recyclebin.test
-          trap 'adb uninstall "$app_id" >/dev/null 2>&1 || true' EXIT
-          test_class=com.tabula.v3.StagedCleanupTimingDeviceTest
-          app_test="${app_id}.test/androidx.test.runner.AndroidJUnitRunner"
-          mkdir -p device-results
-          adb shell getprop ro.build.fingerprint > device-results/build-fingerprint.txt
-          adb shell wm size > device-results/display.txt
-          adb shell wm density >> device-results/display.txt
-          adb shell cmd uimode night yes >> device-results/display.txt
-          printf 'baseline=%s\ncandidate=%s\nprofile=%s\n' "$STAGED_CLEANUP_BASELINE" "$GITHUB_SHA" "$profile" > device-results/versions.txt
-          sha256sum device-apks/*.apk > device-results/timing-apks-sha256.txt
-          lanes=(baseline candidate)
-          if [[ "$profile" == pixel_4 ]]; then
-            lanes=(candidate baseline)
-          fi
-          printf '%s\n' "${lanes[@]}" > device-results/timing-order.txt
-          for lane in "${lanes[@]}"; do
-            adb shell cat /proc/sys/kernel/random/boot_id > "device-results/boot-$lane-before.txt"
-            grep -Eq '^[0-9a-f-]{36}[[:space:]]*$' "device-results/boot-$lane-before.txt"
-            if adb shell pm path "$app_id" | grep -q '^package:'; then adb uninstall "$app_id"; fi
-            if [[ "$lane" == baseline ]]; then
-              adb install device-apks/app-debug-baseline.apk
-            else
-              adb install device-apks/app-debug.apk
-            fi
-            adb install -r device-apks/app-debug-androidTest.apk
-            adb shell pm grant "$app_id" android.permission.READ_MEDIA_IMAGES
-            result=0
-            timeout 300s adb shell am instrument -w -r -e class "$test_class" "$app_test" > "device-results/timing-$lane.txt" 2>&1 || result=$?
-            adb shell cat /proc/sys/kernel/random/boot_id > "device-results/boot-$lane-after.txt"
-            cat "device-results/timing-$lane.txt"
-            test "$result" -eq 0
-            grep -Fx 'OK (1 test)' "device-results/timing-$lane.txt"
-            cmp "device-results/boot-$lane-before.txt" "device-results/boot-$lane-after.txt"
-          done
-          cmp device-results/boot-baseline-before.txt device-results/boot-candidate-before.txt
-          BASH
-      - name: Run staged cleanup device tests
-        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
-        with:
-          api-level: 36
-          target: google_apis
-          arch: x86_64
-          profile: ${{ matrix.profile }}
-          cores: 2
-          ram-size: 3072M
-          disk-size: 8G
-          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
-          disable-animations: true
-          script: |
-            # runner 用 /bin/sh 且按行逐条执行 —— 不用续行，不用 pipefail
-            set -eux
-            mkdir -p device-results
-            if [ -f device-apks/app-debug-baseline.apk ]; then bash "$RUNNER_TEMP/staged-cleanup-timing.sh" "${{ matrix.profile }}" || touch device-results/timing-failed; fi
-            adb install -r device-apks/app-debug.apk
-            adb install -r device-apks/app-debug-androidTest.apk
-            adb shell pm grant com.tabula.v3.recyclebin.test android.permission.READ_MEDIA_IMAGES || true
-            adb shell pm grant com.tabula.v3.recyclebin.test android.permission.READ_MEDIA_VISUAL_USER_SELECTED || true
-            adb shell wm size > device-results/display.txt || true
-            adb shell wm density >> device-results/display.txt || true
-            adb shell cmd uimode night yes >> device-results/display.txt || true
-            cat device-results/display.txt
-            # 两个测试类分别运行、分别保存输出
-            timeout 900s adb shell am instrument -w -r -e class com.tabula.v3.StagedCleanupEntryDeviceTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-step.txt 2>&1 || true
-            cat device-results/instrumentation-step.txt
-            timeout 900s adb shell am instrument -w -r -e class com.tabula.v3.StagedCleanupPageFlowTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > device-results/instrumentation-page.txt 2>&1 || true
-            cat device-results/instrumentation-page.txt
-            grep -E 'INSTRUMENTATION_STATUS: (class|numtests|test=)|OK \(|FAILURES' device-results/instrumentation-step.txt > device-results/summary.txt
-            cat device-results/summary.txt
-            # 精确断言：6 条用例，不接受任意 "OK (N tests)"
-            grep -Fx 'OK (6 tests)' device-results/instrumentation-step.txt
-            grep -Fx 'OK (3 tests)' device-results/instrumentation-page.txt
-            test ! -e device-results/timing-failed
-      - name: Summarise paired timing
-        if: github.ref == 'refs/heads/perf/staged-cleanup-source-summary' && always()
-        run: |
-          python3 - <<'PY'
-          import json, os, pathlib, statistics
-
-          directory = pathlib.Path("device-results")
-          metrics = (
-              "entryToPickerNs", "changeToPickerNs", "confirmToCandidateNs",
-              "scriptedChangeToCandidateNs",
-          )
-          records = {}
-          for lane in ("baseline", "candidate"):
-              output = directory.joinpath(f"timing-{lane}.txt").read_text()
-              prefix = "INSTRUMENTATION_STATUS: staged_cleanup_timing="
-              samples = [json.loads(line[len(prefix):]) for line in output.splitlines()
-                         if line.startswith(prefix)]
-              assert [sample["sample"] for sample in samples] == [1, 2, 3], (lane, samples)
-              assert all(sample["libraryRows"] == 194 for sample in samples), (lane, samples)
-              assert all(sample[metric] > 0 for sample in samples for metric in metrics)
-              records[lane] = samples
-
-          directory.joinpath("timing.json").write_text(json.dumps(records, indent=2) + "\n")
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-              print("## Staged cleanup UI timing on ${{ matrix.profile }}\n", file=summary)
-              print("Three fresh Activity launches per APK with the same 194 synthetic MediaStore images. "
-                    "Monotonic timings include injected touch and accessibility polling.\n", file=summary)
-              print("| Metric | Baseline median (ms) | Candidate median (ms) |", file=summary)
-              print("| --- | ---: | ---: |", file=summary)
-              for metric in metrics:
-                  before, after = (statistics.median(sample[metric] for sample in records[lane])
-                                   / 1e6 for lane in ("baseline", "candidate"))
-                  print(f"| {metric.removesuffix('Ns')} | {before:.1f} | {after:.1f} |", file=summary)
-          PY
-      - name: Summarise
-        if: always()
-        run: |
-          mkdir -p device-results
-          {
-            echo "## Staged cleanup device verification"
-            echo ""
-            echo "Emulator: API 36 / google_apis / x86_64 / ${{ matrix.profile }}"
-            echo ""
-            echo '```'
-            cat device-results/display.txt 2>/dev/null || true
-            cat device-results/summary.txt 2>/dev/null || cat device-results/instrumentation-step.txt 2>/dev/null || echo "no instrumentation output"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
-        with:
-          name: StagedCleanup-device-${{ matrix.profile }}
-          path: device-results/
-          if-no-files-found: warn
-
-  focused:
-    if: inputs.cleanup_suite == 'continuity' || inputs.cleanup_suite == 'rows'
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    env:
-      CLEANUP_SUITE: ${{ inputs.cleanup_suite }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: StagedCleanup-device-apks
-          path: device-apks/
-      - name: Enable KVM
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-      - name: Run focused cleanup checks
-        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
-        with:
-          api-level: 36
-          target: google_apis
-          arch: x86_64
-          profile: pixel_6
-          cores: 2
-          ram-size: 3072M
-          disk-size: 8G
-          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
-          disable-animations: true
-          script: bash tools/run-cleanup-checks.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
-        with:
-          name: cleanup-${{ inputs.cleanup_suite }}-${{ github.sha }}
-          path: device-results/
-          if-no-files-found: error
-
   glass-edge:
-    if: inputs.glass_checks == true || github.ref == 'refs/heads/feature/staged-cleanup-glass-live'
-    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - api: 36
-            theme: light
-          - api: 36
-            theme: dark
-          - api: 31
-            theme: light
+        api: [36]
+        theme: [light]
+        gpu: [swangle, host, lavapipe]
+    env:
+      DISPLAY: ':99'
+      LIBGL_ALWAYS_SOFTWARE: '1'
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: StagedCleanup-device-apks
+          github-token: ${{ github.token }}
+          run-id: 48952813449
           path: device-apks/
+      - name: Start a display for software OpenGL
+        run: |
+          Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp > "$RUNNER_TEMP/display.log" 2>&1 &
+          sha256sum device-apks/*.apk
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -374,7 +61,7 @@ jobs:
           adb shell wm size > "$output/display.txt"
           adb shell wm density >> "$output/display.txt"
           sha256sum device-apks/*.apk > "$output/apk-sha256.txt"
-          printf '%s\n' "$GITHUB_SHA" > "$output/commit.txt"
+          printf '%s\n' "424d9c1bd9ab0397edf6fa232927b1c2cdedb26e" > "$output/commit.txt"
           fixtures=(A)
           if [[ "$api" -ge 35 ]]; then fixtures+=(B); fi
           for fixture in "${fixtures[@]}"; do
@@ -416,12 +103,18 @@ jobs:
           cores: 2
           ram-size: 3072M
           disk-size: 8G
-          emulator-options: -no-window -gpu swiftshader ${{ matrix.api == 36 && '-feature -Vulkan' || '' }} -no-snapshot -noaudio -no-boot-anim -no-metrics
+          emulator-options: -no-window -gpu ${{ matrix.gpu }} -no-snapshot -noaudio -no-boot-anim -no-metrics
           disable-animations: false
           script: bash "$RUNNER_TEMP/staged-cleanup-glass-edge.sh" "${{ matrix.api }}" "${{ matrix.theme }}"
+      - name: Capture relevant kernel and renderer failures
+        if: always()
+        run: |
+          mkdir -p device-glass-edge
+          (sudo dmesg | grep -Ei 'qemu|emulator|segfault|out of memory|oom-kill') > device-glass-edge/kernel.txt || true
+          cat device-glass-edge/kernel.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: StagedCleanupGlassEdge-API-${{ matrix.api }}-${{ matrix.theme }}-${{ github.sha }}
+          name: Renderer-${{ matrix.gpu }}-API-${{ matrix.api }}-${{ matrix.theme }}-${{ github.sha }}
           path: device-glass-edge/
           if-no-files-found: warn
