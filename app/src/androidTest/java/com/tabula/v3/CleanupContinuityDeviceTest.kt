@@ -28,6 +28,7 @@ class CleanupContinuityDeviceTest {
     private val relay = ShareRelayStore.getInstance(ctx)
 
     private fun exact(label: String): AccessibilityNodeInfo? {
+        if (Build.VERSION.SDK_INT >= 33) ui.ins.uiAutomation.clearCache()
         val nodes = mutableListOf<AccessibilityNodeInfo>()
         ui.findAll(ui.ins.uiAutomation.rootInActiveWindow, label, nodes)
         return nodes.firstOrNull { it.text?.toString() == label || it.contentDescription?.toString() == label }
@@ -69,7 +70,7 @@ class CleanupContinuityDeviceTest {
             ui.waitFor("外观")
             click("暂存清理")
             click("2 张 · 全选这天")
-            ui.waitFor("移入回收站（2 张）")
+            ui.await("both selected", { exact("移入回收站（2 张）") != null && exact("2 张 · 取消这天") != null })
             click("分享待清 · 1 张")
             ui.waitFor("已定位原图")
             click("移入回收站")
