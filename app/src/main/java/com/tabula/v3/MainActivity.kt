@@ -4,6 +4,7 @@ import com.tabula.v3.data.intent.IntentSelectionSnapshot
 import com.tabula.v3.data.intent.applyRecoveredIntentReviews
 import com.tabula.v3.data.intent.intentIdentityOf
 import com.tabula.v3.data.intent.IntentScanDebug
+import com.tabula.v3.ui.cleanup.StagedCleanupState
 import com.tabula.v3.ui.cleanup.IntentScanSession
 import com.tabula.v3.ui.cleanup.IntentScanRuntime
 import com.tabula.v3.ui.cleanup.manualIntentSegments
@@ -142,6 +143,7 @@ import com.tabula.v3.data.relay.RelayReviewRules
 import com.tabula.v3.data.relay.ShareRelayStore
 import com.tabula.v3.data.repository.AlbumManager
 import com.tabula.v3.data.model.Album
+import com.tabula.v3.data.album.consolidateAlbums
 import androidx.compose.runtime.collectAsState
 import com.tabula.v3.ui.theme.LocalIsDarkTheme
 import com.tabula.v3.ui.theme.TabulaColors
@@ -184,9 +186,6 @@ import com.tabula.v3.data.burst.BurstSelectionRules
 import com.tabula.v3.data.repository.SimilarGroup
 import com.tabula.v3.ui.screens.BurstSelectionScreen
 import com.tabula.v3.data.cleanup.StagedCleanupRules
-import com.tabula.v3.data.cleanup.StagedCleanupSelection
-import com.tabula.v3.data.cleanup.StagedCleanupSource
-import com.tabula.v3.data.cleanup.StagedSourceKey
 import com.tabula.v3.data.cleanup.cleanupIdentityKey
 import com.tabula.v3.ui.screens.StagedCleanupTabs
 import com.tabula.v3.ui.screens.StagedCleanupCandidateContent
@@ -203,14 +202,6 @@ import com.tabula.v3.data.intent.IntentTesseractFactory
 import com.tabula.v3.data.intent.fast.FastTextScreening
 import com.tabula.v3.data.intent.IntentVerdictCache
 import com.tabula.v3.data.intent.IntentCommitGuard
-
-/**
- * 首次进入暂存清理时预勾选的来源上限。
- *
- * 截图通常只有一两个目录，下载目录最多两三个；限制上限是为了避免某些设备
- * 上铺开的聊天软件保存目录被一次性全选，把用户没打算动的照片带进候选。
- */
-private const val MAX_DEFAULT_STAGED_SOURCES = 3
 
 /**
  * T02b 恢复核验决策：未知保留在回收站，缺失清除死记录且不入图库，仅 PRESENT 继续恢复。
@@ -626,7 +617,7 @@ private fun TabulaApp(
     var selectedBucketName by remember { mutableStateOf<String?>(null) }
     var isAlbumMode by remember { mutableStateOf(false) }
     var showHiddenAlbums by remember { mutableStateOf(false) }
-    var otherAlbumsForNavigation by remember { mutableStateOf<List<Album>>(emptyList()) }
+    var pinnedAlbumNames by remember(preferences) { mutableStateOf(preferences.pinnedAlbumNames) }
 
     // ========== 副本提示状态（路线图第 5 项） ==========
     // 只对「回收站里待永久删除的照片」算全文摘要——这是最需要"还剩一份吗"
@@ -663,21 +654,7 @@ private fun TabulaApp(
         relayMarks = withContext(Dispatchers.IO) { shareRelayStore.load() }
     }
 
-    // ========== 暂存清理状态（路线图第 1 项） ==========
-    // 只在进入暂存清理页时计算候选；离开不清空，返回时保留用户已勾选的选择。
-    var stagedCleanupSources by remember { mutableStateOf<List<StagedCleanupSource>>(emptyList()) }
-    var stagedCleanupSelection by remember { mutableStateOf<StagedCleanupSelection?>(null) }
-    var stagedCleanupSelectedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var stagedCleanupSourceDraft by remember { mutableStateOf<Set<String>?>(null) }
-    var stagedCleanupLoading by remember { mutableStateOf(false) }
-    var stagedCleanupSaving by remember { mutableStateOf(false) }
-    // 本次会话内"跳过"与"长期保留"的身份键（保留跨重启，跳过只在内存）
-    var stagedCleanupRetainedKeys by remember {
-        mutableStateOf(preferences.stagedCleanupRetainedIdentityKeys)
-    }
-    var stagedCleanupSkippedKeys by remember {
-        mutableStateOf(preferences.stagedCleanupSkippedIdentityKeys)
-    }
+    val staged = remember(preferences) { StagedCleanupState(preferences) }
     // ========== 本轮整理意图（路线图第 7 项 / 审计 #90） ==========
     // 全部是会话级状态：进程重启即归零，符合"只在当前整理会话内有效"。
     var intentSuggestion by remember { mutableStateOf<String?>(null) }
@@ -711,7 +688,7 @@ private fun TabulaApp(
     fun isCurrentHomeReviewPhoto(photo: ImageFile): Boolean {
         val currentSources = preferences.stagedCleanupSourceKeys
         val key = cleanupIdentityKey(photo)
-        return key !in stagedCleanupRetainedKeys && key !in stagedCleanupSkippedKeys &&
+        return key !in staged.retainedKeys && key !in staged.skippedKeys &&
             allImages.any { row ->
                 cleanupIdentityKey(row) == key && row.dateAdded == photo.dateAdded &&
                     IntentSelectionSnapshot(photo).matches(row) &&
@@ -728,8 +705,8 @@ private fun TabulaApp(
             runtime = intentRuntime,
             mediaAccessRevision = mediaAccessRevision,
             isMediaSnapshotCurrent = { mediaIsCurrent(it) },
-            currentImages = { stagedCleanupSelection?.allCandidateImages.orEmpty() },
-            retainedKeys = { stagedCleanupRetainedKeys },
+            currentImages = { staged.selection?.allCandidateImages.orEmpty() },
+            retainedKeys = { staged.retainedKeys },
             isCurrentHomeReviewPhoto = ::isCurrentHomeReviewPhoto,
             inBatch = { currentScreen == AppScreen.INTENT_BATCH },
             activeHome = {
@@ -1085,63 +1062,25 @@ private fun TabulaApp(
     }
 
 
-    // ========== 暂存清理动作（路线图第 1 项） ==========
-    //
-    // 候选来源 = 截图/下载目录 (StagedCleanupRules.availableSources)。
-    // 候选照片 = 在选定来源内、扣除「长期保留」「本次跳过」「已在回收站」三组
-    // 身份键后，按存入时间 (DATE_ADDED) 分旧/新/未知三段。纯规则在
-    // StagedCleanupRules 里，JVM 单测覆盖；这里只负责把状态接起来。
-
     fun recomputeStagedCleanupSelection(undoReceipt: Long? = null, onReady: () -> Unit = {}) {
-        stagedCleanupLoading = true
-        scope.launch {
-            try {
-                if (BuildConfig.DEBUG && undoReceipt != null) logIntentUndoTiming("intent-recompute-start", undoReceipt)
-                val sourceKeys = preferences.stagedCleanupSourceKeys
-                val selectedSources = sourceKeys.mapNotNull { raw ->
-                    val separator = raw.indexOf('|')
-                    if (separator < 0) return@mapNotNull null
-                    StagedSourceKey(
-                        volumeName = raw.substring(0, separator),
-                        relativePath = raw.substring(separator + 1)
-                    )
-                }
-                stagedCleanupSelection = StagedCleanupRules.select(
-                    allImages = allImages,
-                    sources = selectedSources,
-                    retainedIdentityKeys = stagedCleanupRetainedKeys,
-                    skippedIdentityKeys = stagedCleanupSkippedKeys,
-                    recycledIdentityKeys = deletedImages.map { cleanupIdentityKey(it) }.toSet(),
-                    nowMillis = System.currentTimeMillis()
-                )
-                // 勾选集合与候选求交：来源换过、照片被恢复或删除后不留下幽灵勾选。
-                val validKeys = stagedCleanupSelection?.allCandidateImages.orEmpty()
-                    .map { cleanupIdentityKey(it) }
-                    .toSet()
-                stagedCleanupSelectedKeys = stagedCleanupSelectedKeys.intersect(validKeys)
-                if (BuildConfig.DEBUG && undoReceipt != null) logIntentUndoTiming("intent-recompute-end", undoReceipt)
-                onReady()
-            } finally {
-                stagedCleanupLoading = false
-            }
-        }
+        if (BuildConfig.DEBUG && undoReceipt != null) logIntentUndoTiming("intent-recompute-start", undoReceipt)
+        staged.refresh(allImages, deletedImages)
+        if (BuildConfig.DEBUG && undoReceipt != null) logIntentUndoTiming("intent-recompute-end", undoReceipt)
+        onReady()
     }
 
     fun openStagedCleanup() {
-        // 审计修复（#84）：列出全部可访问来源，不再只列截图/下载。
-        stagedCleanupSources = StagedCleanupRules.availableSources(allImages)
-        stagedCleanupSelectedKeys = emptySet()
+        staged.open(allImages, deletedImages)
         currentScreen = AppScreen.STAGED_CLEANUP
-        if (preferences.hasStagedCleanupSourceChoice) {
-            recomputeStagedCleanupSelection()
-        } else {
-            // 首次进入：只预勾推荐来源（截图/下载），其它来源由用户自己决定。
-            stagedCleanupSelectedKeys = StagedCleanupRules.defaultSelectedSourceKeys(
-                stagedCleanupSources,
-                limit = MAX_DEFAULT_STAGED_SOURCES
-            )
-            stagedCleanupSelection = null
-        }
+    }
+
+    fun applyCleanupRecords(records: List<ImageFile>) {
+        val moved = records.mapTo(hashSetOf(), ::cleanupIdentityKey)
+        allImages = allImages.filterNot { cleanupIdentityKey(it) in moved }
+        imagesForSorting = imagesForSorting.filterNot { cleanupIdentityKey(it) in moved }
+        deletedImages = records
+        recommendationEngine.invalidateSimilarGroupCache()
+        recomputeStagedCleanupSelection()
     }
 
     fun setFastScreeningEnabled(enabled: Boolean) {
@@ -1220,7 +1159,7 @@ private fun TabulaApp(
     /**
      * 打开「按整理目的凑一批」（路线图第 8 项 / #94）。
      *
-     * 入口在暂存清理页，因此候选范围直接复用上面的 [stagedCleanupSelection]：
+     * 入口在暂存清理页，因此候选范围直接复用上面的 [staged.selection]：
      * 已勾选来源、已扣除长期保留/本次跳过/已在回收站。**不做全库扫描**。
      * 用户没有先选过来源时，退回来源选择页，避免拿空集合去分析。
      */
@@ -2004,7 +1943,7 @@ private fun TabulaApp(
                 val useAggressive = cleanup.aggressiveRules
                 val rankedCandidates = if (preferHomeIntentRanking && cleanup.intentMediaReady() && sourceKeys.isNotEmpty()) {
                     val now = System.currentTimeMillis()
-                    val excluded = stagedCleanupRetainedKeys + stagedCleanupSkippedKeys
+                    val excluded = staged.retainedKeys + staged.skippedKeys
                     val eligible = images.filterNot { cleanupIdentityKey(it) in excluded }
                     val saved = intentRuntime.store.restore(
                         sourceKeys, eligible, IntentTesseractFactory.get(context).engineId, now,
@@ -2019,7 +1958,7 @@ private fun TabulaApp(
                             resumeLocalIntentChecks(cleanup.localIntentChecks.values, eligible, now)
                         } else emptyList()
                         val local = savedChecks + live.associateBy(::intentIdentityOf)
-                        val excludedLive = stagedCleanupRetainedKeys + stagedCleanupSkippedKeys
+                        val excludedLive = staged.retainedKeys + staged.skippedKeys
                         val reviews = saved?.completedReviews?.get(provider).orEmpty() +
                             (if (cleanup.intentScopeIsCurrent(sourceKeys)) cleanup.intentScan?.checked.orEmpty().mapNotNull {
                                 val key = intentIdentityOf(it)
@@ -2199,10 +2138,8 @@ private fun TabulaApp(
             onAlbumCleanupModeChange = { isAlbumCleanupMode = it },
             selectedCleanupAlbum = selectedCleanupAlbum,
             onSelectedCleanupAlbumChange = { selectedCleanupAlbum = it },
-            onNavigateToOtherAlbums = { otherAlbumsList ->
-                otherAlbumsForNavigation = otherAlbumsList
-                currentScreen = AppScreen.OTHER_ALBUMS
-            },
+            pinnedAlbumNames = pinnedAlbumNames,
+            onNavigateToOtherAlbums = { currentScreen = AppScreen.OTHER_ALBUMS },
             // 原图清理
             pendingCleanupCount = pendingSourceImageUris.size + unverifiedSourceImageCount,
             onCleanupSourceImages = {
@@ -2375,38 +2312,33 @@ private fun TabulaApp(
             rows = rows,
             library = library,
             showReviewOnly = relayShowReviewOnly,
+            actionsEnabled = !staged.saving && !IntentCommitController.saving && cleanup.intentMediaReady(),
             onToggleReviewOnly = { relayShowReviewOnly = !relayShowReviewOnly },
             onRecycle = { image, mark ->
-                scope.launch {
-                    // #85：先写回收站并读回确认持久化，再移除待清标记。
-                    // 任一步失败都保留标记、如实提示；回收站按身份去重，
-                    // 重试不会重复写入或丢失记录。
-                    val transaction = RelayRecycleTransaction(
-                        recycleWrite = { recycleBinManager.addToRecycleBin(it) },
-                        recycleRead = { recycleBinManager.loadRecycleBin() },
-                        markRemove = { key -> shareRelayStore.remove(listOf(key)) },
-                        markRead = { shareRelayStore.loadResult() }
-                    )
-                    val outcome = withContext(Dispatchers.IO) {
-                        transaction.execute(mark, image)
-                    }
-                    when (outcome) {
-                        is RelayRecycleTransaction.Outcome.Done,
-                        is RelayRecycleTransaction.Outcome.MarkRemovalFailed -> {
-                            // 回收站确实写入成功：同步真实状态
-                            val persisted = recycleBinManager.loadRecycleBin()
-                            val moved = persisted.map { it.mediaIdentityKey() }.toSet()
-                            allImages = allImages.filterNot { it.mediaIdentityKey() in moved }
-                            imagesForSorting = imagesForSorting.filterNot { it.mediaIdentityKey() in moved }
-                            deletedImages = persisted
+                if (!staged.saving && !IntentCommitController.saving && cleanup.intentMediaReady()) {
+                    staged.saving = true
+                    scope.launch {
+                        try {
+                            var records = emptyList<ImageFile>()
+                            val transaction = RelayRecycleTransaction(
+                                recycleWrite = { recycleBinManager.addToRecycleBin(it) },
+                                recycleRead = { recycleBinManager.loadRecycleBin().also { records = it } },
+                                markRemove = { key -> shareRelayStore.remove(listOf(key)) },
+                                markRead = { shareRelayStore.loadResult() }
+                            )
+                            val outcome = withContext(Dispatchers.IO) { transaction.execute(mark, image) }
+                            if (outcome is RelayRecycleTransaction.Outcome.Done ||
+                                outcome is RelayRecycleTransaction.Outcome.MarkRemovalFailed
+                            ) {
+                                // Reuse the verified read. Do not let a second, failed read hide the receipt.
+                                applyCleanupRecords(records)
+                            }
+                            Toast.makeText(context, transaction.message(outcome), Toast.LENGTH_LONG).show()
+                            relayRevision++
+                        } finally {
+                            staged.saving = false
                         }
-                        else -> Unit
                     }
-                    if (outcome is RelayRecycleTransaction.Outcome.RecycleFailed) {
-                        Log.e("TabulaApp", "Relay recycle failed: ${outcome.reason}")
-                    }
-                    Toast.makeText(context, transaction.message(outcome), Toast.LENGTH_LONG).show()
-                    relayRevision++
                 }
             },
             onRemoveMark = { row ->
@@ -2645,6 +2577,13 @@ private fun TabulaApp(
     val albumViewContent: @Composable () -> Unit = {
         AlbumViewScreen(
             albums = albums,
+            onUnpin = selectedAlbumId?.takeIf { it in pinnedAlbumNames }?.let { name ->
+                {
+                    preferences.unpinAlbum(name)
+                    pinnedAlbumNames = preferences.pinnedAlbumNames
+                    Toast.makeText(context, "已恢复自动收纳", Toast.LENGTH_SHORT).show()
+                }
+            },
             allImages = allImages,
             getImagesForAlbum = { albumId -> albumManager.getImageIdsForAlbum(albumId) },
             getAlbumImages = { albumId ->
@@ -2785,42 +2724,43 @@ private fun TabulaApp(
     }
     
     val stagedCleanupContent: @Composable () -> Unit = {
-        val selection = stagedCleanupSelection
+        val selection = staged.selection
         val openRelayReview: () -> Unit = {
             relayReviewOrigin = AppScreen.STAGED_CLEANUP
             relayRevision++
             currentScreen = AppScreen.RELAY_REVIEW
         }
-        val sourceDraft = stagedCleanupSourceDraft
-        if (sourceDraft != null || (selection == null && !preferences.hasStagedCleanupSourceChoice)) {
-            val sourceKeys = sourceDraft ?: stagedCleanupSelectedKeys
+        val sourceDraft = staged.sourceDraft
+        if (sourceDraft != null) {
+            val sourceKeys = sourceDraft
             StagedCleanupSourcePickerContent(
-                sources = stagedCleanupSources,
+                sources = staged.sources,
                 preferIntentRanking = preferHomeIntentRanking,
                 onPreferIntentRankingChange = { value ->
                     preferences.preferHomeIntentRanking = value
                     preferHomeIntentRanking = value
                 },
                 selectedSourceKeys = sourceKeys,
-                isLoading = stagedCleanupLoading,
+                isLoading = isLoading || staged.saving,
                 relayCount = relayMarks.size,
                 onOpenRelayReview = openRelayReview,
                 onToggleSource = { key ->
                     val next = if (key in sourceKeys) sourceKeys - key else sourceKeys + key
-                    if (sourceDraft == null) stagedCleanupSelectedKeys = next else stagedCleanupSourceDraft = next
+                    staged.sourceDraft = next
                 },
                 onConfirm = {
-                    stagedCleanupSourceDraft = null
+                    staged.sourceDraft = null
                     if (preferences.hasStagedCleanupSourceChoice &&
                         sourceKeys == preferences.stagedCleanupSourceKeys
                     ) return@StagedCleanupSourcePickerContent
                     cleanup.changeSources(sourceKeys)
                     shownHomeIntentKeys.clear()
-                    stagedCleanupSelectedKeys = emptySet()
+                    staged.selectedKeys = emptySet()
                     recomputeStagedCleanupSelection()
                 },
                 onNavigateBack = {
-                    if (sourceDraft == null) currentScreen = AppScreen.DECK else stagedCleanupSourceDraft = null
+                    staged.sourceDraft = null
+                    if (!preferences.hasStagedCleanupSourceChoice) currentScreen = AppScreen.DECK
                 }
             )
         } else {
@@ -2830,48 +2770,47 @@ private fun TabulaApp(
                     sources = emptyList(),
                     nowMillis = System.currentTimeMillis()
                 ),
-                selectedIdentityKeys = stagedCleanupSelectedKeys,
-                isSaving = stagedCleanupSaving,
+                selectedIdentityKeys = staged.selectedKeys,
+                isSaving = staged.saving || IntentCommitController.saving || !cleanup.intentMediaReady(),
+                retainedImages = remember(allImages, staged.retainedKeys) {
+                    if (staged.retainedKeys.isEmpty()) emptyList()
+                    else allImages.filter { cleanupIdentityKey(it) in staged.retainedKeys }
+                },
+                onRelease = { image ->
+                    staged.release(image)
+                    recomputeStagedCleanupSelection()
+                },
                 onToggleImage = { image ->
                     val key = cleanupIdentityKey(image)
-                    stagedCleanupSelectedKeys = if (key in stagedCleanupSelectedKeys) {
-                        stagedCleanupSelectedKeys - key
+                    staged.selectedKeys = if (key in staged.selectedKeys) {
+                        staged.selectedKeys - key
                     } else {
-                        stagedCleanupSelectedKeys + key
+                        staged.selectedKeys + key
                     }
                 },
                 onToggleGroup = { images, select ->
                     val keys = images.map { cleanupIdentityKey(it) }
-                    stagedCleanupSelectedKeys = if (select) {
-                        stagedCleanupSelectedKeys + keys
+                    staged.selectedKeys = if (select) {
+                        staged.selectedKeys + keys
                     } else {
-                        stagedCleanupSelectedKeys - keys.toSet()
+                        staged.selectedKeys - keys.toSet()
                     }
                 },
                 onSelectAllOld = {
-                    stagedCleanupSelectedKeys = selection?.oldImages.orEmpty()
+                    staged.selectedKeys = selection?.oldImages.orEmpty()
                         .map { cleanupIdentityKey(it) }
                         .toSet()
                 },
-                onClearSelection = { stagedCleanupSelectedKeys = emptySet() },
+                onClearSelection = { staged.selectedKeys = emptySet() },
                 onSkip = {
-                    // 跳过 = 这次先不看：只压住进程内候选，重启后照片重新出现。
-                    val keys = selection?.allCandidateImages.orEmpty()
-                        .map { cleanupIdentityKey(it) }
-                    preferences.skipStagedCleanupImages(keys)
-                    stagedCleanupSkippedKeys = preferences.stagedCleanupSkippedIdentityKeys
-                    stagedCleanupSelectedKeys = emptySet()
+                    staged.skip()
                     recomputeStagedCleanupSelection()
                 },
                 onRetainSelected = {
-                    // 长期保留 = 以后都别再提：写偏好，跨重启生效，只影响暂存清理范围。
-                    val keys = selection?.allCandidateImages.orEmpty()
-                        .filter { cleanupIdentityKey(it) in stagedCleanupSelectedKeys }
-                        .map { cleanupIdentityKey(it) }
+                    val keys = staged.selectedImages().map(::cleanupIdentityKey)
                     if (keys.isEmpty()) return@StagedCleanupCandidateContent
-                    preferences.retainStagedCleanupImages(keys)
-                    stagedCleanupRetainedKeys = preferences.stagedCleanupRetainedIdentityKeys
-                    stagedCleanupSelectedKeys = emptySet()
+                    staged.retain(keys)
+                    staged.selectedKeys = emptySet()
                     recomputeStagedCleanupSelection()
                     Toast.makeText(
                         context,
@@ -2880,29 +2819,19 @@ private fun TabulaApp(
                     ).show()
                 },
                 onConfirm = {
-                    val toMove = selection?.allCandidateImages.orEmpty()
-                        .filter { cleanupIdentityKey(it) in stagedCleanupSelectedKeys }
-                    if (toMove.isEmpty() || stagedCleanupSaving) return@StagedCleanupCandidateContent
-                    stagedCleanupSaving = true
+                    val toMove = staged.selectedImages()
+                    if (toMove.isEmpty() || staged.saving || !cleanup.intentMediaReady() ||
+                        IntentCommitController.saving) return@StagedCleanupCandidateContent
+                    staged.saving = true
                     scope.launch {
                         try {
-                            // 与卡片上滑删除同一条路径：写入现有回收站，可在回收站恢复。
-                            recycleBinManager.addAllToRecycleBin(toMove)
-                            val persisted = recycleBinManager.loadRecycleBin()
-                            val movedKeys = persisted.map { cleanupIdentityKey(it) }.toSet()
-                            allImages = allImages.filterNot { cleanupIdentityKey(it) in movedKeys }
-                            imagesForSorting = imagesForSorting.filterNot { cleanupIdentityKey(it) in movedKeys }
-                            deletedImages = persisted
-                            preferences.totalReviewedCount += toMove.size
-                            preferences.totalDeletedCount += toMove.size
-                            recommendationEngine.invalidateSimilarGroupCache()
-                            stagedCleanupSelectedKeys = emptySet()
-                            recomputeStagedCleanupSelection()
-                            Toast.makeText(
-                                context,
-                                "${toMove.size} 张照片已移入回收站",
-                                Toast.LENGTH_SHORT
-                            ).show()
+                            val result = staged.moveToBin(toMove, recycleBinManager)
+                            applyCleanupRecords(result.records)
+                            val message = when (val count = result.added.size) {
+                                0 -> "所选照片已在回收站"
+                                else -> "$count 张照片已移入回收站"
+                            }
+                            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -2913,14 +2842,14 @@ private fun TabulaApp(
                                 Toast.LENGTH_LONG
                             ).show()
                         } finally {
-                            stagedCleanupSaving = false
+                            staged.saving = false
                         }
                     }
                 },
                 onNavigateBack = { currentScreen = AppScreen.DECK },
-                onChangeSources = { stagedCleanupSourceDraft = preferences.stagedCleanupSourceKeys },
+                onChangeSources = { staged.editSources(allImages) },
                 onOpenIntentBatch = { openIntentBatch() },
-                intentBatchOpeningEnabled = !IntentCommitController.saving && cleanup.intentMediaReady(),
+                intentBatchOpeningEnabled = !staged.saving && !IntentCommitController.saving && cleanup.intentMediaReady(),
                 batchUndo = { modifier ->
                     if (currentScreen == AppScreen.STAGED_CLEANUP) batchUndoContent(modifier)
                 },
@@ -3029,8 +2958,7 @@ private fun TabulaApp(
                     .filter { it.verdict.isSelectable && intentIdentityOf(it) in cleanup.intentBatchSelectedKeys }
                     .map { intentIdentityOf(it) }
                 if (keys.isNotEmpty()) {
-                    preferences.retainStagedCleanupImages(keys)
-                    stagedCleanupRetainedKeys = preferences.stagedCleanupRetainedIdentityKeys
+                    staged.retain(keys)
                     cleanup.clearSelection()
                     Toast.makeText(context, "${keys.size} 张已长期保留", Toast.LENGTH_SHORT).show()
                     cleanup.cancelIntentAnalysis()
@@ -3297,15 +3225,18 @@ private fun TabulaApp(
 
     val otherAlbumsContent: @Composable () -> Unit = {
         OtherAlbumsScreen(
-            albums = otherAlbumsForNavigation,
+            albums = remember(albums, showHiddenAlbums, pinnedAlbumNames) {
+                consolidateAlbums(albums, showHiddenAlbums, pinnedAlbumNames).second
+            },
             allImages = allImages,
             onAlbumClick = { album ->
                 selectedAlbumId = album.id
                 currentScreen = AppScreen.ALBUM_VIEW
             },
-            onPinAlbum = { albumId ->
-                // TODO: Implement pin album
-                Toast.makeText(context, "固定相册: $albumId", Toast.LENGTH_SHORT).show()
+            onPinAlbum = { name ->
+                preferences.pinAlbum(name)
+                pinnedAlbumNames = preferences.pinnedAlbumNames
+                Toast.makeText(context, "已移到主图集列表", Toast.LENGTH_SHORT).show()
             },
             onNavigateBack = { currentScreen = AppScreen.DECK }
         )
@@ -3415,9 +3346,9 @@ private fun TabulaApp(
                 // 系统返回 / 返回手势：离开凑一批时先撤销授权并作废在途结果，
                 // 与页面返回按钮同一条路径（否则手势返回会留下仍在跑的请求）。
                 if (handleIntentBatchSystemBack()) return@PredictiveBackContainer
-                if (currentScreen == AppScreen.STAGED_CLEANUP && stagedCleanupSourceDraft != null) {
-                    stagedCleanupSourceDraft = null
-                    return@PredictiveBackContainer
+                if (currentScreen == AppScreen.STAGED_CLEANUP && staged.sourceDraft != null) {
+                    staged.sourceDraft = null
+                    if (preferences.hasStagedCleanupSourceChoice) return@PredictiveBackContainer
                 }
                 currentScreen = when (currentScreen) {
                     AppScreen.DISCLAIMER -> AppScreen.DISCLAIMER  // 须知页不支持返回

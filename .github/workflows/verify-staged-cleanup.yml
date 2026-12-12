@@ -4,6 +4,12 @@ on:
   push:
     branches: [feature/staged-cleanup-2026-11-23, perf/staged-cleanup-source-summary, feature/staged-cleanup-glass-live]
   workflow_dispatch:
+    inputs:
+      cleanup_suite:
+        description: 'Run the standard suite or a focused check on disposable synthetic photos'
+        type: choice
+        default: standard
+        options: [standard, continuity]
 
 env:
   STAGED_CLEANUP_BASELINE: da503f52fd68bdc0dd74202acd4f9d46316a9aee
@@ -114,6 +120,7 @@ jobs:
           path: device-apks/
 
   device:
+    if: inputs.cleanup_suite == '' || inputs.cleanup_suite == 'standard'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -272,6 +279,46 @@ jobs:
           name: StagedCleanup-device-${{ matrix.profile }}
           path: device-results/
           if-no-files-found: warn
+
+  focused:
+    if: inputs.cleanup_suite == 'continuity'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CLEANUP_SUITE: ${{ inputs.cleanup_suite }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: StagedCleanup-device-apks
+          path: device-apks/
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run focused cleanup checks
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 2
+          ram-size: 3072M
+          disk-size: 8G
+          emulator-options: -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -no-metrics
+          disable-animations: true
+          script: bash tools/run-cleanup-checks.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: cleanup-${{ inputs.cleanup_suite }}-${{ github.sha }}
+          path: device-results/
+          if-no-files-found: error
 
   glass-edge:
     if: github.ref == 'refs/heads/feature/staged-cleanup-glass-live'

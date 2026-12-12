@@ -1,0 +1,38 @@
+name: Android build dependencies
+description: Set up JDK 17 and prefer a dependency cache verified by the warm workflow
+outputs:
+  key:
+    description: Exact key for the current Gradle inputs
+    value: ${{ steps.full.outputs.cache-primary-key }}
+  hit:
+    description: True only when this exact, complete snapshot was restored
+    value: ${{ steps.full.outputs.cache-hit }}
+  paths:
+    description: Restore and save the same paths, excluding project outputs and user configuration
+    value: ${{ steps.paths.outputs.value }}
+runs:
+  using: composite
+  steps:
+    - id: paths
+      shell: bash
+      run: |
+        {
+          echo 'value<<PATHS'
+          echo '~/.gradle/caches/modules-2'
+          echo '~/.gradle/wrapper/dists'
+          echo 'PATHS'
+        } >> "$GITHUB_OUTPUT"
+    # Ordinary build jobs must never publish partial dependencies under this key.
+    - id: full
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ steps.paths.outputs.value }}
+        key: tabula-android-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/gradle-wrapper.properties') }}-${{ hashFiles('**/*.gradle*', 'buildSrc/**/Versions.kt', 'buildSrc/**/Dependencies.kt', 'gradle/*.versions.toml', '**/versions.properties', '**/gradle.properties') }}
+        restore-keys: |
+          tabula-android-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/gradle-wrapper.properties') }}-
+    - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+      with:
+        distribution: temurin
+        java-version: '17'
+        # Keep setup-java's independent legacy key as the cold-start fallback.
+        cache: ${{ !steps.full.outputs.cache-matched-key && 'gradle' || '' }}

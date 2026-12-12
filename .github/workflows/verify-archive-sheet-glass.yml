@@ -33,11 +33,7 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
-        with:
-          distribution: temurin
-          java-version: '17'
-          cache: gradle
+      - uses: ./.github/actions/android-build
       - run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
       - run: bash tools/run-ci-gradle.sh --no-daemon --stacktrace :app:assembleDebug :app:assembleDebugAndroidTest
       - run: |
@@ -82,7 +78,9 @@ jobs:
           cores: 2
           ram-size: 3072M
           disk-size: 8G
-          emulator-options: -no-window -gpu ${{ matrix.api == 36 && 'swiftshader_indirect' || 'swiftshader' }} -no-snapshot -noaudio -no-boot-anim -no-metrics
+          # SwiftShader lost the API 36 emulator before the first glass assertion.
+          # Lavapipe ran both colour fixtures with the same APKs in run 48953978640.
+          emulator-options: -no-window -gpu ${{ matrix.api == 36 && 'lavapipe' || 'swiftshader' }} -no-snapshot -noaudio -no-boot-anim -no-metrics
           disable-animations: true
           script: bash tools/run-archive-sheet-glass.sh
       - name: Require effective frame rows

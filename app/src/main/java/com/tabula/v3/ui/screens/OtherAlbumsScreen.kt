@@ -121,7 +121,7 @@ fun OtherAlbumsScreen(
 
         // ========== 说明 ==========
         Text(
-            text = "这些图集因照片较少被自动收纳。点击可查看，点击取出可固定到主图集列表。",
+            text = "取出后，图集会留在主列表。可在图集详情的更多菜单中恢复自动收纳。",
             color = secondaryTextColor,
             fontSize = 13.sp,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
@@ -133,6 +133,9 @@ fun OtherAlbumsScreen(
                 .fillMaxSize()
                 .navigationBarsPadding()
         ) {
+            if (sortedAlbums.isEmpty()) {
+                item { Text("没有自动收纳的图集", color = secondaryTextColor, modifier = Modifier.padding(16.dp)) }
+            }
             items(sortedAlbums, key = { it.id }) { album ->
                 OtherAlbumRow(
                     album = album,

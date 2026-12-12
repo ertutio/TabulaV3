@@ -31,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -91,7 +92,7 @@ import java.util.Locale
  * 1. [StagedCleanupSourcePickerContent]：首次进入选来源（截图 / 下载 / 聊天保存目录）。
  * 2. [StagedCleanupCandidateContent]：按存入日期分组列出候选，超过保留天数的
  *    默认展开，未到期与时间未知的分列——用户勾选要清理的那些。
- * 3. 用户在底部条确认后，选中项走**现有回收站**（`RecycleBinManager.addAllToRecycleBin`），
+ * 3. 用户在底部条确认后，选中项走**现有回收站**（`RecycleBinManager.addBatchToRecycleBin`），
  *    与卡片上滑删除完全同一条路径，因此回收站恢复同样可用。
  *
  * 这里不直接删除文件、不调用 MediaStore，也不写回收站——那些都在调用方
@@ -322,6 +323,8 @@ fun StagedCleanupCandidateContent(
     onOpenIntentBatch: (() -> Unit)? = null,
     intentBatchOpeningEnabled: Boolean = true,
     batchUndo: @Composable (Modifier) -> Unit = {},
+    retainedImages: List<ImageFile> = emptyList(),
+    onRelease: (ImageFile) -> Unit = {},
     relayCount: Int = 0,
     onOpenRelayReview: () -> Unit = {}
 ) {
@@ -337,6 +340,17 @@ fun StagedCleanupCandidateContent(
     val compactTray = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp /
         androidx.compose.ui.platform.LocalDensity.current.fontScale < 290
     var sourcesExpanded by remember { mutableStateOf(false) }
+    var showRetained by remember { mutableStateOf(false) }
+    if (showRetained && retainedImages.isNotEmpty()) {
+        RetainedPhotosDialog(
+            photos = retainedImages,
+            onRelease = { image ->
+                onRelease(image)
+                if (retainedImages.size == 1) showRetained = false
+            },
+            onDismiss = { showRetained = false }
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -348,7 +362,14 @@ fun StagedCleanupCandidateContent(
             title = "暂存清理",
             textColor = textColor,
             secondaryTextColor = secondaryTextColor,
-            onNavigateBack = onNavigateBack
+            onNavigateBack = onNavigateBack,
+            trailing = {
+                if (retainedImages.isNotEmpty()) {
+                    TextButton(enabled = !isSaving, onClick = { showRetained = true }) {
+                        Text("已保留")
+                    }
+                }
+            }
         )
 
         if (relayCount > 0) {
@@ -658,7 +679,8 @@ private fun StagedCleanupHeader(
     subtitle: String? = null,
     textColor: Color,
     secondaryTextColor: Color,
-    onNavigateBack: () -> Unit
+    onNavigateBack: () -> Unit,
+    trailing: (@Composable () -> Unit)? = null
 ) {
     // 三个子页（暂存清理 / 分享待清 / 连拍选片）共用同一份头部：
     // 返回按钮尺寸、标题层级与左右边距只维护一处。
@@ -667,7 +689,49 @@ private fun StagedCleanupHeader(
         subtitle = subtitle,
         textColor = textColor,
         secondaryTextColor = secondaryTextColor,
-        onNavigateBack = onNavigateBack
+        onNavigateBack = onNavigateBack,
+        trailing = trailing
+    )
+}
+
+@Composable
+private fun RetainedPhotosDialog(
+    photos: List<ImageFile>,
+    onRelease: (ImageFile) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val imageLoader = remember(context) { CoilSetup.getImageLoader(context) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("长期保留") },
+        text = {
+            Column {
+                Text("取消后，照片可再次出现在对应来源中。", fontSize = 13.sp)
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
+                    items(photos, key = ::cleanupIdentityKey) { image ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            AsyncImage(
+                                model = image.uri,
+                                imageLoader = imageLoader,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.size(48.dp).clip(RoundedCornerShape(8.dp))
+                            )
+                            Text(
+                                image.displayName, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).padding(start = 8.dp)
+                            )
+                            TextButton(onClick = { onRelease(image) }) { Text("取消保留") }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("完成") } }
     )
 }
 
