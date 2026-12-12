@@ -13,13 +13,20 @@ on:
       - '.github/workflows/warm-gradle-cache.yml'
       - 'tools/run-ci-gradle.sh'
       - 'tools/tests/test_run_ci_gradle.sh'
+      - '.github/actions/android-build/action.yml'
   pull_request:
     branches: [master]
     paths:
       - '.github/workflows/warm-gradle-cache.yml'
       - 'tools/run-ci-gradle.sh'
       - 'tools/tests/test_run_ci_gradle.sh'
+      - '.github/actions/android-build/action.yml'
   workflow_dispatch:
+    inputs:
+      offline_only:
+        description: 'Check a restored cache without resolving anything from Maven'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -36,17 +43,33 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
-        with:
-          distribution: temurin
-          java-version: '17'
-          cache: gradle
+      - id: dependencies
+        uses: ./.github/actions/android-build
+      - name: Require an exact dependency cache for the offline audit
+        if: inputs.offline_only == true && steps.dependencies.outputs.hit != 'true'
+        run: |
+          echo "::error::No verified snapshot matched this commit. Run the warm workflow on this ref first."
+          exit 1
       - name: Test retry behavior
         run: bash tools/tests/test_run_ci_gradle.sh
       - name: Install Android SDK packages
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"'
       - name: Populate Gradle dependency cache
+        if: inputs.offline_only != true
         run: |
           bash tools/run-ci-gradle.sh --no-daemon --stacktrace \
             :app:assembleDebug :app:assembleRelease :app:assembleDebugAndroidTest \
-            :app:compileDebugUnitTestKotlin :app:compileReleaseUnitTestKotlin
+            :app:testDebugUnitTest --tests '*RecentAlbumRulesTest' \
+            :app:testReleaseUnitTest --tests '*RecentAlbumRulesTest'
+      - name: Check restored Debug, Android test and Release classpaths offline
+        run: |
+          bash tools/run-ci-gradle.sh --offline --no-daemon --stacktrace \
+            :app:assembleDebugAndroidTest :app:assembleDebug :app:assembleRelease \
+            :app:testDebugUnitTest --tests '*RecentAlbumRulesTest' \
+            :app:testReleaseUnitTest --tests '*RecentAlbumRulesTest'
+      - name: Save verified dependencies
+        if: inputs.offline_only != true && steps.dependencies.outputs.hit != 'true' && github.event_name != 'pull_request'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ steps.dependencies.outputs.paths }}
+          key: ${{ steps.dependencies.outputs.key }}
