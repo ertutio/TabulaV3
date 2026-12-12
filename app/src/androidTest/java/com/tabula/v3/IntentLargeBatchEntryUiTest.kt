@@ -845,11 +845,21 @@ internal class IntentBatchPageBenchmark {
         val result = firstCandidate ?: reject("no-actionable-fixture", started)
         val observedStatus = finalStatus ?: reject("scan-not-complete", started)
         val ocrStatus = if (observedStatus == "查看检查详情") {
-            check(tapByBounds("查看检查详情")) { "No details button after reaching completion" }
+            // Finishing removes the progress controls above this button. The previous bounds
+            // can still be cached. Invoke the live button once, after the measured interval.
+            ins.waitForIdleSync()
+            if (android.os.Build.VERSION.SDK_INT >= 33) ins.uiAutomation.clearCache()
+            val button = find("查看检查详情")?.takeIf { it.isVisibleToUser && it.isEnabled && it.isClickable }
+                ?: reject("details-button-missing-after-completion", started)
+            if (!button.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                reject("details-button-refused-click", started)
+            }
             val detailsDeadline = SystemClock.elapsedRealtime() + 5_000L
             var status: String? = null
             while (status == null && SystemClock.elapsedRealtime() < detailsDeadline) {
-                status = screenTexts().firstOrNull { it.startsWith("本地识别 ") }
+                if (android.os.Build.VERSION.SDK_INT >= 33) ins.uiAutomation.clearCache()
+                val labels = screenTexts()
+                if ("收起检查详情" in labels) status = labels.firstOrNull { it.startsWith("本地识别 ") }
                 if (status == null) SystemClock.sleep(50)
             }
             status ?: reject("ocr-status-not-visible-in-details", started)
