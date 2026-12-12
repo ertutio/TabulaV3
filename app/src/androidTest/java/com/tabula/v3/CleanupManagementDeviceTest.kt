@@ -3,6 +3,7 @@ package com.tabula.v3
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tabula.v3.data.cleanup.cleanupIdentityKey
@@ -47,8 +48,19 @@ class CleanupManagementDeviceTest {
     }
 
     private fun click(label: String) {
-        waitFor(label)
-        ui.clickNode(ui.waitFor(label), label)
+        var target: AccessibilityNodeInfo? = null
+        ui.await("操作 $label", {
+            if (Build.VERSION.SDK_INT >= 33) ui.ins.uiAutomation.clearCache()
+            val nodes = mutableListOf<AccessibilityNodeInfo>()
+            ui.findAll(ui.ins.uiAutomation.rootInActiveWindow, label, nodes)
+            // “取出”也出现在说明段落，点击段落无法验证实际的持久化操作。
+            target = nodes.firstOrNull { it.text?.toString() == label || it.contentDescription?.toString() == label }
+                ?: nodes.firstOrNull { node ->
+                    generateSequence(node) { it.parent }.any { it.isClickable && it.isEnabled }
+                }
+            target != null
+        })
+        ui.clickNode(requireNotNull(target), label)
     }
 
     @After fun cleanup() {
@@ -87,21 +99,23 @@ class CleanupManagementDeviceTest {
         launch()
         click("图库")
         click("其他图集")
-        waitFor("31 个图集")
+        waitFor("31 个图集 · 31 张照片")
         click("取出")
-        waitFor("30 个图集")
+        waitFor("30 个图集 · 30 张照片")
         val name = AppPreferences(ctx).pinnedAlbumNames.single()
         assertTrue(name.startsWith("SmallAlbum"))
         ui.shell("input keyevent 4")
-        ui.waitFor(name)
+        ui.awaitGone("取出后")
+        waitFor(name)
         ui.saveScreenshot("album-pinned")
         click(name)
         click("更多")
         click("恢复自动收纳")
         ui.await("unpin persisted", { AppPreferences(ctx).pinnedAlbumNames.isEmpty() })
         ui.shell("input keyevent 4")
+        ui.awaitGone("恢复自动收纳")
         click("其他图集")
-        waitFor("31 个图集")
-        assertEquals(31, uris.size)
+        waitFor("31 个图集 · 31 张照片")
+        assertEquals(emptySet<String>(), AppPreferences(ctx).pinnedAlbumNames)
     }
 }
