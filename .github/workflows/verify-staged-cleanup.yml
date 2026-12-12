@@ -10,6 +10,10 @@ on:
         type: choice
         default: standard
         options: [standard, continuity, rows]
+      glass_checks:
+        description: 'Also check the glass tray on API 36 and its API 31 fallback'
+        type: boolean
+        default: false
 
 env:
   STAGED_CLEANUP_BASELINE: da503f52fd68bdc0dd74202acd4f9d46316a9aee
@@ -19,7 +23,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: staged-cleanup-${{ github.ref }}
+  group: staged-cleanup-${{ github.ref }}-${{ inputs.cleanup_suite || 'standard' }}
   cancel-in-progress: true
 
 jobs:
@@ -317,7 +321,7 @@ jobs:
           if-no-files-found: error
 
   glass-edge:
-    if: github.ref == 'refs/heads/feature/staged-cleanup-glass-live'
+    if: inputs.glass_checks == true || github.ref == 'refs/heads/feature/staged-cleanup-glass-live'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 40

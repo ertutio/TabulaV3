@@ -73,10 +73,16 @@ data class StagedCleanupSelection(
     val oldImages: List<ImageFile> get() = oldGroups.flatMap { it.images }
 
     /** 本次候选里全部照片（含未到期与时间未知），用于"全选可见项"。 */
-    val allCandidateImages: List<ImageFile>
-        get() = oldGroups.flatMap { it.images } + recentGroups.flatMap { it.images } + unknownTimeImages
+    val allCandidateImages: List<ImageFile> by lazy {
+        buildList {
+            oldGroups.forEach { addAll(it.images) }
+            recentGroups.forEach { addAll(it.images) }
+            addAll(unknownTimeImages)
+        }
+    }
 
-    val isEmpty: Boolean get() = allCandidateImages.isEmpty()
+    val isEmpty: Boolean get() = unknownTimeImages.isEmpty() &&
+        oldGroups.all { it.images.isEmpty() } && recentGroups.all { it.images.isEmpty() }
 }
 
 object StagedCleanupRules {

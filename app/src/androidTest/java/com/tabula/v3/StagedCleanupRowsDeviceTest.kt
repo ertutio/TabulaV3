@@ -13,7 +13,9 @@ import android.view.ViewTreeObserver
 import android.view.Window
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -84,7 +86,8 @@ class StagedCleanupRowsDeviceTest {
             compose.setContent {
                 StagedCleanupCandidateContent(
                     selection = selection, selectedIdentityKeys = selected.value, isSaving = false,
-                    onToggleImage = {}, onToggleGroup = { images, add ->
+                    onToggleImage = { selected.value = selected.value + cleanupIdentityKey(it) },
+                    onToggleGroup = { images, add ->
                         selected.value = if (add) images.mapTo(hashSetOf(), ::cleanupIdentityKey) else emptySet()
                     },
                     onSelectAllOld = {}, onClearSelection = {}, onSkip = {}, onRetainSelected = {},
@@ -131,6 +134,17 @@ class StagedCleanupRowsDeviceTest {
                 .put("afterIndex", after.firstVisibleIndex).put("afterOffset", after.firstVisibleOffset)
                 .put("scrollTotalNs", JSONArray(frames))
             Log.i("StagedRows", result.toString())
+            assertTrue("composition should scale with the viewport, not the day",
+                count <= (initial.visibleItems.size + 2) * 3)
+            assertTrue(initial.input.all { it.identities.size <= 3 })
+            val last = selection.allCandidateImages.last()
+            compose.runOnIdle {
+                val page = requireNotNull(StagedCleanupViewportProbe.active)
+                val slot = after.input.single { expected.last() in it.identities }
+                checkNotNull(page.scrollTo(expected.last(), slot))
+            }
+            compose.onNodeWithContentDescription(last.displayName).assertIsDisplayed().performClick()
+            compose.runOnIdle { assertEquals(setOf(expected.last()), selected.value) }
         } finally {
             compose.runOnUiThread {
                 window.decorView.viewTreeObserver.removeOnDrawListener(observer)

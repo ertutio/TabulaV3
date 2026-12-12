@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -462,66 +463,56 @@ fun StagedCleanupCandidateContent(
                         contentPadding = PaddingValues(bottom = 12.dp + edgePadding)
                     ) {
                         val input = probe?.let { mutableListOf<StagedCleanupViewportProbe.Slot>() }
-                        if (selection.oldGroups.isNotEmpty()) {
-                            input?.register("old_header")
-                            item(key = "old_header") {
+                        fun LazyListScope.photoRows(
+                            key: String,
+                            group: StagedCleanupDayGroup,
+                            dated: Boolean = true
+                        ) {
+                            val count = (group.images.size + THUMBNAILS_PER_ROW - 1) / THUMBNAILS_PER_ROW
+                            fun rowKey(row: Int) = if (row == 0) key else "${key}_row_$row"
+                            if (input != null) repeat(count) { input.register(rowKey(it), group.rowAt(it)) }
+                            items(count, key = ::rowKey, contentType = { "staged-row" }) { row ->
+                                StagedCleanupPhotoRow(
+                                    group = group,
+                                    row = row,
+                                    selectedIdentityKeys = selectedIdentityKeys,
+                                    imageLoader = imageLoader,
+                                    cardColor = cardColor,
+                                    textColor = textColor,
+                                    secondaryTextColor = secondaryTextColor,
+                                    accentColor = accentColor,
+                                    onToggleImage = onToggleImage,
+                                    onToggleGroup = onToggleGroup,
+                                    showDateInHeader = dated && row == 0,
+                                    glass = glass
+                                )
+                            }
+                        }
+
+                        fun LazyListScope.datedSection(
+                            section: String,
+                            title: String,
+                            groups: List<StagedCleanupDayGroup>
+                        ) {
+                            if (groups.isEmpty()) return
+                            val headerKey = "${section}_header"
+                            input?.register(headerKey)
+                            item(key = headerKey, contentType = "staged-header") {
                                 StagedCleanupSectionHeader(
-                                    title = "超过 ${StagedCleanupRules.DEFAULT_RETENTION_DAYS} 天（建议清理）",
-                                    trailing = "${selection.oldImages.size} 张",
+                                    title = title,
+                                    trailing = "${groups.sumOf { it.images.size }} 张",
                                     textColor = textColor,
                                     secondaryTextColor = secondaryTextColor
                                 )
                             }
-                            selection.oldGroups.forEach { group ->
-                                val key = "old_day_${group.dayStartMillis}"
-                                input?.register(key, group.images)
-                                item(key = key) {
-                                    StagedCleanupDaySection(
-                                        group = group,
-                                        selectedIdentityKeys = selectedIdentityKeys,
-                                        imageLoader = imageLoader,
-                                        cardColor = cardColor,
-                                        textColor = textColor,
-                                        secondaryTextColor = secondaryTextColor,
-                                        accentColor = accentColor,
-                                        onToggleImage = onToggleImage,
-                                        onToggleGroup = onToggleGroup,
-                                        glass = glass
-                                    )
-                                }
+                            groups.forEach { group ->
+                                photoRows("${section}_day_${group.dayStartMillis}", group)
                             }
                         }
 
-                        if (selection.recentGroups.isNotEmpty()) {
-                            input?.register("recent_header")
-                            item(key = "recent_header") {
-                                StagedCleanupSectionHeader(
-                                    title = "最近 ${StagedCleanupRules.DEFAULT_RETENTION_DAYS} 天",
-                                    trailing = "${selection.recentGroups.sumOf { it.images.size }} 张",
-                                    textColor = textColor,
-                                    secondaryTextColor = secondaryTextColor
-                                )
-                            }
-                            selection.recentGroups.forEach { group ->
-                                val key = "recent_day_${group.dayStartMillis}"
-                                input?.register(key, group.images)
-                                item(key = key) {
-                                    StagedCleanupDaySection(
-                                        group = group,
-                                        selectedIdentityKeys = selectedIdentityKeys,
-                                        imageLoader = imageLoader,
-                                        cardColor = cardColor,
-                                        textColor = textColor,
-                                        secondaryTextColor = secondaryTextColor,
-                                        accentColor = accentColor,
-                                        onToggleImage = onToggleImage,
-                                        onToggleGroup = onToggleGroup,
-                                        glass = glass
-                                    )
-                                }
-                            }
-                        }
-
+                        val days = StagedCleanupRules.DEFAULT_RETENTION_DAYS
+                        datedSection("old", "超过 ${days} 天（建议清理）", selection.oldGroups)
+                        datedSection("recent", "最近 ${days} 天", selection.recentGroups)
                         if (selection.unknownTimeImages.isNotEmpty()) {
                             input?.register("unknown_header")
                             item(key = "unknown_header") {
@@ -531,9 +522,6 @@ fun StagedCleanupCandidateContent(
                                     textColor = textColor,
                                     secondaryTextColor = secondaryTextColor
                                 )
-                            }
-                            input?.register("unknown_row", selection.unknownTimeImages)
-                            item(key = "unknown_row") {
                                 Text(
                                     text = "这些照片相册没有记录存入时间，因此无法判断新旧。" +
                                         "默认不勾选，需要你逐张看一眼再决定。",
@@ -541,20 +529,8 @@ fun StagedCleanupCandidateContent(
                                     fontSize = 12.sp,
                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
                                 )
-                                StagedCleanupDaySection(
-                                    group = StagedCleanupDayGroup(0L, selection.unknownTimeImages),
-                                    selectedIdentityKeys = selectedIdentityKeys,
-                                    imageLoader = imageLoader,
-                                    cardColor = cardColor,
-                                    textColor = textColor,
-                                    secondaryTextColor = secondaryTextColor,
-                                    accentColor = accentColor,
-                                    onToggleImage = onToggleImage,
-                                    onToggleGroup = onToggleGroup,
-                                    showDateInHeader = false,
-                                    glass = glass
-                                )
                             }
+                            photoRows("unknown_row", StagedCleanupDayGroup(0L, selection.unknownTimeImages), dated = false)
                         }
                         if (input != null) probe.registerInput(input)
                     }
@@ -754,10 +730,16 @@ private fun StagedCleanupSectionHeader(
     }
 }
 
+private fun StagedCleanupDayGroup.rowAt(row: Int): List<ImageFile> {
+    val start = row * THUMBNAILS_PER_ROW
+    return images.subList(start, minOf(start + THUMBNAILS_PER_ROW, images.size))
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun StagedCleanupDaySection(
+private fun StagedCleanupPhotoRow(
     group: StagedCleanupDayGroup,
+    row: Int,
     selectedIdentityKeys: Set<String>,
     imageLoader: coil.ImageLoader,
     cardColor: Color,
@@ -770,11 +752,17 @@ private fun StagedCleanupDaySection(
     glass: StagedCleanupGlassThumbnails? = null
 ) {
     val context = LocalContext.current
-    val allSelected = group.images.isNotEmpty() &&
-        group.images.all { cleanupIdentityKey(it) in selectedIdentityKeys }
-
-    Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+    val rowImages = group.rowAt(row)
+    val isLast = (row + 1) * THUMBNAILS_PER_ROW >= group.images.size
+    Column(
+        modifier = Modifier.padding(
+            start = 16.dp, end = 16.dp,
+            top = if (row == 0) 4.dp else 0.dp,
+            bottom = if (isLast) 4.dp else 0.dp
+        )
+    ) {
         if (showDateInHeader) {
+            val allSelected = group.images.all { cleanupIdentityKey(it) in selectedIdentityKeys }
             // Keep the day action intact when accessibility fonts leave too little space.
             FlowRow(
                 modifier = Modifier
@@ -800,95 +788,91 @@ private fun StagedCleanupDaySection(
             }
         }
 
-        // 按每行 3 张切块手排：内嵌在 LazyColumn 里时不依赖嵌套滚动测量，
-        // 行高由 cell 的 aspectRatio(1f) 决定，缺口用等宽占位补齐（不抖动）。
-        group.images.chunked(THUMBNAILS_PER_ROW).forEach { rowImages ->
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                rowImages.forEach { image ->
-                    val identityKey = cleanupIdentityKey(image)
-                    val isSelected = identityKey in selectedIdentityKeys
-                    val glassThumbnail = rememberStagedCleanupGlassThumbnail(glass, identityKey, image.uri)
-                    val thumbnailLoaded = if (BuildConfig.DEBUG) {
-                        remember(identityKey, image.uri) { mutableStateOf(false) }
-                    } else null
-                    val thumbnailDrawn = if (BuildConfig.DEBUG) {
-                        remember(identityKey, image.uri) { mutableStateOf(false) }
-                    } else null
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .aspectRatio(1f)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(cardColor)
-                            .then(if (thumbnailDrawn?.value == true) {
-                                Modifier.testTag(STAGED_CLEANUP_THUMBNAIL_TEST_TAG_PREFIX + identityKey)
-                            } else Modifier)
-                            .clickable {
-                                HapticFeedback.lightTap(context)
-                                onToggleImage(image)
-                            }
-                    ) {
-                        AsyncImage(
-                            model = ImageRequest.Builder(context)
-                                .data(image.uri)
-                                .crossfade(STAGED_CLEANUP_THUMBNAIL_CROSSFADE_MS)
-                                .build(),
-                            contentDescription = image.displayName,
-                            imageLoader = imageLoader,
-                            contentScale = ContentScale.Crop,
-                            onLoading = {
-                                glassThumbnail?.decodedImage = null
-                                thumbnailLoaded?.value = false
-                                thumbnailDrawn?.value = false
-                            },
-                            onSuccess = {
-                                glassThumbnail?.setDrawable(it.result.drawable)
-                                thumbnailLoaded?.value = true
-                            },
-                            onError = {
-                                glassThumbnail?.decodedImage = null
-                                thumbnailLoaded?.value = false
-                                thumbnailDrawn?.value = false
-                            },
-                            modifier = Modifier.fillMaxSize()
-                                .stagedCleanupGlassThumbnailPosition(glassThumbnail)
-                                .then(if (BuildConfig.DEBUG) {
-                                    Modifier.drawWithContent {
-                                        drawContent()
-                                        if (thumbnailLoaded?.value == true) thumbnailDrawn?.value = true
-                                    }
-                                } else Modifier)
-                        )
-                        if (isSelected) {
-                            Box(
-                                Modifier
-                                    .fillMaxSize()
-                                    .background(accentColor.copy(alpha = 0.25f))
-                            )
-                            Icon(
-                                imageVector = Icons.Outlined.CheckCircle,
-                                contentDescription = "已选中",
-                                tint = Color.White,
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(6.dp)
-                                    .size(20.dp)
-                                    .background(accentColor, CircleShape)
-                            )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            rowImages.forEach { image ->
+                val identityKey = cleanupIdentityKey(image)
+                val isSelected = identityKey in selectedIdentityKeys
+                val glassThumbnail = rememberStagedCleanupGlassThumbnail(glass, identityKey, image.uri)
+                val thumbnailLoaded = if (BuildConfig.DEBUG) {
+                    remember(identityKey, image.uri) { mutableStateOf(false) }
+                } else null
+                val thumbnailDrawn = if (BuildConfig.DEBUG) {
+                    remember(identityKey, image.uri) { mutableStateOf(false) }
+                } else null
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .aspectRatio(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(cardColor)
+                        .then(if (thumbnailDrawn?.value == true) {
+                            Modifier.testTag(STAGED_CLEANUP_THUMBNAIL_TEST_TAG_PREFIX + identityKey)
+                        } else Modifier)
+                        .clickable {
+                            HapticFeedback.lightTap(context)
+                            onToggleImage(image)
                         }
+                ) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data(image.uri)
+                            .crossfade(STAGED_CLEANUP_THUMBNAIL_CROSSFADE_MS)
+                            .build(),
+                        contentDescription = image.displayName,
+                        imageLoader = imageLoader,
+                        contentScale = ContentScale.Crop,
+                        onLoading = {
+                            glassThumbnail?.decodedImage = null
+                            thumbnailLoaded?.value = false
+                            thumbnailDrawn?.value = false
+                        },
+                        onSuccess = {
+                            glassThumbnail?.setDrawable(it.result.drawable)
+                            thumbnailLoaded?.value = true
+                        },
+                        onError = {
+                            glassThumbnail?.decodedImage = null
+                            thumbnailLoaded?.value = false
+                            thumbnailDrawn?.value = false
+                        },
+                        modifier = Modifier.fillMaxSize()
+                            .stagedCleanupGlassThumbnailPosition(glassThumbnail)
+                            .then(if (BuildConfig.DEBUG) {
+                                Modifier.drawWithContent {
+                                    drawContent()
+                                    if (thumbnailLoaded?.value == true) thumbnailDrawn?.value = true
+                                }
+                            } else Modifier)
+                    )
+                    if (isSelected) {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .background(accentColor.copy(alpha = 0.25f))
+                        )
+                        Icon(
+                            imageVector = Icons.Outlined.CheckCircle,
+                            contentDescription = "已选中",
+                            tint = Color.White,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(6.dp)
+                                .size(20.dp)
+                                .background(accentColor, CircleShape)
+                        )
                     }
                 }
-                repeat(THUMBNAILS_PER_ROW - rowImages.size) {
-                    Spacer(Modifier.weight(1f))
-                }
+            }
+            repeat(THUMBNAILS_PER_ROW - rowImages.size) {
+                Spacer(Modifier.weight(1f))
             }
         }
-        Spacer(Modifier.height(8.dp))
+        if (isLast) Spacer(Modifier.height(8.dp))
     }
 }
 
@@ -932,7 +916,7 @@ private fun SourceRow(
 }
 
 /** 固定高度网格：内嵌在 LazyColumn 里，按行数算高，避免嵌套滚动的测量问题。 */
-private val THUMBNAILS_PER_ROW = 3
+private const val THUMBNAILS_PER_ROW = 3
 
 private fun formatDay(dayStartMillis: Long): String =
     SimpleDateFormat("M 月 d 日 EEEE", Locale.CHINA).format(Date(dayStartMillis))
