@@ -82,9 +82,9 @@ class RelayRecycleTransactionTest {
         bin: FakeRecycleBin,
         marks: FakeMarkStore
     ) = RelayRecycleTransaction(
-        recycleWrite = { bin.write(it) },
+        recycleWrite = { rows -> rows.forEach { bin.write(it) } },
         recycleRead = { bin.read() },
-        markRemove = { marks.remove(it) },
+        markRemove = { rows -> rows.forEach { marks.remove(requireNotNull(it.identityKey)) } },
         markRead = { ShareRelayStore.LoadResult.Ok(marks.read()) }
     )
 
@@ -140,7 +140,7 @@ class RelayRecycleTransactionTest {
         val tx = RelayRecycleTransaction(
             recycleWrite = { /* 故意不落库 */ },
             recycleRead = { bin.read() },
-            markRemove = { marks.remove(it) },
+            markRemove = { rows -> rows.forEach { marks.remove(requireNotNull(it.identityKey)) } },
             markRead = { ShareRelayStore.LoadResult.Ok(marks.read()) }
         )
 
@@ -220,8 +220,9 @@ class RelayRecycleTransactionTest {
         // 第二次点击时标记已被移除，页面不会再传这条；即便传了：
         val second = tx.execute(mark, image)
         assertEquals(1, bin.items.size)
-        assertTrue(second is RelayRecycleTransaction.Outcome.Done ||
-            second is RelayRecycleTransaction.Outcome.MarkRemovalFailed)
+        assertEquals(RelayRecycleTransaction.Outcome.SelectionChanged, second)
+        assertEquals(1, bin.writeCalls)
+        assertEquals(1, marks.removeCalls)
     }
 
     @Test

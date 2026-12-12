@@ -103,7 +103,10 @@ object RelayReviewRules {
 
     /** 已确认且可操作的行（暂存清理页展示的那部分）。 */
     fun confirmedRows(rows: List<ReviewRow>): List<ReviewRow> =
-        rows.filter { it.isActionable }
+        rows.filter { row ->
+            row.isActionable && !row.alreadyInRecycleBin && row.mark.isConfirmed &&
+                row.image != null && row.image.mediaIdentityKey() == row.mark.identityKey
+        }
 
     /**
      * 撤销一批标记。

@@ -21,7 +21,7 @@ class RelayReviewController(
 
     /** 撤销标记：只删记录，不动照片。 */
     fun undo(mark: RelayMark): ShareRelayStore.WriteResult =
-        RelayReviewRules.undoPlan(listOf(mark)).applyTo(store)
+        store.removeExact(setOf(mark))
 
     /**
      * 手动确认待核对项（审计 #85：一次原子性的存储更新）。

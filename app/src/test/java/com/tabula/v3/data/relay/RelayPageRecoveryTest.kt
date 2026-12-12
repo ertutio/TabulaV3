@@ -70,12 +70,12 @@ class RelayPageRecoveryTest {
 
         val tx = RelayRecycleTransaction(
             recycleWrite = {
-                if (recycleBin.none { it.mediaIdentityKey() == key }) recycleBin += it
+                if (recycleBin.none { it.mediaIdentityKey() == key }) recycleBin += it.single()
             },
             recycleRead = { recycleBin.toList() },
             markRemove = {
                 if (failMarkRemove) throw IllegalStateException("remove failed")
-                store.remove(listOf(it))
+                store.removeExact(it)
             },
             markRead = { store.loadResult() }
         )
@@ -126,11 +126,12 @@ class RelayPageRecoveryTest {
             result is ShareRelayStore.LoadResult.Failed)
 
         // 事务里读回失败 → MarkRemovalFailed（未确认），不是 Done
+        var reads = 0
         val tx = RelayRecycleTransaction(
             recycleWrite = { },
             recycleRead = { listOf(image) },  // 回收站读回有目标
             markRemove = { },
-            markRead = { store.loadResult() }
+            markRead = { if (reads++ == 0) ShareRelayStore.LoadResult.Ok(listOf(mark)) else store.loadResult() }
         )
         val outcome = tx.execute(mark, image)
         assertTrue(outcome is RelayRecycleTransaction.Outcome.MarkRemovalFailed)

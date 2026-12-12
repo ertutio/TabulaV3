@@ -94,9 +94,10 @@ internal class StagedCleanupState(private val preferences: AppPreferences) {
     /** Count only new receipts. A concurrent insertion or retry can add fewer than requested. */
     suspend fun moveToBin(
         requested: List<ImageFile>,
-        bin: RecycleBinManager
+        bin: RecycleBinManager,
+        isCurrent: (() -> Boolean)? = null
     ): RecycleBinManager.BatchAddition {
-        val result = bin.addBatchToRecycleBin(requested)
+        val result = bin.addBatchToRecycleBin(requested, isCurrent)
         val count = result.added.size
         if (count > 0) {
             preferences.totalReviewedCount += count
