@@ -4,6 +4,7 @@ import com.tabula.v3.data.intent.IntentSelectionSnapshot
 import com.tabula.v3.data.intent.applyRecoveredIntentReviews
 import com.tabula.v3.data.intent.intentIdentityOf
 import com.tabula.v3.data.intent.IntentScanDebug
+import com.tabula.v3.data.cleanup.cleanupSelectionIsCurrent
 import com.tabula.v3.ui.cleanup.StagedCleanupState
 import com.tabula.v3.ui.cleanup.IntentScanSession
 import com.tabula.v3.ui.cleanup.IntentScanRuntime
@@ -319,6 +320,7 @@ class MainActivity : ComponentActivity() {
         private val intentReviewPersistence = IntentReviewPersistence()
     }
 
+    private var pendingShortcut by mutableStateOf<CleanupShortcut?>(null)
     private var hasPermission by mutableStateOf(false)
 
     // C4/T07：前台权限/快照刷新触发器——访问级别变化或带权限回前台时递增，
@@ -375,7 +377,13 @@ class MainActivity : ComponentActivity() {
     private lateinit var deletePermissionLauncher: ActivityResultLauncher<IntentSenderRequest>
     private lateinit var deletePermissionSession: DeletePermissionSession
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        CleanupShortcut.from(intent.action)?.let { pendingShortcut = it }
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("pendingCleanupShortcut", pendingShortcut?.action)
         deletePermissionSession.save(outState)
         super.onSaveInstanceState(outState)
     }
@@ -393,6 +401,11 @@ class MainActivity : ComponentActivity() {
             )
         )
         super.onCreate(savedInstanceState)
+        pendingShortcut = when {
+            savedInstanceState != null -> CleanupShortcut.from(savedInstanceState.getString("pendingCleanupShortcut"))
+            intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0 -> null
+            else -> CleanupShortcut.from(intent.action)
+        }
         deletePermissionSession = DeletePermissionSession(savedInstanceState)
 
         checkPermission()
@@ -428,6 +441,8 @@ class MainActivity : ComponentActivity() {
                 if (hasPermission) {
                     TabulaApp(
                         preferences = preferences,
+                        pendingShortcut = pendingShortcut,
+                        onShortcutConsumed = { if (pendingShortcut == it) pendingShortcut = null },
                         mediaAccessRevision = mediaAccessRevision,
                         intentRuntime = intentRuntime,
                         activityLifecycle = lifecycle,
@@ -548,6 +563,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun TabulaApp(
     preferences: AppPreferences,
+    pendingShortcut: CleanupShortcut?,
+    onShortcutConsumed: (CleanupShortcut) -> Unit,
     mediaAccessRevision: Int,
     intentRuntime: IntentScanRuntime,
     activityLifecycle: Lifecycle,
@@ -697,6 +714,8 @@ private fun TabulaApp(
     }
 
     val mediaIsCurrent by rememberUpdatedState(isMediaSnapshotCurrent)
+    var appliedMediaRevision by remember { mutableIntStateOf(-1) }
+    val enteringCleanup by rememberUpdatedState(pendingShortcut != null)
     val cleanup = remember(scope, intentRuntime, preferences) {
         IntentScanSession(
             context = context.applicationContext,
@@ -708,9 +727,9 @@ private fun TabulaApp(
             currentImages = { staged.selection?.allCandidateImages.orEmpty() },
             retainedKeys = { staged.retainedKeys },
             isCurrentHomeReviewPhoto = ::isCurrentHomeReviewPhoto,
-            inBatch = { currentScreen == AppScreen.INTENT_BATCH },
+            inBatch = { !enteringCleanup && currentScreen == AppScreen.INTENT_BATCH },
             activeHome = {
-                currentScreen == AppScreen.DECK && continueIntentOnHome &&
+                !enteringCleanup && currentScreen == AppScreen.DECK && continueIntentOnHome &&
                     activityLifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
             },
             saving = { IntentCommitController.saving }
@@ -1053,6 +1072,18 @@ private fun TabulaApp(
         currentScreen = AppScreen.STAGED_CLEANUP
     }
 
+    fun refreshChangedPhotos() {
+        recycleBinLoadRevision++
+        Toast.makeText(context, "照片已变化或暂时无法读取，请重新核对", Toast.LENGTH_LONG).show()
+    }
+
+    suspend fun cleanupPhotosReady(photos: List<ImageFile>): Boolean {
+        val current = cleanupSelectionIsCurrent(photos, LocalImageRepository(context)::visibleRestoreRows)
+        if (current && isMediaSnapshotCurrent(mediaAccessRevision)) return true
+        refreshChangedPhotos()
+        return false
+    }
+
     fun applyCleanupRecords(records: List<ImageFile>) {
         val moved = records.mapTo(hashSetOf(), ::cleanupIdentityKey)
         allImages = allImages.filterNot { cleanupIdentityKey(it) in moved }
@@ -1199,6 +1230,7 @@ private fun TabulaApp(
                 if (loadRevision != recycleBinLoadRevision || commitRevision != IntentCommitController.revision ||
                     !isMediaSnapshotCurrent(mediaAccessRevision)
                 ) return@applySnapshot
+                appliedMediaRevision = mediaAccessRevision
                 ocrCacheMediaRevision = mediaAccessRevision
                 allImages = projected.allImages
                 imagesForSorting = projected.imagesExcludingTabula
@@ -1210,9 +1242,36 @@ private fun TabulaApp(
                         if (!isMediaSnapshotCurrent(mediaAccessRevision)) return@recomputeStagedCleanupSelection
                         cleanup.afterMediaRefresh(mediaAccessRevision, ::openIntentBatch)
                     }
+                } else if (currentScreen == AppScreen.STAGED_CLEANUP || currentScreen == AppScreen.RELAY_REVIEW) {
+                    recomputeStagedCleanupSelection()
                 }
             }
         )
+    }
+
+    // A shortcut may arrive while the app is showing permissions, the disclaimer or an
+    // in-flight system request. Only consume it after this foreground's snapshot is applied.
+    if (pendingShortcut != null) {
+        val lifecycleState by activityLifecycle.currentStateFlow.collectAsState()
+        val ready = lifecycleState == Lifecycle.State.RESUMED &&
+            !showOnboarding && !showDisclaimer && currentScreen != AppScreen.DISCLAIMER &&
+            appliedMediaRevision == mediaAccessRevision && cleanup.intentMediaReady() &&
+            !isLoading && !deletePermissionInFlight && !isDeletingRecycleBin && !recycleBinLoadError &&
+            !staged.saving && !IntentCommitController.saving
+        LaunchedEffect(pendingShortcut, ready) {
+            if (!ready || !isMediaSnapshotCurrent(mediaAccessRevision)) return@LaunchedEffect
+            if (currentScreen == AppScreen.INTENT_BATCH || cleanup.intentOnHome) cleanup.leaveIntentBatch()
+            when (pendingShortcut) {
+                CleanupShortcut.STAGED -> if (currentScreen != AppScreen.STAGED_CLEANUP) openStagedCleanup()
+                CleanupShortcut.RELAY -> {
+                    relayReviewOrigin = AppScreen.DECK
+                    relayShowReviewOnly = false
+                    relayRevision++
+                    currentScreen = AppScreen.RELAY_REVIEW
+                }
+            }
+            onShortcutConsumed(pendingShortcut)
+        }
     }
 
     if (recycleBinLoadError) {
@@ -2144,6 +2203,7 @@ private fun TabulaApp(
                     }
                 }
             },
+            relayMarkCount = relayMarks.size,
             onOpenStagedCleanup = { openStagedCleanup() }
         )
     }
@@ -2291,28 +2351,43 @@ private fun TabulaApp(
             rows = rows,
             library = library,
             showReviewOnly = relayShowReviewOnly,
+            swipeStyle = swipeStyle,
+            adaptiveCards = cardStyleMode == CardStyleMode.ADAPTIVE,
             actionsEnabled = !staged.saving && !IntentCommitController.saving && cleanup.intentMediaReady(),
             onToggleReviewOnly = { relayShowReviewOnly = !relayShowReviewOnly },
-            onRecycle = { image, mark ->
-                if (!staged.saving && !IntentCommitController.saving && cleanup.intentMediaReady()) {
+            onRecycle = { requested ->
+                if (requested.isNotEmpty() && !staged.saving &&
+                    !IntentCommitController.saving && cleanup.intentMediaReady()
+                ) {
                     staged.saving = true
                     scope.launch {
                         try {
+                            if (!cleanupPhotosReady(requested.mapNotNull { it.image })) return@launch
                             var records = emptyList<ImageFile>()
+                            var added = 0
                             val transaction = RelayRecycleTransaction(
-                                recycleWrite = { recycleBinManager.addToRecycleBin(it) },
+                                recycleWrite = { photos ->
+                                    val result = recycleBinManager.addBatchToRecycleBin(photos) {
+                                        isMediaSnapshotCurrent(mediaAccessRevision)
+                                    }
+                                    check(!result.stale)
+                                    added = result.added.size
+                                },
                                 recycleRead = { recycleBinManager.loadRecycleBin().also { records = it } },
-                                markRemove = { key -> shareRelayStore.remove(listOf(key)) },
+                                markRemove = { marks ->
+                                    check(shareRelayStore.removeExact(marks) is ShareRelayStore.WriteResult.Ok)
+                                },
                                 markRead = { shareRelayStore.loadResult() }
                             )
-                            val outcome = withContext(Dispatchers.IO) { transaction.execute(mark, image) }
+                            val outcome = withContext(Dispatchers.IO) { transaction.executeBatch(requested) }
                             if (outcome is RelayRecycleTransaction.Outcome.Done ||
                                 outcome is RelayRecycleTransaction.Outcome.MarkRemovalFailed
                             ) {
-                                // Reuse the verified read. Do not let a second, failed read hide the receipt.
                                 applyCleanupRecords(records)
+                            } else if (added > 0) {
+                                recycleBinLoadRevision++
                             }
-                            Toast.makeText(context, transaction.message(outcome), Toast.LENGTH_LONG).show()
+                            Toast.makeText(context, transaction.message(outcome, added), Toast.LENGTH_LONG).show()
                             relayRevision++
                         } finally {
                             staged.saving = false
@@ -2750,6 +2825,8 @@ private fun TabulaApp(
                     nowMillis = System.currentTimeMillis()
                 ),
                 selectedIdentityKeys = staged.selectedKeys,
+                swipeStyle = swipeStyle,
+                adaptiveCards = cardStyleMode == CardStyleMode.ADAPTIVE,
                 isSaving = staged.saving || IntentCommitController.saving || !cleanup.intentMediaReady(),
                 retainedImages = remember(allImages, staged.retainedKeys) {
                     if (staged.retainedKeys.isEmpty()) emptyList()
@@ -2804,7 +2881,14 @@ private fun TabulaApp(
                     staged.saving = true
                     scope.launch {
                         try {
-                            val result = staged.moveToBin(toMove, recycleBinManager)
+                            if (!cleanupPhotosReady(toMove)) return@launch
+                            val result = staged.moveToBin(toMove, recycleBinManager) {
+                                isMediaSnapshotCurrent(mediaAccessRevision)
+                            }
+                            if (result.stale) {
+                                refreshChangedPhotos()
+                                return@launch
+                            }
                             applyCleanupRecords(result.records)
                             val message = when (val count = result.added.size) {
                                 0 -> "所选照片已在回收站"
@@ -3302,7 +3386,11 @@ private fun TabulaApp(
         AppScreen.BURST_SELECTION -> deckContent to burstSelectionContent
         AppScreen.STAGED_CLEANUP -> deckContent to stagedCleanupContent
         AppScreen.RELAY_REVIEW -> {
-            val previous = if (relayReviewOrigin == AppScreen.STAGED_CLEANUP) stagedCleanupContent else settingsContent
+            val previous = when (relayReviewOrigin) {
+                AppScreen.DECK -> deckContent
+                AppScreen.STAGED_CLEANUP -> stagedCleanupContent
+                else -> settingsContent
+            }
             previous to relayReviewContent
         }
         AppScreen.INTENT_BATCH -> stagedCleanupContent to intentBatchContent

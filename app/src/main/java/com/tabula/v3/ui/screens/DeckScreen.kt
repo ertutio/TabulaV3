@@ -58,6 +58,7 @@ import coil.request.ImageRequest
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.Badge
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -292,6 +293,7 @@ fun DeckScreen(
     onAcceptIntent: (() -> Unit)? = null,
     onDismissIntent: (() -> Unit)? = null,
     // 暂存清理（路线图第 1 项）：进入按来源与存入时间整理的旧图清理
+    relayMarkCount: Int = 0,
     onOpenStagedCleanup: () -> Unit = {},
     batchUndo: @Composable (Modifier) -> Unit = {},
     homeIntentStatus: String? = null,
@@ -1364,6 +1366,7 @@ fun DeckScreen(
                     onNavigateToOtherAlbums = onNavigateToOtherAlbums,
                     pendingCleanupCount = pendingCleanupCount,
                     onCleanupSourceImages = onCleanupSourceImages,
+                    relayMarkCount = relayMarkCount,
                     onOpenStagedCleanup = onOpenStagedCleanup
                 )
             }
@@ -2615,6 +2618,7 @@ private fun AlbumsGridContent(
     onNavigateToOtherAlbums: () -> Unit = {},
     pendingCleanupCount: Int = 0,
     onCleanupSourceImages: () -> Unit = {},
+    relayMarkCount: Int = 0,
     onOpenStagedCleanup: () -> Unit = {}
 ) {
     val isDarkTheme = LocalIsDarkTheme.current
@@ -2863,16 +2867,25 @@ private fun AlbumsGridContent(
                             }
                             
                             // 暂存清理按钮（截图与下载旧图，按来源与存入时间整理）
-                            ActionIconButton(
-                                icon = Icons.Outlined.PhotoLibrary,
-                                contentDescription = "暂存清理",
-                                onClick = {
-                                    com.tabula.v3.ui.util.HapticFeedback.lightTap(context)
-                                    onOpenStagedCleanup()
-                                },
-                                backgroundColor = buttonBgColor,
-                                iconColor = buttonIconColor
-                            )
+                            Box {
+                                ActionIconButton(
+                                    icon = Icons.Outlined.PhotoLibrary,
+                                    contentDescription = "暂存清理",
+                                    onClick = {
+                                        com.tabula.v3.ui.util.HapticFeedback.lightTap(context)
+                                        onOpenStagedCleanup()
+                                    },
+                                    backgroundColor = buttonBgColor,
+                                    iconColor = buttonIconColor
+                                )
+                                if (relayMarkCount > 0) {
+                                    Badge(
+                                        modifier = Modifier.align(Alignment.TopEnd),
+                                        containerColor = Color(0xFF1261C1),
+                                        contentColor = Color.White
+                                    ) { Text(if (relayMarkCount > 99) "99+" else relayMarkCount.toString()) }
+                                }
+                            }
 
                             // 设置按钮
                             ActionIconButton(

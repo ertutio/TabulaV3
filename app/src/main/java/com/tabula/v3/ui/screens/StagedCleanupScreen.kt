@@ -73,6 +73,7 @@ import com.tabula.v3.data.cleanup.StagedCleanupSelection
 import com.tabula.v3.data.cleanup.StagedCleanupSource
 import com.tabula.v3.data.cleanup.cleanupIdentityKey
 import com.tabula.v3.data.model.ImageFile
+import com.tabula.v3.data.preferences.SwipeStyle
 import com.tabula.v3.di.CoilSetup
 import com.tabula.v3.ui.components.LocalLiquidGlassEnabled
 import com.tabula.v3.ui.components.SubPageHeader
@@ -119,8 +120,8 @@ fun StagedCleanupSourcePickerContent(
     val backgroundColor = if (isDarkTheme) Color.Black else Color(0xFFF2F2F7)
     val cardColor = if (isDarkTheme) Color(0xFF1C1C1E) else Color.White
     val textColor = if (isDarkTheme) Color.White else Color.Black
-    val secondaryTextColor = Color(0xFF8E8E93)
-    val accentColor = Color(0xFF007AFF)
+    val secondaryTextColor = cleanupSecondaryColor(isDarkTheme)
+    val accentColor = cleanupActionColor(isDarkTheme)
 
     Column(
         modifier = Modifier
@@ -238,7 +239,9 @@ fun StagedCleanupSourcePickerContent(
                     enabled = selectedSourceKeys.isNotEmpty(),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = accentColor,
-                        disabledContainerColor = accentColor.copy(alpha = 0.3f)
+                        contentColor = if (isDarkTheme) Color.Black else Color.White,
+                        disabledContainerColor = accentColor.copy(alpha = 0.15f),
+                        disabledContentColor = secondaryTextColor
                     ),
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
@@ -253,7 +256,6 @@ fun StagedCleanupSourcePickerContent(
                         } else {
                             "查看 ${selectedSourceKeys.size} 个来源的旧图"
                         },
-                        color = Color.White,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -326,6 +328,8 @@ fun StagedCleanupCandidateContent(
     batchUndo: @Composable (Modifier) -> Unit = {},
     retainedImages: List<ImageFile> = emptyList(),
     onRelease: (ImageFile) -> Unit = {},
+    swipeStyle: SwipeStyle = SwipeStyle.SHUFFLE,
+    adaptiveCards: Boolean = false,
     relayCount: Int = 0,
     onOpenRelayReview: () -> Unit = {}
 ) {
@@ -334,14 +338,31 @@ fun StagedCleanupCandidateContent(
     val backgroundColor = if (isDarkTheme) Color.Black else Color(0xFFF2F2F7)
     val cardColor = if (isDarkTheme) Color(0xFF1C1C1E) else Color.White
     val textColor = if (isDarkTheme) Color.White else Color.Black
-    val secondaryTextColor = Color(0xFF8E8E93)
-    val accentColor = Color(0xFF007AFF)
+    val secondaryTextColor = cleanupSecondaryColor(isDarkTheme)
+    val accentColor = cleanupActionColor(isDarkTheme)
     val imageLoader = remember(context) { CoilSetup.getImageLoader(context) }
 
     val compactTray = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp /
         androidx.compose.ui.platform.LocalDensity.current.fontScale < 290
     var sourcesExpanded by remember { mutableStateOf(false) }
     var showRetained by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+    var showCards by remember { mutableStateOf(false) }
+    if (showCards) {
+        CleanupCardReview(
+            title = "按时间",
+            images = selection.allCandidateImages,
+            selectedKeys = selectedIdentityKeys,
+            caption = { cleanupDateLabel(it.dateAdded, "存入") },
+            swipeStyle = swipeStyle,
+            adaptiveCards = adaptiveCards,
+            enabled = !isSaving,
+            onToggle = onToggleImage,
+            onConfirm = onConfirm,
+            onExit = { showCards = false }
+        )
+        return
+    }
     if (showRetained && retainedImages.isNotEmpty()) {
         RetainedPhotosDialog(
             photos = retainedImages,
@@ -365,8 +386,15 @@ fun StagedCleanupCandidateContent(
             secondaryTextColor = secondaryTextColor,
             onNavigateBack = onNavigateBack,
             trailing = {
+                if (!selection.isEmpty) {
+                    TextButton(
+                        enabled = !isSaving, colors = cleanupTextButtonColors(), onClick = { showCards = true }
+                    ) { Text("划卡") }
+                }
                 if (retainedImages.isNotEmpty()) {
-                    TextButton(enabled = !isSaving, onClick = { showRetained = true }) {
+                    TextButton(
+                        enabled = !isSaving, colors = cleanupTextButtonColors(), onClick = { showRetained = true }
+                    ) {
                         Text("已保留")
                     }
                 }
@@ -429,7 +457,6 @@ fun StagedCleanupCandidateContent(
                 )
             }
         } else {
-            val listState = rememberLazyListState()
             val probe = if (BuildConfig.DEBUG && StagedCleanupViewportProbe.enabled) {
                 val scope = rememberCoroutineScope()
                 val page = remember(listState, scope) { StagedCleanupViewportProbe.Page(listState, scope) }
@@ -605,7 +632,7 @@ fun StagedCleanupCandidateContent(
                             },
                             enabled = selectedIdentityKeys.isNotEmpty() && !isSaving,
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = if (isDarkTheme) Color(0xFFFFC078) else Color(0xFF99520D),
+                                containerColor = cleanupCautionColor(isDarkTheme),
                                 contentColor = if (isDarkTheme) Color(0xFF271605) else Color.White,
                                 disabledContainerColor = disabledSubmitColor.copy(alpha = 0.12f),
                                 disabledContentColor = disabledSubmitColor.copy(alpha = 0.38f)
@@ -701,13 +728,15 @@ private fun RetainedPhotosDialog(
                                 image.displayName, maxLines = 2, overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f).padding(start = 8.dp)
                             )
-                            TextButton(onClick = { onRelease(image) }) { Text("取消保留") }
+                            TextButton(colors = cleanupTextButtonColors(), onClick = { onRelease(image) }) {
+                                Text("取消保留")
+                            }
                         }
                     }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("完成") } }
+        confirmButton = { TextButton(colors = cleanupTextButtonColors(), onClick = onDismiss) { Text("完成") } }
     )
 }
 
@@ -915,7 +944,7 @@ private fun SourceRow(
     }
 }
 
-/** 固定高度网格：内嵌在 LazyColumn 里，按行数算高，避免嵌套滚动的测量问题。 */
+/** Each row is a separate LazyColumn item, including days with hundreds of photos. */
 private const val THUMBNAILS_PER_ROW = 3
 
 private fun formatDay(dayStartMillis: Long): String =

@@ -21,6 +21,9 @@ import com.tabula.v3.data.intent.TextAssist
 import com.tabula.v3.data.intent.TextRecognizer
 import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.data.preferences.AppPreferences
+import com.tabula.v3.data.relay.RelayMark
+import com.tabula.v3.data.relay.RelayMarkState
+import com.tabula.v3.data.relay.ShareRelayStore
 import com.tabula.v3.data.repository.LocalImageRepository
 import com.tabula.v3.data.repository.RecycleBinManager
 import java.io.File
@@ -36,7 +39,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * Compiled against both app versions. Only the seed call running under 4.0.10 writes
+ * Compiled against both app versions. Only the seed call running under the selected tag writes
  * the initial state. The control and candidate run in fresh processes after adb install -r.
  * Real MediaStore, bitmap decode, classifier, stores and analyzer. No network or real key.
  */
@@ -51,6 +54,13 @@ class CleanupOverlayUpgradeTest {
     private val source = setOf("external_primary|dcim/tabulaoverlay")
     private val go = "assist-opencode-go"
     private val direct = "assist"
+    private val from410 = InstrumentationRegistry.getArguments().getString("from410") == "true"
+    private val seedCode = if (from410) 24 else 23
+    private val shares = ShareRelayStore.getInstance(context)
+    private fun shared(image: ImageFile) = listOf(
+        RelayMark(cleanupIdentityKey(image), image.uri.toString(), image.displayName, 123L, RelayMarkState.CONFIRMED),
+        RelayMark(null, "content://overlay/unresolved", "unknown.jpg", 124L, RelayMarkState.PENDING_REVIEW)
+    )
     private val engine = IntentTesseractFactory.get(context).engineId
     private val verdicts = IntentVerdictCache(context.getSharedPreferences("tabula_intent_verdicts", Context.MODE_PRIVATE))
     private var recognitions = 0
@@ -141,11 +151,13 @@ class CleanupOverlayUpgradeTest {
 
     @Test
     fun seed() = runBlocking {
-        assertEquals(23, BuildConfig.VERSION_CODE)
+        assertEquals(seedCode, BuildConfig.VERSION_CODE)
         check(fixtures().isEmpty() && bin.loadRecycleBin().isEmpty())
         insertPhotos()
         val photos = fixtures()
         assertEquals(52, photos.size)
+        preferences.pinAlbum("TabulaOverlay")
+        check(shares.merge(shared(photos[7])) is ShareRelayStore.WriteResult.Ok)
         preferences.stagedCleanupSourceKeys = source
         preferences.hasStagedCleanupSourceChoice = true
         preferences.stagedCleanupRetainedIdentityKeys = setOf(cleanupIdentityKey(photos[50]))
@@ -163,7 +175,8 @@ class CleanupOverlayUpgradeTest {
         val local = analysis.checkedCandidates.first().verdict
         assertEquals(IntentRecommendation.UNCERTAIN, local.recommendation)
         store.save(
-            source, analysis.checkedCandidates, listOf(photos[4], photos[6], photos[11]).associateBy(::cleanupIdentityKey),
+            source, analysis.checkedCandidates,
+            listOf(photos[4], photos[if (from410) 9 else 6], photos[11]).associateBy(::cleanupIdentityKey),
             cleanupIdentityKey(photos[15]), engine
         )
         val completed = local.copy(
@@ -179,6 +192,8 @@ class CleanupOverlayUpgradeTest {
 
     private suspend fun verifySaved(photos: List<ImageFile>, upgraded: Boolean = false): IntentReviewSessionStore.Saved {
         assertEquals(52, photos.size)
+        assertEquals(setOf("TabulaOverlay"), preferences.pinnedAlbumNames)
+        assertEquals(shared(photos[7]), shares.load())
         assertTrue(preferences.hasStagedCleanupSourceChoice)
         assertEquals(source, preferences.stagedCleanupSourceKeys)
         assertEquals(setOf(cleanupIdentityKey(photos[50])), preferences.stagedCleanupRetainedIdentityKeys)
@@ -190,10 +205,14 @@ class CleanupOverlayUpgradeTest {
         assertEquals(cleanupIdentityKey(photos[51]), cleanupIdentityKey(bin.loadRecycleBin().single()))
         val saved = requireNotNull(store.restore(source, photos.take(50), engine, System.currentTimeMillis(), go))
         assertEquals(photos.take(48).map(::cleanupIdentityKey), saved.checked.map { cleanupIdentityKey(it.image) })
-        val chosen = if (upgraded) setOf(photos[4], photos[11]) else setOf(photos[4], photos[6], photos[11])
+        val chosen = when {
+            from410 -> setOf(photos[4], photos[9], photos[11])
+            upgraded -> setOf(photos[4], photos[11])
+            else -> setOf(photos[4], photos[6], photos[11])
+        }
         assertEquals(chosen.map(::cleanupIdentityKey).toSet(), saved.selections.keys)
         assertEquals(
-            if (upgraded) IntentRecommendation.KEEP else IntentRecommendation.LOWER_PRIORITY,
+            if (from410 || upgraded) IntentRecommendation.KEEP else IntentRecommendation.LOWER_PRIORITY,
             saved.checked[6].verdict.recommendation
         )
         assertEquals(cleanupIdentityKey(photos[15]), saved.cursor)
@@ -209,12 +228,14 @@ class CleanupOverlayUpgradeTest {
 
     @Test
     fun control() = runBlocking {
+        assertEquals(seedCode, BuildConfig.VERSION_CODE)
         record("control", verifySaved(fixtures()))
         println("overlay control checked=48 chosen=3 retained=1 recycled=1 completed=2 pending=1")
     }
 
     @Test
     fun resume() = runBlocking {
+        assertEquals(25, BuildConfig.VERSION_CODE)
         val photos = fixtures()
         val saved = verifySaved(photos, upgraded = true)
         record("upgraded", saved)

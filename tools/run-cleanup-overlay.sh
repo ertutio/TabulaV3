@@ -24,7 +24,7 @@ install_pair() {
 }
 probe() {
   local stage="$1" out="device-results/$1.txt"
-  timeout 180s adb shell am instrument -w -r -e cleanupOverlay true \
+  timeout 180s adb shell am instrument -w -r -e cleanupOverlay true -e from410 "${CLEANUP_FROM_410:-false}" \
     -e class "com.tabula.v3.CleanupOverlayUpgradeTest#$stage" \
     "$app.test/androidx.test.runner.AndroidJUnitRunner" | tr -d '\r' | tee "$out"
   grep -Fx 'INSTRUMENTATION_STATUS_CODE: 0' "$out"
@@ -45,6 +45,7 @@ install_pair new
 probe resume
 python3 - <<'PY'
 import json
+import os
 from pathlib import Path
 
 def read(stage):
@@ -58,10 +59,15 @@ assert old == control
 assert upgraded["recognitions"] == upgraded["requests"] == 0
 assert old["reviews"] == upgraded["reviews"]
 changes = [(a, b) for a, b in zip(old["checked"], upgraded["checked"]) if a != b]
-assert len(old["checked"]) == len(upgraded["checked"]) == 48 and len(changes) == 1
-before, after = changes[0]
-assert before["id"] == after["id"] and before["classification"] == "LOWER_PRIORITY" and after["classification"] == "KEEP"
-assert set(old["selected"]) - {before["id"]} == set(upgraded["selected"]) == set(final["selected"])
+assert len(old["checked"]) == len(upgraded["checked"]) == 48
+if os.environ.get("CLEANUP_FROM_410") == "true":
+    assert not changes and old == {k: v for k, v in upgraded.items() if k != "recognitions"}
+    assert len(old["selected"]) == 3 and old["selected"] == final["selected"]
+else:
+    assert len(changes) == 1
+    before, after = changes[0]
+    assert before["id"] == after["id"] and before["classification"] == "LOWER_PRIORITY" and after["classification"] == "KEEP"
+    assert set(old["selected"]) - {before["id"]} == set(upgraded["selected"]) == set(final["selected"])
 assert final["checked"][:48] == upgraded["checked"] and len(final["checked"]) == 50
 for field in ("cursor", "retained", "recycled"):
     assert old[field] == upgraded[field] == final[field]

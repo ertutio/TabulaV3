@@ -15,6 +15,16 @@
 
 `MainActivity` 提供权限和图库版本、生命周期、导航、系统操作与页面绑定。选择只在会话维护一份。扫描换代会取消旧任务。已在回收站锁内取得写入资格的操作仍须发布实际回执，即使原页面已离开。
 
+## 4.2.0 的按时间与分享待清
+
+| 行为 | 入口与边界 |
+| --- | --- |
+| 进入待清 | `CleanupShortcutActivity` 只转发两个固定目的地。主页面不会继承静态快捷入口的清空任务标志。首次授权、引导、使用前须知和本次媒体快照生效后再消费。 |
+| 卡片 | `CleanupCardDeck` 复用主页手势，`CleanupCardReview` 维护本次浏览与可撤销编辑。时间页使用 `StagedCleanupState` 里的勾选。分享页仅保留本次界面中原图与标记均未变的选项。横滑、上滑、返回和点开大图都不会写回收站。 |
+| 确认移入 | `CleanupMoveGuard` 只重查所选 MediaStore 行。应用失去权限、替换照片或找不到照片时，停止提交并刷新。照片身份为存储卷和 ID，复核同时比较元数据。 |
+| 分享标记 | `RelayRecycleTransaction` 核对确认记录，整批写一次回收站并读回，最后按原标记内容移除。重新分享的标记不随旧记录删除。移除未成功时，用户可从记录列表重试。 |
+| 本地进度 | 按时间和分享待清的划卡只做本次选择。OCR 检查点与服务复核是按内容的独立功能。回到「凑一批」沿用原来的有效进度。 |
+
 ## 数据与授权
 
 - OCR 原文、判定、会话与各服务复核记录的有效条件不同。保留原有指纹格式，并在恢复选择、首页排序和提交时另查存入时间。不要为了切换服务或改排序清除图库缓存。
@@ -36,7 +46,9 @@ bash tools/run-ci-gradle.sh --no-daemon :app:testDebugUnitTest --tests '*Intent*
 
 | 变动 | 工作流 | 选择的输入 |
 | --- | --- | --- |
-| 旧数据、判定兼容、授权记录 | [升级对照](../.github/workflows/upgrade-verification.yml) | 保持默认值。核对 seed、同版 control、upgraded 和 resume 四份脱敏记录。 |
+| 按时间、分享清理与图集 | [暂存清理](../.github/workflows/verify-staged-cleanup.yml) | 分别选 `continuity`、`cards` 和 `shortcut`。最后一组从全新安装、未授权的状态启动。 |
+| 列表与玻璃 | 同上 | 选 `rows`，开启 `glass_checks`。核对每组构建的照片数、末图点击和颜色采样。 |
+| 旧数据、判定兼容、授权记录 | [升级对照](../.github/workflows/upgrade-verification.yml) | 默认从 V4.0.10 起跑。单独开启 `from_410` 从 V4.1.0 起跑。两轮分别核对 seed、同版 control、upgraded 和 resume 的检查、选择、复核和重试计数。 |
 | 勾选、游标写入 | 同上 | 单独开启 `measure_selection_writes`，检查三组旧新对照和强停重开结果。 |
 | 界面与排版 | 同上 | 单独开启 `compare_cleanup_ui`，核对浅色、窄屏深色大字和无结果。 |
 | 暂停、恢复、等待项、提交撤销 | [批次测试](../.github/workflows/verify-intent-batch.yml) | 开启 `run_recovery_only`。 |

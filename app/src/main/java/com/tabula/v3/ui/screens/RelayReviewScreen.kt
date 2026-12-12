@@ -15,8 +15,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,6 +34,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.tabula.v3.data.model.ImageFile
+import com.tabula.v3.data.preferences.SwipeStyle
 import com.tabula.v3.data.relay.RelayReviewRules
 import com.tabula.v3.data.repository.mediaIdentityKey
 import com.tabula.v3.ui.theme.LocalIsDarkTheme
@@ -61,21 +65,52 @@ fun RelayReviewScreen(
     library: List<ImageFile>,
     showReviewOnly: Boolean,
     onToggleReviewOnly: () -> Unit,
-    onRecycle: (ImageFile, com.tabula.v3.data.relay.RelayMark) -> Unit,
+    onRecycle: (List<RelayReviewRules.ReviewRow>) -> Unit,
     onRemoveMark: (RelayReviewRules.ReviewRow) -> Unit,
     onChooseImage: (RelayReviewRules.ReviewRow, ImageFile) -> Unit,
     onNavigateBack: () -> Unit,
-    actionsEnabled: Boolean = true
+    actionsEnabled: Boolean = true,
+    swipeStyle: SwipeStyle = SwipeStyle.SHUFFLE,
+    adaptiveCards: Boolean = false
 ) {
     val context = LocalContext.current
     val isDark = LocalIsDarkTheme.current
     val bg = if (isDark) Color.Black else Color(0xFFF2F2F7)
     val card = if (isDark) Color(0xFF1C1C1E) else Color.White
     val text = if (isDark) Color.White else Color.Black
-    val secondary = Color(0xFF8E8E93)
-    val accent = Color(0xFF007AFF)
+    val secondary = cleanupSecondaryColor(isDark)
+    val accent = cleanupActionColor(isDark)
     val imageLoader = androidx.compose.runtime.remember(context) {
         com.tabula.v3.di.CoilSetup.getImageLoader(context)
+    }
+    val listState = rememberLazyListState()
+    val confirmed = remember(rows) { RelayReviewRules.confirmedRows(rows) }
+    var showCards by remember { mutableStateOf(false) }
+    if (showCards) {
+        val byImage = remember(confirmed) { confirmed.associateBy { requireNotNull(it.image) } }
+        // Keep unaffected picks on resume. A later share, even of the same file, needs a new pick.
+        var picks by remember { mutableStateOf(emptySet<RelayReviewRules.ReviewRow>()) }
+        val selected = remember(confirmed, picks) {
+            picks.filterTo(linkedSetOf()) { it == byImage[it.image] }
+        }
+        LaunchedEffect(confirmed) { if (picks.size != selected.size) picks = selected }
+        CleanupCardReview(
+            title = "分享待清",
+            images = remember(confirmed) { byImage.keys.toList() },
+            selectedKeys = remember(selected) { selected.mapNotNullTo(hashSetOf()) { it.mark.identityKey } },
+            reviewScope = confirmed,
+            caption = { cleanupDateLabel(byImage.getValue(it).mark.markedAt, "分享") },
+            swipeStyle = swipeStyle,
+            adaptiveCards = adaptiveCards,
+            enabled = actionsEnabled,
+            onToggle = { image ->
+                val row = byImage.getValue(image)
+                picks = if (row in selected) selected - row else selected + row
+            },
+            onConfirm = { onRecycle(confirmed.filter { it in selected }) },
+            onExit = { showCards = false }
+        )
+        return
     }
     val visibleRows = if (showReviewOnly) RelayReviewRules.pendingReviewRows(rows) else rows
     // 待核对项的原图选择：null = 未在选择；非 null = 正在为这条记录浏览候选
@@ -83,13 +118,13 @@ fun RelayReviewScreen(
     // 审计 #85：选中候选 → 展示确认界面 → 用户确认后写入（不直接落库）
     var confirmCandidate by remember { mutableStateOf<Pair<RelayReviewRules.ReviewRow, ImageFile>?>(null) }
 
-    Column(Modifier.fillMaxSize().background(bg).statusBarsPadding()) {
+    Column(Modifier.fillMaxSize().background(bg).statusBarsPadding().navigationBarsPadding()) {
         SubPageHeader(
             title = if (pickingFor != null) "选择原图" else "分享待清",
             subtitle = if (pickingFor != null) {
                 "点一张你确认的就是分享的那张"
             } else {
-                "标记不是删除；撤销不会移动照片"
+                "撤销标记会保留原图"
             },
             textColor = text,
             secondaryTextColor = secondary,
@@ -98,6 +133,13 @@ fun RelayReviewScreen(
             },
             trailing = if (pickingFor == null) {
                 {
+                    if (!showReviewOnly && confirmed.isNotEmpty()) {
+                        TextButton(
+                            enabled = actionsEnabled, colors = cleanupTextButtonColors(), onClick = { showCards = true }
+                        ) {
+                            Text("划卡")
+                        }
+                    }
                     TextButton(onClick = onToggleReviewOnly) {
                         Text(if (showReviewOnly) "全部记录" else "待核对", color = accent)
                     }
@@ -185,7 +227,7 @@ fun RelayReviewScreen(
                         .fillMaxWidth()
                         .navigationBarsPadding()
                         .padding(horizontal = 16.dp, vertical = 12.dp)
-                ) { Text("取消选择", color = Color.White) }
+                ) { Text("取消选择") }
             }
         } else {
             // ===== 记录列表 =====
@@ -197,7 +239,7 @@ fun RelayReviewScreen(
                     )
                 }
             } else {
-                LazyColumn(Modifier.weight(1f)) {
+                LazyColumn(Modifier.weight(1f), state = listState) {
                     items(
                         visibleRows,
                         key = { it.mark.identityKey ?: "uri|${it.mark.uriString}" }
@@ -255,7 +297,7 @@ fun RelayReviewScreen(
                                 if (row.isActionable && image != null) {
                                     TextButton(enabled = actionsEnabled, onClick = {
                                         HapticFeedback.lightTap(context)
-                                        onRecycle(image, row.mark)
+                                        onRecycle(listOf(row))
                                     }) { Text("移入回收站", color = accent) }
                                 } else if (row.mark.identityKey == null) {
                                     TextButton(onClick = {
@@ -304,8 +346,7 @@ private fun ConfirmCandidateDialog(
     val isDark = LocalIsDarkTheme.current
     val cardColor = if (isDark) Color(0xFF1C1C1E) else Color.White
     val textColor = if (isDark) Color.White else Color.Black
-    val secondary = Color(0xFF8E8E93)
-    val accent = Color(0xFF007AFF)
+    val secondary = cleanupSecondaryColor(isDark)
     val context = LocalContext.current
     val imageLoader = androidx.compose.runtime.remember(context) {
         com.tabula.v3.di.CoilSetup.getImageLoader(context)
@@ -347,7 +388,7 @@ private fun ConfirmCandidateDialog(
                     } else {
                         "分享来源已无法读取（临时授权已失效），无法核对内容"
                     },
-                    color = Color(0xFFFF9500), fontSize = 11.sp,
+                    color = cleanupCautionColor(isDark), fontSize = 11.sp,
                     modifier = Modifier.padding(top = 2.dp)
                 )
 
@@ -402,7 +443,7 @@ private fun ConfirmCandidateDialog(
             Button(onClick = {
                 HapticFeedback.lightTap(context)
                 onConfirm()
-            }) { Text("确认关联", color = Color.White) }
+            }) { Text("确认关联") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消", color = secondary) }

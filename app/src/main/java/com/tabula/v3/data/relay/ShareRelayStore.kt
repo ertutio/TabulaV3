@@ -114,6 +114,11 @@ class ShareRelayStore(
         }
     }
 
+    /** A later share of the same photo is a different mark. Preserve it on retry. */
+    @Synchronized
+    internal fun removeExact(marks: Set<RelayMark>): WriteResult =
+        withMarksOrFail { existing -> existing.filterNot { it in marks } }
+
     @Synchronized
     fun remove(identityKeys: Collection<String>): WriteResult {
         if (identityKeys.isEmpty()) return WriteResult.Ok(load())
