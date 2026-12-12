@@ -219,20 +219,32 @@ class CleanupValueDeviceTest {
     private fun selectTenInGrid(timeOrder: List<String>): Int {
         var scrolls = 0
         timeOrder.filter(::isTarget).take(10).forEachIndexed { index, name ->
-            fun target(): AccessibilityNodeInfo? {
+            fun freshRoot(): AccessibilityNodeInfo? {
+                if (android.os.Build.VERSION.SDK_INT >= 33) ins.uiAutomation.clearCache()
+                return ins.uiAutomation.rootInActiveWindow
+            }
+            fun target(root: AccessibilityNodeInfo? = freshRoot()): AccessibilityNodeInfo? {
                 val possible = mutableListOf<AccessibilityNodeInfo>()
-                ui.findAll(ins.uiAutomation.rootInActiveWindow, name, possible)
+                ui.findAll(root, name, possible)
                 return possible.firstOrNull {
-                    it.contentDescription?.toString() == name && it.parent?.isClickable == true
+                    val bounds = android.graphics.Rect().also(it::getBoundsInScreen)
+                    it.contentDescription?.toString() == name && it.parent?.isClickable == true &&
+                        bounds.height() >= bounds.width() / 2
                 }
             }
             while (target() == null && scrolls < 30) {
-                ui.shell("input swipe 540 1700 540 1090 470")
+                ui.shell("input swipe 540 1650 540 1210 600")
                 SystemClock.sleep(450)
                 scrolls++
             }
             ui.clickNode(checkNotNull(target()) { "Grid did not show $name" }, "time-pick-${index + 1}")
-            ui.waitFor("移入回收站（${index + 1} 张）")
+            ui.await("selected grid photo ${index + 1}", {
+                // Compose sends the row and bottom-bar events separately. Read both
+                // from a fresh tree and never retry the toggle itself.
+                val root = freshRoot()
+                ui.find(root, "移入回收站（${index + 1} 张）") != null &&
+                    ui.find(target(root)?.parent, "已选中") != null
+            })
         }
         return scrolls
     }

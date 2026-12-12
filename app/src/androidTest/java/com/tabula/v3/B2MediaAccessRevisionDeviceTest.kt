@@ -537,9 +537,17 @@ class B2MediaAccessRevisionDeviceTest {
         ui.tap("整理选项")
         ui.tap("切换到列表浏览")
         ui.waitFor("本地检查完成", timeoutMs = 60000)
-        ui.tap("查看检查详情")
+        // The list moves as the scan finishes. Click the actual button ancestor,
+        // not screen coordinates captured before the progress header collapsed.
+        fun press(label: String) {
+            if (Build.VERSION.SDK_INT >= 33) ui.ins.uiAutomation.clearCache()
+            ui.clickNode(ui.waitFor(label), "partial-ocr-$label")
+        }
+        press("查看检查详情")
+        ui.waitFor("收起检查详情")
         ui.waitFor("本地识别 2 张")
-        ui.tap("收起检查详情")
+        press("收起检查详情")
+        ui.waitFor("查看检查详情")
         ui.waitFor("候选 2 张")
         B_NAMES.forEach { ui.waitFor(it) }
 
