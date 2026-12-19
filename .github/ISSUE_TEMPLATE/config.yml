@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 私下报告安全漏洞
+    url: https://github.com/ertutio/TabulaV3/security/advisories/new
+    about: 涉及隐私泄露、权限或其他安全风险时请使用此入口。

@@ -1,0 +1,20 @@
+name: 提出建议
+description: 说说你在整理照片时遇到的麻烦
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: 请用文字或示例图片描述，不要上传私人照片和可识别个人信息的截图。
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 你想完成什么？现在卡在哪一步？
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 希望怎样改进？
+      description: 可以举例说明哪些步骤想简化，哪些操作仍需手动确认。
+    validations:
+      required: true

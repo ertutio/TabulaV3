@@ -76,7 +76,9 @@ Tabula 只能浏览你授权访问的照片。图集、回收站记录、识别�
 
 ## 反馈与开发
 
-欢迎在 [Issues](https://github.com/ertutio/TabulaV3/issues) 分享建议或报告问题。请附应用版本、机型、Android 版本和复现步骤。提交截图或日志前，请隐去私人照片、OCR 原文和密钥。
+[报告问题或提建议](https://github.com/ertutio/TabulaV3/issues/new/choose) · [隐私说明](PRIVACY.md) · [贡献指南](CONTRIBUTING.md)
+
+Issues 对所有人公开。请用测试图片复现，隐去私人照片、文件路径、OCR 原文和密钥。涉及越权访问、隐私泄露或其他安全问题，请[私下报告](SECURITY.md)。
 
 <details>
 <summary><strong>从源码构建</strong></summary>

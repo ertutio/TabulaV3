@@ -273,7 +273,7 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"
 
       - name: Download the built APKs
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: TabulaV3-abi-probe-*
           path: incoming
@@ -301,7 +301,7 @@ jobs:
           sudo udevadm trigger --name-match=kvm
 
       - name: Install and launch the universal APK
-        uses: reactivecircus/android-emulator-runner@v2
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: ${{ matrix.api-level }}
           target: ${{ matrix.target }}
@@ -314,7 +314,7 @@ jobs:
             bash "$PROBE_SCRIPT" "$PROBE_IN/universal.apk" universal smoke-universal
 
       - name: Install and launch the arm64-v8a APK
-        uses: reactivecircus/android-emulator-runner@v2
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: ${{ matrix.api-level }}
           target: ${{ matrix.target }}
