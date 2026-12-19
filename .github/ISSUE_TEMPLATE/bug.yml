@@ -1,0 +1,40 @@
+name: 报告问题
+description: 闪退、照片整理异常、升级失败或界面显示问题
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这里的内容公开可见。请勿上传私人照片、完整日志、文件路径、OCR 原文或密钥。涉及隐私泄露或安全漏洞时，请[私下报告](https://github.com/ertutio/TabulaV3/security/advisories/new)。
+        如果担心照片丢失，请先停止清理，保留应用数据和原文件，无需重复危险操作。
+  - type: input
+    id: version
+    attributes:
+      label: Tabula 版本和安装来源
+      placeholder: 例如 4.2.0 正式版，从本仓库的 4.1.0 升级
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: 手机型号和 Android 版本
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 问题出现前做了什么？
+      description: 请写下入口和大致步骤。偶发问题描述当时的操作即可。
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 你预期看到什么？实际发生了什么？
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: 其他线索（选填）
+      description: 例如照片权限范围、是否使用 SD 卡、出现频率。只附脱敏后的报错片段。
