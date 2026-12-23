@@ -73,3 +73,9 @@ for field in ("cursor", "retained", "recycled"):
     assert old[field] == upgraded[field] == final[field]
 assert final["recognitions"] == 2 and final["requests"] == 1
 PY
+
+if [[ "${CLEANUP_FROM_420:-false}" == true ]]; then
+  timeout 180s adb shell am instrument -w -r -e class com.tabula.v3.OrganizerUpgradeDeviceTest \
+    "$app.test/androidx.test.runner.AndroidJUnitRunner" | tr -d '\r' | tee device-results/undo.txt
+  grep -Fx 'OK (1 test)' device-results/undo.txt
+fi

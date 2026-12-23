@@ -440,10 +440,21 @@ fun DeckScreen(
     val latestIndex by androidx.compose.runtime.rememberUpdatedState(currentIndex)
     val latestIsAlbumCleanupMode by androidx.compose.runtime.rememberUpdatedState(isAlbumCleanupMode)
     
+    val latestRemove by androidx.compose.runtime.rememberUpdatedState(onRemove)
+    val latestCommitArchive by androidx.compose.runtime.rememberUpdatedState(onCommitArchive)
+
     // 退出时强制保存断点（避免防抖机制导致最后一次保存丢失）
     // 使用 Unit 作为 key，确保只在组件销毁时触发一次
     DisposableEffect(Unit) {
         onDispose {
+            // The snackbar clock is cancelled with this composition. Settle the
+            // remaining receipt once if navigation removes the Deck.
+            if (showUndoSnackbar) {
+                val deletion = pendingDelete
+                showUndoSnackbar = false
+                pendingDelete = null
+                if (deletion != null) latestRemove(deletion) else latestCommitArchive()
+            }
             if (latestIsAlbumCleanupMode && latestCleanupBatch != null && albumCleanupEngine != null) {
                 albumCleanupEngine.saveCheckpoint(latestCleanupBatch!!.groupIds, latestIndex)
             }
@@ -1466,12 +1477,14 @@ fun DeckScreen(
         ) {
             batchUndo(Modifier)
             // 撤销 Snackbar（支持归档撤销和删除撤销）
+            val operation = undoGeneration
             UndoSnackbar(
                 visible = showUndoSnackbar,
-                operationId = undoGeneration,
+                operationId = operation,
                 message = undoMessage,
                 undoText = if (isDeletePending) "撤销单张" else "撤销",
-                onUndo = {
+                onUndo = action@{
+                    if (!showUndoSnackbar || operation != undoGeneration) return@action
                     if (isDeletePending) {
                         // ========== 删除撤销 ==========
                         pendingDelete?.let { pending -> val image = pending.image
@@ -1546,7 +1559,8 @@ fun DeckScreen(
                     }
                     showUndoSnackbar = false
                 },
-                onDismiss = {
+                onDismiss = action@{
+                    if (!showUndoSnackbar || operation != undoGeneration) return@action
                     if (isDeletePending) {
                         // ========== 确认删除 ==========
                         // Snackbar 超时消失 = 用户确认删除。
