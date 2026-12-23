@@ -227,7 +227,12 @@ internal class SharedPrefsRelayStorage(
 ) : RelayStorage {
     override fun read(): String? = prefs.getString(ShareRelayStore.KEY_MARKS, null)
     override fun write(content: String) {
-        prefs.edit().putString(ShareRelayStore.KEY_MARKS, content).apply()
+        val previous = read()
+        if (!prefs.edit().putString(ShareRelayStore.KEY_MARKS, content).commit()) {
+            // A failed commit can still change the in-memory value.
+            prefs.edit().putString(ShareRelayStore.KEY_MARKS, previous).commit()
+            throw java.io.IOException("分享标记未保存")
+        }
     }
 }
 

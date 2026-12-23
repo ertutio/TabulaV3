@@ -65,12 +65,13 @@ fun UndoSnackbar(
     onDismiss: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     animate: Boolean = true,
-    onActionLayout: (() -> Unit)? = null
+    onActionLayout: (() -> Unit)? = null,
+    operationId: Long = 0L
 ) {
     val isDarkTheme = LocalIsDarkTheme.current
 
     // 有独立计时的调用方只使用这里的展示和按钮。
-    LaunchedEffect(visible) {
+    LaunchedEffect(visible, operationId) {
         if (visible && onDismiss != null) {
             delay(duration)
             onDismiss()

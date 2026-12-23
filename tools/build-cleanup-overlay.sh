@@ -4,7 +4,12 @@ set -euo pipefail
 tag=V4.0.10
 code=23
 base=da2822cae666c52cc369645fba20307d472752df
-if [[ "${CLEANUP_FROM_410:-false}" == true ]]; then
+if [[ "${CLEANUP_FROM_420:-false}" == true ]]; then
+  [[ "${CLEANUP_FROM_410:-false}" == false && "${COMPARE_CLEANUP_UI:-false}" == false && "${MEASURE_SELECTION_WRITES:-false}" == false ]] || exit 2
+  tag=V4.2.0
+  code=25
+  base=5c71dc2b0b8e0ca43b02cac3e3f33b444ede0cbd
+elif [[ "${CLEANUP_FROM_410:-false}" == true ]]; then
   test "${MEASURE_SELECTION_WRITES:-false}" != true && test "${COMPARE_CLEANUP_UI:-false}" != true || {
     echo "Use the V4.1.0 flag only for the recovery probe" >&2
     exit 2
@@ -59,5 +64,5 @@ for side in old new; do
   done
 done
 grep -F "versionCode='$code'" artifacts/old-app.txt
-grep -F "versionCode='25'" artifacts/new-app.txt
+grep -F "versionCode='26'" artifacts/new-app.txt
 sha256sum device-apks/*/*.apk | tee artifacts/SHA256SUMS

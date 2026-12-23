@@ -54,8 +54,9 @@ class CleanupOverlayUpgradeTest {
     private val source = setOf("external_primary|dcim/tabulaoverlay")
     private val go = "assist-opencode-go"
     private val direct = "assist"
-    private val from410 = InstrumentationRegistry.getArguments().getString("from410") == "true"
-    private val seedCode = if (from410) 24 else 23
+    private val from420 = InstrumentationRegistry.getArguments().getString("from420") == "true"
+    private val from410 = from420 || InstrumentationRegistry.getArguments().getString("from410") == "true"
+    private val seedCode = if (from420) 25 else if (from410) 24 else 23
     private val shares = ShareRelayStore.getInstance(context)
     private fun shared(image: ImageFile) = listOf(
         RelayMark(cleanupIdentityKey(image), image.uri.toString(), image.displayName, 123L, RelayMarkState.CONFIRMED),
@@ -235,7 +236,7 @@ class CleanupOverlayUpgradeTest {
 
     @Test
     fun resume() = runBlocking {
-        assertEquals(25, BuildConfig.VERSION_CODE)
+        assertEquals(26, BuildConfig.VERSION_CODE)
         val photos = fixtures()
         val saved = verifySaved(photos, upgraded = true)
         record("upgraded", saved)

@@ -197,6 +197,8 @@ class ArchiveReconcileTest {
         // 第二次对账（又一次队尾提交触发 drain）：排序跨对账稳定、计数推进、
         // 封面继续对照 provider 真值
         addExtraTargetRow(1_700_000_012L)
+        // 第二轮明确要求新增一行。同名同内容现在能从按卷注册的流中读回并复用。
+        provider.sourceRow.displayName = "second-reconcile-source.jpg"
         val action3 = albumManager.queueImageToAlbum(1L, sourceUri.toString(), "Target", "Target")
         val beforeThird = collectionQueryCount()
         assertEquals(ArchiveCommitOutcome.COMMITTED, albumManager.commitPendingArchive(action3.id))

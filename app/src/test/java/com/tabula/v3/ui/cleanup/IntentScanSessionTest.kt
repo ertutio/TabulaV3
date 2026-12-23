@@ -75,6 +75,23 @@ class IntentScanSessionTest {
         return session
     }
 
+    @Test
+    fun foregroundRefreshDoesNotRestoreAnEntirelyExpiredBatch() = runBlocking {
+        assertTrue(db.activate(source))
+        assertTrue(db.save(source, checks, emptyMap(), null, engine))
+        val session = open()
+        val stale = checks.map { it.copy(verdict = local.copy(
+            expiry = ExpiryState.STILL_VALID, deadlineMillis = 100L)) }
+        session.intentScan = session.intentScan!!.copy(checked = stale, nowMillis = 99L)
+        stale.associateByTo(session.localIntentChecks) { cleanupIdentityKey(it.image) }
+        session.beforeMediaRefresh()
+        session.afterMediaRefresh(7) { error("Same source") }
+        val refreshed = checkNotNull(session.intentScan)
+        assertTrue(refreshed.checked.isEmpty())
+        assertEquals(original.size, refreshed.images.size)
+        assertTrue(refreshed.nowMillis > 100L)
+    }
+
     @After
     fun close() {
         IntentTesseractFactory.shutdown()

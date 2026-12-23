@@ -75,6 +75,8 @@ internal class EvidenceTestProvider(
     val deleteUris = mutableListOf<Uri>()
     val events = mutableListOf<String>()
     var insertCalls = 0
+    var insertVolumeOverride: String? = null
+    val insertCollections = mutableListOf<Uri>()
     var insertBehavior = EvidenceInsertBehavior.FRESH
     var insertedTargetUri: Uri? = null
         private set
@@ -163,6 +165,8 @@ internal class EvidenceTestProvider(
         additionalVolumeRows.clear()
         insertedTargetUri = null
         insertCalls = 0
+        insertVolumeOverride = null
+        insertCollections.clear()
         insertBehavior = EvidenceInsertBehavior.FRESH
         insertException = null
         queryExceptionFor = null
@@ -282,6 +286,7 @@ internal class EvidenceTestProvider(
 
     override fun insert(uri: Uri, values: ContentValues?): Uri? {
         insertCalls++
+        insertCollections += uri
         insertException?.let { throw it }
         if (insertBehavior == EvidenceInsertBehavior.NULL) return null
         if (insertBehavior == EvidenceInsertBehavior.SOURCE_URI) {
@@ -298,8 +303,12 @@ internal class EvidenceTestProvider(
         val id = nextId++
         val file = File(syntheticTargetDirectory, "inserted-$id.jpg").apply { writeBytes(byteArrayOf()) }
         val relativePath = values?.getAsString(MediaStore.Images.Media.RELATIVE_PATH) ?: "Pictures/Tabula/Target/"
+        val volume = insertVolumeOverride ?: uri.pathSegments.first().let {
+            if (it == "external") "external_primary" else it
+        }
         val row = EvidenceMediaRow(
             id = id,
+            volumeName = volume,
             file = file,
             displayName = values?.getAsString(MediaStore.Images.Media.DISPLAY_NAME) ?: file.name,
             bucketName = relativePath.trimEnd('/').substringAfterLast('/'),
@@ -311,7 +320,7 @@ internal class EvidenceTestProvider(
         )
         rows[id] = row
         if (insertBehavior == EvidenceInsertBehavior.UNKNOWN_IDENTITY) unknownIdentityIds += id
-        insertedTargetUri = itemUri(id)
+        insertedTargetUri = itemUri(id, volume)
         registerInputStream(insertedTargetUri!!, row)
         registerOutputStream(insertedTargetUri!!, row)
         events += "insert:$id"

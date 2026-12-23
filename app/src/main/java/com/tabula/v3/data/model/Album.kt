@@ -2,6 +2,13 @@ package com.tabula.v3.data.model
 
 import java.util.UUID
 
+/** 写入位置来自同一个系统 bucket，不能从可自选的封面推断存储卷。 */
+data class AlbumCopyTarget(
+    val volumeName: String?,
+    val relativePath: String?,
+    val ambiguous: Boolean = false
+)
+
 /**
  * 同步模式枚举
  */
@@ -50,7 +57,8 @@ data class Album(
     val systemAlbumPath: String? = null,
     val isSyncEnabled: Boolean = false,
     val syncMode: SyncMode = SyncMode.MOVE,  // 默认移动模式
-    val isHidden: Boolean = false  // 是否隐藏此图集
+    val isHidden: Boolean = false,  // 是否隐藏此图集
+    val copyTarget: AlbumCopyTarget? = null
 ) {
     companion object {
         /**

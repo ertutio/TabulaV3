@@ -126,7 +126,7 @@ internal fun IntentScanSession.restoreCurrentLocalChecks(
         }
     } else emptyMap()
     val checked = resumeLocalIntentChecks(localIntentChecks.values, fresh, now)
-    if (checked.isEmpty()) return false
+    if (checked.isEmpty() && localIntentChecks.isEmpty()) return false
     val selections = selectionSnapshots()
     restoreLocalIntentBatch(
         checked, fresh, selections, now, review.recovered,

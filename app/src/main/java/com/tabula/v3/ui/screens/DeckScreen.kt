@@ -320,6 +320,7 @@ fun DeckScreen(
 
     // ========== 相册归类状态 ==========
     var showCreateAlbumDialog by remember { mutableStateOf(false) }
+    var undoGeneration by remember { mutableStateOf(0L) }
     var showUndoSnackbar by remember { mutableStateOf(false) }
     var undoMessage by remember { mutableStateOf("") }
     
@@ -439,10 +440,21 @@ fun DeckScreen(
     val latestIndex by androidx.compose.runtime.rememberUpdatedState(currentIndex)
     val latestIsAlbumCleanupMode by androidx.compose.runtime.rememberUpdatedState(isAlbumCleanupMode)
     
+    val latestRemove by androidx.compose.runtime.rememberUpdatedState(onRemove)
+    val latestCommitArchive by androidx.compose.runtime.rememberUpdatedState(onCommitArchive)
+
     // 退出时强制保存断点（避免防抖机制导致最后一次保存丢失）
     // 使用 Unit 作为 key，确保只在组件销毁时触发一次
     DisposableEffect(Unit) {
         onDispose {
+            // The snackbar clock is cancelled with this composition. Settle the
+            // remaining receipt once if navigation removes the Deck.
+            if (showUndoSnackbar) {
+                val deletion = pendingDelete
+                showUndoSnackbar = false
+                pendingDelete = null
+                if (deletion != null) latestRemove(deletion) else latestCommitArchive()
+            }
             if (latestIsAlbumCleanupMode && latestCleanupBatch != null && albumCleanupEngine != null) {
                 albumCleanupEngine.saveCheckpoint(latestCleanupBatch!!.groupIds, latestIndex)
             }
@@ -1168,6 +1180,7 @@ fun DeckScreen(
                             }
                         },
                         onRemove = { image ->
+                            if (showUndoSnackbar && pendingDelete == null) onCommitArchive()
                             // 如果已有待确认的删除操作，先提交它
                             // （它自己的凭证在记录里，不会被这里顶替）
                             commitPendingDelete()
@@ -1186,6 +1199,7 @@ fun DeckScreen(
                             // 显示撤销 Snackbar（延迟执行真正的删除）
                             com.tabula.v3.BurstCommitTestHook.traceUndo { "deck-swipe-accepted key=${image.mediaIdentityKey()}" }
                             undoMessage = "单张：将移入回收站"
+                            undoGeneration++
                             showUndoSnackbar = true
                             
                             markedCount++
@@ -1225,6 +1239,7 @@ fun DeckScreen(
                                 
                                 onAlbumSelect(image.id, image.uri.toString(), album.id)
                                 undoMessage = "已添加到「${album.name}」"
+                                undoGeneration++
                                 showUndoSnackbar = true
                                 // 自动进入下一张
                                 if (currentIndex < currentBatch.lastIndex) {
@@ -1254,6 +1269,7 @@ fun DeckScreen(
                             
                             onAlbumSelect(image.id, image.uri.toString(), album.id)
                             undoMessage = "已添加到「${album.name}」"
+                            undoGeneration++
                             showUndoSnackbar = true
                             
                             // 从当前批次中移除已归类的图片
@@ -1461,11 +1477,14 @@ fun DeckScreen(
         ) {
             batchUndo(Modifier)
             // 撤销 Snackbar（支持归档撤销和删除撤销）
+            val operation = undoGeneration
             UndoSnackbar(
                 visible = showUndoSnackbar,
+                operationId = operation,
                 message = undoMessage,
                 undoText = if (isDeletePending) "撤销单张" else "撤销",
-                onUndo = {
+                onUndo = action@{
+                    if (!showUndoSnackbar || operation != undoGeneration) return@action
                     if (isDeletePending) {
                         // ========== 删除撤销 ==========
                         pendingDelete?.let { pending -> val image = pending.image
@@ -1540,7 +1559,8 @@ fun DeckScreen(
                     }
                     showUndoSnackbar = false
                 },
-                onDismiss = {
+                onDismiss = action@{
+                    if (!showUndoSnackbar || operation != undoGeneration) return@action
                     if (isDeletePending) {
                         // ========== 确认删除 ==========
                         // Snackbar 超时消失 = 用户确认删除。
@@ -1594,6 +1614,7 @@ fun DeckScreen(
                     
                     onAlbumSelect(image.id, image.uri.toString(), album.id)
                     undoMessage = "已添加到「${album.name}」"
+                    undoGeneration++
                     showUndoSnackbar = true
                     
                     // 从当前批次中移除已归类的图片
@@ -1638,6 +1659,7 @@ fun DeckScreen(
                     
                     // 显示成功提示
                     undoMessage = "已添加到「$name」"
+                    undoGeneration++
                     showUndoSnackbar = true
                     
                     // 移除当前图片并切换到下一张

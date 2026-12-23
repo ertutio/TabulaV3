@@ -74,11 +74,11 @@ class TesseractTextRecognizer(
         val dataDir = File(context.filesDir, "ocr")
         val tessDir = File(dataDir, "tessdata").apply { mkdirs() }
         val target = File(tessDir, "$language.traineddata")
-        if (target.exists() && target.length() > MIN_MODEL_BYTES) return dataDir
         val assetName = "ocr/$language.traineddata"
-        context.assets.open(assetName).use { input ->
-            FileOutputStream(target).use { output -> input.copyTo(output, DEFAULT_BUFFER_SIZE) }
+        val expected = context.assets.open("$assetName.sha256").bufferedReader().use {
+            it.readLine().substringBefore(' ')
         }
+        installVerifiedModel(target, expected) { context.assets.open(assetName) }
         return dataDir
     }
 
@@ -131,9 +131,6 @@ class TesseractTextRecognizer(
     }
 
     companion object {
-        /** 小于这个字节数的模型文件视为解压不完整，重新解压。 */
-        private const val MIN_MODEL_BYTES = 1_000_000L
-
         /**
          * 解码一张图给 OCR 用。
          *
@@ -162,5 +159,36 @@ class TesseractTextRecognizer(
                 null
             }
         }
+    }
+}
+
+internal fun installVerifiedModel(target: File, expected: String, source: () -> java.io.InputStream) {
+    fun valid(file: File): Boolean {
+        if (!file.isFile) return false
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(32768)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) } == expected
+    }
+    if (valid(target)) return
+    val temp = File.createTempFile("ocr", ".part", target.parentFile)
+    try {
+        source().use { input ->
+            FileOutputStream(temp).use { output ->
+                input.copyTo(output)
+                output.fd.sync()
+            }
+        }
+        check(valid(temp)) { "OCR 模型校验失败" }
+        java.nio.file.Files.move(temp.toPath(), target.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+            java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+    } finally {
+        temp.delete()
     }
 }

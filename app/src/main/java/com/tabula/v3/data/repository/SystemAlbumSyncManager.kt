@@ -9,13 +9,17 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import com.tabula.v3.BuildConfig
+import com.tabula.v3.data.model.AlbumCopyTarget
 import com.tabula.v3.data.model.MediaItemKey
 import com.tabula.v3.data.model.SyncMode
+import com.tabula.v3.data.model.mediaItemKeyFromUri
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -72,11 +76,16 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
 
     private val contentResolver: ContentResolver = context.contentResolver
 
+    // 单例内所有复制入口共享。目标名可能映射到同一位置，锁必须覆盖候选查询、
+    // 发布、withContext 返回和取消回滚，避免另一笔归档复用仍能被回滚的行。
+    private val copyMutex = Mutex()
+
     /** Verifiable evidence of a copy the transaction published or proved already present. */
     data class CopyResult(
         val uri: Uri,
         val byteCount: Long,
-        val sha256Hex: String
+        val sha256Hex: String,
+        val reused: Boolean = false
     )
 
     /**
@@ -107,7 +116,7 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
 
         fun toCopyResultOrNull(): CopyResult? = when (this) {
             is Created -> CopyResult(uri, byteCount, sha256Hex)
-            is Reused -> CopyResult(uri, byteCount, sha256Hex)
+            is Reused -> CopyResult(uri, byteCount, sha256Hex, reused = true)
             NeedsPermission, Failed -> null
         }
     }
@@ -351,7 +360,11 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
         imageUri: Uri,
         albumName: String,
         displayName: String? = null
-    ): Uri? = copyImageWithEvidence(imageUri, albumName, displayName)?.uri
+    ): Uri? {
+        if (BuildConfig.DEBUG && debugForceArchiveCopyFailure) return null
+        // 旧 URI 接口允许返回最近同名桶中已核实的独立副本；不得在歧义位置写入。
+        return copyImageToSystemAlbum(imageUri, albumName, displayName, allowAmbiguousReuse = true).uriOrNull()
+    }
 
     /**
      * 逐项复制结果（T07/TC56-RESULT）：行为同 [addImageToSystemAlbum]，失败不再
@@ -360,8 +373,9 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
     suspend fun addImageToSystemAlbumOutcome(
         imageUri: Uri,
         albumName: String,
-        displayName: String? = null
-    ): MediaTransferResult = when (val outcome = copyImageToSystemAlbum(imageUri, albumName, displayName)) {
+        displayName: String? = null,
+        copyTarget: AlbumCopyTarget? = null
+    ): MediaTransferResult = when (val outcome = copyImageToSystemAlbum(imageUri, albumName, displayName, copyTarget)) {
         is CopyOutcome.Created -> MediaTransferResult(MediaTransferOutcome.SUCCEEDED, outcome.uri)
         is CopyOutcome.Reused -> MediaTransferResult(MediaTransferOutcome.SUCCEEDED, outcome.uri)
         CopyOutcome.NeedsPermission -> MediaTransferResult(MediaTransferOutcome.NEEDS_PERMISSION)
@@ -375,13 +389,14 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
     suspend fun copyImageWithEvidence(
         imageUri: Uri,
         albumName: String,
-        displayName: String? = null
+        displayName: String? = null,
+        copyTarget: AlbumCopyTarget? = null
     ): CopyResult? {
         if (BuildConfig.DEBUG && debugForceArchiveCopyFailure) {
             Log.w(TAG, "debug: forced archive copy failure (T01-UIFEEDBACK probe)")
             return null
         }
-        return copyImageToSystemAlbum(imageUri, albumName, displayName).toCopyResultOrNull()
+        return copyImageToSystemAlbum(imageUri, albumName, displayName, copyTarget).toCopyResultOrNull()
     }
 
     /**
@@ -424,30 +439,62 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
         }
     }
 
+    /** 兼容没有图集快照的直接复制调用。查询失败时不能把已有图集当作主卷新目录。 */
+    private fun lookupCopyTarget(albumName: String): AlbumCopyTarget {
+        val columns = arrayOf(MediaStore.MediaColumns.VOLUME_NAME, MediaStore.MediaColumns.RELATIVE_PATH)
+        val cursor = contentResolver.query(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI, columns,
+            "${MediaStore.Images.Media.BUCKET_DISPLAY_NAME} = ?", arrayOf(albumName),
+            "${MediaStore.Images.Media.DATE_MODIFIED} DESC"
+        ) ?: throw IOException("Cannot resolve copy destination")
+        cursor.use {
+            if (it.moveToFirst()) {
+                val first = AlbumCopyTarget(it.getString(0), it.getString(1)?.trimEnd('/'))
+                while (it.moveToNext()) {
+                    if (it.getString(0) != first.volumeName || it.getString(1)?.trimEnd('/') != first.relativePath) {
+                        return first.copy(ambiguous = true)
+                    }
+                }
+                return first
+            }
+        }
+        val safeName = getAlbumFolder(albumName, useExistingPath = false).name
+        return AlbumCopyTarget(
+            MediaStore.VOLUME_EXTERNAL_PRIMARY,
+            "${Environment.DIRECTORY_PICTURES}/$TABULA_ALBUMS_FOLDER/$safeName"
+        )
+    }
+
     private suspend fun copyImageToSystemAlbum(
         imageUri: Uri,
         albumName: String,
-        displayName: String? = null
-    ): CopyOutcome {
+        displayName: String? = null,
+        copyTarget: AlbumCopyTarget? = null,
+        allowAmbiguousReuse: Boolean = false
+    ): CopyOutcome = copyMutex.withLock {
         val ownedTarget = OwnedCopyTargetHolder()
         try {
             val result = withContext(Dispatchers.IO) {
                 currentCoroutineContext().ensureActive()
-                val albumFolder = getAlbumFolder(albumName)
-                if (!albumFolder.exists()) {
-                    albumFolder.mkdirs()
-                }
+                val target = copyTarget ?: lookupCopyTarget(albumName)
+                val volume = target.volumeName
+                val path = target.relativePath?.trimEnd('/')
+                if ((target.ambiguous && !allowAmbiguousReuse) || volume.isNullOrBlank() ||
+                    volume.equals(MediaStore.VOLUME_EXTERNAL, ignoreCase = true) ||
+                    volume == MediaStore.VOLUME_INTERNAL || '/' in volume ||
+                    path.isNullOrBlank() || path.split('/').any { it.isBlank() || it == "." || it == ".." }
+                ) return@withContext CopyOutcome.Failed
 
                 val fileName = displayName ?: getFileNameFromUri(imageUri)
                     ?: "IMG_${System.currentTimeMillis()}.jpg"
 
                 // minSdk 31 >= Q: every copy goes through the verified MediaStore transaction.
-                copyImageUsingMediaStore(imageUri, albumFolder.name, fileName, ownedTarget)
+                copyImageUsingMediaStore(imageUri, volume, "$path/", fileName, ownedTarget, allowInsert = !target.ambiguous)
             }
             // Keep ownership until withContext has delivered its result. Cancellation while
             // dispatching the result is handled by the outer catch below.
             ownedTarget.clear()
-            return result
+            result
         } catch (e: CancellationException) {
             cleanupOwnedCopyTarget(ownedTarget)
             throw e
@@ -455,11 +502,11 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
             // TC56-RESULT：系统授权拒绝如实单列（复制无目标落地、源保留）
             cleanupOwnedCopyTarget(ownedTarget)
             Log.w(TAG, "Copy denied by system permission; source retained: $imageUri")
-            return CopyOutcome.NeedsPermission
+            CopyOutcome.NeedsPermission
         } catch (e: Exception) {
             cleanupOwnedCopyTarget(ownedTarget)
             Log.e(TAG, "Error adding image to system album", e)
-            return CopyOutcome.Failed
+            CopyOutcome.Failed
         }
     }
 
@@ -694,24 +741,29 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
      * 支持复制到现有系统相册（如 DCIM/Camera）或 Tabula 创建的相册。
      * 
      * @param sourceUri 源图片 URI
-     * @param albumName 相册名称（用于查找现有路径或创建新路径）
+     * @param targetVolume 目标的实际存储卷
+     * @param targetRelativePath 该卷上的相对路径
      * @param fileName 目标文件名
      */
     private suspend fun copyImageUsingMediaStore(
         sourceUri: Uri,
-        albumName: String,
+        targetVolume: String,
+        targetRelativePath: String,
         fileName: String,
-        ownedTarget: OwnedCopyTargetHolder
+        ownedTarget: OwnedCopyTargetHolder,
+        allowInsert: Boolean
     ): CopyOutcome {
         var targetUri: Uri? = null
         var insertAttempted = false
         try {
             currentCoroutineContext().ensureActive()
-            val targetRelativePath = normalizeRelativePath(getAlbumRelativePath(albumName))
+            val collection = MediaStore.Images.Media.getContentUri(targetVolume)
             val sourceMetadata = readSourceCopyMetadata(sourceUri)
                 ?: return CopyOutcome.Failed.also { Log.w(TAG, "Cannot verify MediaStore source identity: $sourceUri") }
+            val expectedSource = mediaItemKeyFromUri(sourceUri)
+            if (expectedSource != null && expectedSource != sourceMetadata.key) return CopyOutcome.Failed
 
-            val candidates = findExistingCopyCandidates(targetRelativePath, fileName)
+            val candidates = findExistingCopyCandidates(targetVolume, targetRelativePath, fileName)
             var sourceDigest: ContentDigest? = null
             for (candidate in candidates) {
                 if (candidate.key == sourceMetadata.key || areCanonicalAliases(sourceUri, candidate.uri)) {
@@ -734,8 +786,8 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
                         Log.w(TAG, "Cannot verify existing copy candidate: ${candidate.uri}", e)
                         null
                     }
-                    if (candidateDigest != null && candidateDigest.byteCount == verifiedSourceDigest.byteCount &&
-                        candidateDigest.sha256.contentEquals(verifiedSourceDigest.sha256)
+                    if (candidateDigest != null && sameDigest(candidateDigest, verifiedSourceDigest) &&
+                        resolveCopyTargetKey(candidate.uri, targetVolume, targetRelativePath, 0) == candidate.key
                     ) {
                         return CopyOutcome.Reused(
                             candidate.uri,
@@ -746,6 +798,7 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
                 }
             }
 
+            if (!allowInsert) return CopyOutcome.Failed
             currentCoroutineContext().ensureActive()
             val effectiveDateTaken = when {
                 sourceMetadata.dateTaken != null && sourceMetadata.dateTaken > 0 -> sourceMetadata.dateTaken
@@ -763,7 +816,7 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
             }
 
             insertAttempted = true
-            targetUri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            targetUri = contentResolver.insert(collection, values)
             if (targetUri == null) {
                 Log.w(TAG, "MediaStore did not return a destination for copy: $fileName")
                 currentCoroutineContext().ensureActive()
@@ -774,7 +827,7 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
             // the caller's Job was cancelled, and a proven new row must still be rolled back.
             // T07/TC56-RESULT 审计轮：身份查询被系统授权拒绝时原因向上传播
             // （→ NEEDS_PERMISSION，目标所有权未知不清理）；其余失败仍折叠 null。
-            val targetKey = resolveOwnedTargetItemKey(targetUri!!)
+            val targetKey = resolveCopyTargetKey(targetUri!!, targetVolume, targetRelativePath, 1)
             if (targetKey == null) {
                 Log.w(TAG, "Inserted copy target has unknown identity; leaving it untouched: $targetUri")
                 currentCoroutineContext().ensureActive()
@@ -823,6 +876,17 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
             }
 
             currentCoroutineContext().ensureActive()
+            val publishedKey = try {
+                resolveCopyTargetKey(targetUri!!, targetVolume, targetRelativePath, 0)
+            } catch (e: SecurityException) {
+                ownedTarget.clear()
+                throw e
+            }
+            if (publishedKey != targetKey) {
+                // 发布后无法确认仍是该行，不能凭旧 URI 再删除，也不能给原图清理授权。
+                ownedTarget.clear()
+                return CopyOutcome.Failed
+            }
             Log.d(TAG, "Copied and verified image: $fileName -> $targetRelativePath (${copyDigest.byteCount} bytes)")
             return CopyOutcome.Created(
                 targetUri!!,
@@ -915,16 +979,29 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
      * [resolveMediaItemKey] 相同（备用路径继续尝试、可成功解析不过早判失败），
      * 但授权拒绝原因保留并向上传播——插入后身份未知归类 NEEDS_PERMISSION；
      * 其余失败仍折叠 null（保守保留目标，不清理）。
-     * 仅复制流的插入后身份查询使用；[isIndependentExistingCopy] 等其他调用方
+     * 复制前后均核对卷、路径和发布状态；[isIndependentExistingCopy] 等其他调用方
      * 维持原全折语义。
      */
-    private fun resolveOwnedTargetItemKey(uri: Uri): MediaItemKey? {
-        val projection = arrayOf(MediaStore.Images.Media._ID, MediaStore.MediaColumns.VOLUME_NAME)
+    private fun resolveCopyTargetKey(uri: Uri, volume: String, path: String, pending: Int): MediaItemKey? {
+        val projection = arrayOf(
+            MediaStore.Images.Media._ID, MediaStore.MediaColumns.VOLUME_NAME,
+            MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.IS_PENDING
+        )
         var permissionDenied: SecurityException? = null
         for (queryUri in mediaStoreQueryUris(uri)) {
             try {
                 val key = contentResolver.query(queryUri, projection, null, null, null)?.use { cursor ->
-                    if (cursor.moveToFirst()) mediaStoreItemKey(cursor) else null
+                    if (!cursor.moveToFirst() || cursor.count != 1) return@use null
+                    val key = mediaStoreItemKey(cursor) ?: return@use null
+                    val uriKey = mediaItemKeyFromUri(queryUri)
+                    if (key.volumeName != volume || key.id != queryUri.lastPathSegment?.toLongOrNull() ||
+                        (uriKey != null && uriKey != key) ||
+                        (uriKey == null && (volume != MediaStore.VOLUME_EXTERNAL_PRIMARY ||
+                            queryUri != Uri.withAppendedPath(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, key.id.toString()))) ||
+                        cursor.getString(2)?.trimEnd('/') != path.trimEnd('/') ||
+                        cursor.isNull(3) || cursor.getInt(3) != pending
+                    ) return@use null
+                    key
                 }
                 if (key != null) return key
             } catch (e: CancellationException) {
@@ -987,7 +1064,7 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
         }
     }
 
-    private fun findExistingCopyCandidates(relativePath: String, fileName: String): List<ExistingCopyCandidate> {
+    private fun findExistingCopyCandidates(volume: String, relativePath: String, fileName: String): List<ExistingCopyCandidate> {
         val projection = arrayOf(
             MediaStore.Images.Media._ID,
             MediaStore.MediaColumns.VOLUME_NAME,
@@ -1000,7 +1077,7 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
         val candidates = mutableListOf<ExistingCopyCandidate>()
         try {
             contentResolver.query(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                MediaStore.Images.Media.getContentUri(volume),
                 projection,
                 selection,
                 arrayOf(relativePath, fileName),
@@ -1011,6 +1088,7 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
                 val pendingIndex = cursor.getColumnIndex(MediaStore.Images.Media.IS_PENDING)
                 while (cursor.moveToNext()) {
                     val key = mediaStoreItemKey(cursor) ?: continue
+                    if (key.volumeName != volume) continue
                     if (relativePathIndex < 0 || displayNameIndex < 0 || pendingIndex < 0 ||
                         cursor.isNull(relativePathIndex) || cursor.isNull(displayNameIndex) || cursor.isNull(pendingIndex)
                     ) continue
@@ -1023,11 +1101,12 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
                     )
                     candidates += ExistingCopyCandidate(itemUri, key)
                 }
-            }
+            } ?: throw IOException("Cannot inspect destination collection")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "Could not inspect existing copies in $relativePath", e)
+            throw e
         }
         return candidates
     }

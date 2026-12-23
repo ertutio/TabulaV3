@@ -1272,6 +1272,37 @@ class AppPreferences(context: Context) {
         prefs.edit().putBoolean(KEY_INTENT_ASSIST_CONSENT_V1 + service.name, allowed).apply()
     }
 
+    // Only reversible, device-independent controls belong here. Keep all writes in
+    // one preferences file, separate from grants, removal policies and media IDs.
+    internal fun backupStore() = OrganizerBackupStore(
+        prefs, KEY_TOTAL_REVIEWED, KEY_PINNED_ALBUM_NAMES, KEY_STAGED_CLEANUP_RETAINED,
+        mapOf(
+            KEY_SORT_ORDER to backupChoice(SortOrderValue.DATE_DESC),
+            KEY_THEME_MODE to backupChoice(ThemeMode.SYSTEM, exclude = ThemeMode.LIQUID_GLASS),
+            KEY_SHOW_HDR_BADGES to backupSwitch(true),
+            KEY_SHOW_MOTION_BADGES to backupSwitch(true),
+            KEY_PLAY_MOTION_SOUND to backupSwitch(true),
+            KEY_MOTION_SOUND_VOLUME to backupInt(100, 0..100),
+            KEY_HAPTIC_ENABLED to backupSwitch(true),
+            KEY_HAPTIC_STRENGTH to backupInt(70, 0..100),
+            KEY_SWIPE_HAPTICS_ENABLED to backupSwitch(true),
+            KEY_BATCH_SIZE to backupInt(DEFAULT_BATCH_SIZE, 5..50),
+            KEY_TOP_BAR_MODE to backupChoice(TopBarDisplayMode.DATE),
+            KEY_RECOMMEND_MODE to backupChoice(RecommendMode.RANDOM_WALK),
+            KEY_WALK_SAMPLING_STRATEGY to backupChoice(WalkSamplingStrategy.UNIFORM),
+            KEY_CARD_STYLE_MODE to backupChoice(CardStyleMode.FIXED),
+            KEY_SWIPE_STYLE to backupChoice(SwipeStyle.SHUFFLE),
+            KEY_TAG_SELECTION_MODE to backupChoice(TagSelectionMode.SWIPE_AUTO),
+            KEY_TAG_SWITCH_SPEED to backupFloat(1f, 0.5f..2f),
+            KEY_TAGS_PER_ROW to backupInt(DEFAULT_TAGS_PER_ROW, 4..10),
+            KEY_SMART_SORT_ENABLED to backupSwitch(true),
+            KEY_SMART_SORT_TIME_DECAY to backupFloat(0.05f, 0.01f..0.20f),
+            KEY_SMART_SORT_CONSECUTIVE_DECAY to backupFloat(0.7f, 0.3f..1f),
+            KEY_SMART_SORT_LOCK_DAYS to backupInt(7, 1..30),
+            KEY_ALBUM_CLEANUP_DISPLAY_MODE to backupChoice(AlbumCleanupDisplayMode.GROUPS)
+        )
+    )
+
     companion object {
         private const val PREFS_NAME = "tabula_prefs"
         private const val KEY_SORT_ORDER = "sort_order"

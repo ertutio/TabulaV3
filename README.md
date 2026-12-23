@@ -7,7 +7,7 @@
 
 <p align="center">
   <strong><a href="https://github.com/ertutio/TabulaV3/releases/latest">下载 APK</a></strong>
-  · <a href="docs/release-4.2.0.md">使用指南</a>
+  · <a href="docs/release-4.3.0.md">使用指南</a>
   · <a href="https://github.com/ertutio/TabulaV3/releases">更新记录</a>
   · <a href="https://github.com/ertutio/TabulaV3/issues">反馈</a>
 </p>

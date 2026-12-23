@@ -24,7 +24,7 @@ install_pair() {
 }
 probe() {
   local stage="$1" out="device-results/$1.txt"
-  timeout 180s adb shell am instrument -w -r -e cleanupOverlay true -e from410 "${CLEANUP_FROM_410:-false}" \
+  timeout 180s adb shell am instrument -w -r -e cleanupOverlay true -e from420 "${CLEANUP_FROM_420:-false}" -e from410 "${CLEANUP_FROM_410:-false}" \
     -e class "com.tabula.v3.CleanupOverlayUpgradeTest#$stage" \
     "$app.test/androidx.test.runner.AndroidJUnitRunner" | tr -d '\r' | tee "$out"
   grep -Fx 'INSTRUMENTATION_STATUS_CODE: 0' "$out"
@@ -60,7 +60,7 @@ assert upgraded["recognitions"] == upgraded["requests"] == 0
 assert old["reviews"] == upgraded["reviews"]
 changes = [(a, b) for a, b in zip(old["checked"], upgraded["checked"]) if a != b]
 assert len(old["checked"]) == len(upgraded["checked"]) == 48
-if os.environ.get("CLEANUP_FROM_410") == "true":
+if "true" in (os.environ.get("CLEANUP_FROM_410"), os.environ.get("CLEANUP_FROM_420")):
     assert not changes and old == {k: v for k, v in upgraded.items() if k != "recognitions"}
     assert len(old["selected"]) == 3 and old["selected"] == final["selected"]
 else:
@@ -73,3 +73,9 @@ for field in ("cursor", "retained", "recycled"):
     assert old[field] == upgraded[field] == final[field]
 assert final["recognitions"] == 2 and final["requests"] == 1
 PY
+
+if [[ "${CLEANUP_FROM_420:-false}" == true ]]; then
+  timeout 180s adb shell am instrument -w -r -e class com.tabula.v3.OrganizerUpgradeDeviceTest \
+    "$app.test/androidx.test.runner.AndroidJUnitRunner" | tr -d '\r' | tee device-results/undo.txt
+  grep -Fx 'OK (1 test)' device-results/undo.txt
+fi

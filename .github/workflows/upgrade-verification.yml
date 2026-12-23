@@ -3,6 +3,10 @@ name: Verify overlay upgrade recovery
 on:
   workflow_dispatch:
     inputs:
+      from_420:
+        type: boolean
+        default: false
+        description: 'Verify recovery after install -r from V4.2.0'
       from_410:
         type: boolean
         default: false
@@ -39,6 +43,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     env:
+      CLEANUP_FROM_420: ${{ inputs.from_420 }}
       CLEANUP_FROM_410: ${{ inputs.from_410 }}
       COMPARE_CLEANUP_UI: ${{ inputs.compare_cleanup_ui }}
       MEASURE_SELECTION_WRITES: ${{ inputs.measure_selection_writes }}
