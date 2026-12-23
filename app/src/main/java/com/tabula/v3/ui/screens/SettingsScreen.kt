@@ -172,7 +172,9 @@ fun SettingsScreen(
     stagedCleanupSummary: String = "",  // 暂存清理入口的副标题（如 "12 个来源"）
     onNavigateToRelayReview: () -> Unit = {},  // 导航到系统分享待清记录
     relayPendingCount: Int = 0,  // 待核对记录数
-    scrollState: ScrollState? = null  // 外部传入的滚动状态，用于保持导航返回时的位置
+    scrollState: ScrollState? = null,  // 保持导航返回时的位置
+    onBackupRestored: () -> Unit = {},
+    onHistoryRestore: (List<com.tabula.v3.data.model.ImageFile>) -> Unit = {}
 ) {
     val context = LocalContext.current
     val isDarkTheme = LocalIsDarkTheme.current
@@ -290,6 +292,11 @@ fun SettingsScreen(
             Spacer(modifier = Modifier.height(28.dp))
 
             SectionHeader("整理", textColor)
+            var historyOpen by remember { mutableStateOf(false) }
+            if (historyOpen) OrganizerHistoryDialog({ historyOpen = false }, onHistoryRestore)
+            SettingsItem(Icons.Outlined.CleaningServices, Color(0xFF00897B), "整理历史",
+                "撤销与回收站检查", textColor, secondaryTextColor) { historyOpen = true }
+            OrganizerBackupSection(onBackupRestored)
             Column {
                 SettingsItem(
                     icon = Icons.Outlined.CleaningServices,

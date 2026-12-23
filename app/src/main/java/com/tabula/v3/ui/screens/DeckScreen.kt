@@ -320,6 +320,7 @@ fun DeckScreen(
 
     // ========== 相册归类状态 ==========
     var showCreateAlbumDialog by remember { mutableStateOf(false) }
+    var undoGeneration by remember { mutableStateOf(0L) }
     var showUndoSnackbar by remember { mutableStateOf(false) }
     var undoMessage by remember { mutableStateOf("") }
     
@@ -1168,6 +1169,7 @@ fun DeckScreen(
                             }
                         },
                         onRemove = { image ->
+                            if (showUndoSnackbar && pendingDelete == null) onCommitArchive()
                             // 如果已有待确认的删除操作，先提交它
                             // （它自己的凭证在记录里，不会被这里顶替）
                             commitPendingDelete()
@@ -1186,6 +1188,7 @@ fun DeckScreen(
                             // 显示撤销 Snackbar（延迟执行真正的删除）
                             com.tabula.v3.BurstCommitTestHook.traceUndo { "deck-swipe-accepted key=${image.mediaIdentityKey()}" }
                             undoMessage = "单张：将移入回收站"
+                            undoGeneration++
                             showUndoSnackbar = true
                             
                             markedCount++
@@ -1225,6 +1228,7 @@ fun DeckScreen(
                                 
                                 onAlbumSelect(image.id, image.uri.toString(), album.id)
                                 undoMessage = "已添加到「${album.name}」"
+                                undoGeneration++
                                 showUndoSnackbar = true
                                 // 自动进入下一张
                                 if (currentIndex < currentBatch.lastIndex) {
@@ -1254,6 +1258,7 @@ fun DeckScreen(
                             
                             onAlbumSelect(image.id, image.uri.toString(), album.id)
                             undoMessage = "已添加到「${album.name}」"
+                            undoGeneration++
                             showUndoSnackbar = true
                             
                             // 从当前批次中移除已归类的图片
@@ -1463,6 +1468,7 @@ fun DeckScreen(
             // 撤销 Snackbar（支持归档撤销和删除撤销）
             UndoSnackbar(
                 visible = showUndoSnackbar,
+                operationId = undoGeneration,
                 message = undoMessage,
                 undoText = if (isDeletePending) "撤销单张" else "撤销",
                 onUndo = {
@@ -1594,6 +1600,7 @@ fun DeckScreen(
                     
                     onAlbumSelect(image.id, image.uri.toString(), album.id)
                     undoMessage = "已添加到「${album.name}」"
+                    undoGeneration++
                     showUndoSnackbar = true
                     
                     // 从当前批次中移除已归类的图片
@@ -1638,6 +1645,7 @@ fun DeckScreen(
                     
                     // 显示成功提示
                     undoMessage = "已添加到「$name」"
+                    undoGeneration++
                     showUndoSnackbar = true
                     
                     // 移除当前图片并切换到下一张

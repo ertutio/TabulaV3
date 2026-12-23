@@ -4,7 +4,9 @@ import android.Manifest
 import android.content.Context
 import android.net.Uri
 import android.os.Environment
+import android.provider.MediaStore
 import com.tabula.v3.data.repository.AlbumManager.ArchiveCommitOutcome
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -60,6 +62,15 @@ class ArchiveCommitEvidenceTest {
         albumManager = AlbumManager(context)
     }
 
+    @Test fun cancellationClaimsOnlyTheRequestedAction() {
+        val a = albumManager.queueImageToAlbum(10, sourceUri.toString(), "A", "A")
+        val b = albumManager.queueImageToAlbum(10, sourceUri.toString(), "B", "B")
+        assertEquals(a, albumManager.cancelPendingArchive(a.id))
+        assertNull(albumManager.cancelPendingArchive(a.id))
+        assertEquals(b, albumManager.getLastPendingArchive())
+        assertEquals(b, albumManager.cancelPendingArchive(b.id))
+    }
+
     @After
     fun tearDown() {
         if (::provider.isInitialized) provider.cleanSyntheticFiles()
@@ -104,6 +115,220 @@ class ArchiveCommitEvidenceTest {
     }
 
     @Test
+    fun concurrentCopiesWaitForPendingInsertThenReuseTheSinglePublishedRow() = runBlocking(Dispatchers.IO) {
+        val manager = SystemAlbumSyncManager.getInstance(context)
+        val inserted = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        provider.afterInsert = {
+            provider.afterInsert = null
+            inserted.countDown()
+            check(release.await(10, TimeUnit.SECONDS))
+        }
+        val first = async { manager.copyImageWithEvidence(sourceUri, "Target") }
+        val second = try {
+            assertTrue(inserted.await(10, TimeUnit.SECONDS))
+            // 直接运行到首个挂起点，确保第二个调用已到达事务入口。
+            async(start = CoroutineStart.UNDISPATCHED) {
+                manager.copyImageWithEvidence(sourceUri, "Target")
+            }.also {
+                assertFalse(it.isCompleted)
+                assertEquals(1, provider.insertCalls)
+            }
+        } finally {
+            release.countDown()
+        }
+        val created = requireNotNull(first.await())
+        val reused = requireNotNull(second.await())
+        assertFalse(created.reused)
+        assertTrue(reused.reused)
+        assertEquals(created.uri, reused.uri)
+        assertEquals(1, provider.insertCalls)
+        assertEquals(listOf(created.uri), provider.publishUpdateUris)
+        assertTrue(provider.deleteUris.isEmpty())
+        assertArrayEquals(sourceBytes, sourceFile.readBytes())
+    }
+
+    @Test
+    fun cancelledPublisherRollsBackBeforeNextCopyCanClaimItsRow() = runBlocking(Dispatchers.IO) {
+        val manager = SystemAlbumSyncManager.getInstance(context)
+        val published = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        provider.afterPublish = {
+            provider.afterPublish = null
+            published.countDown()
+            check(release.await(10, TimeUnit.SECONDS))
+        }
+        val first = async { manager.addImageToSystemAlbum(sourceUri, "Target") }
+        val second = try {
+            assertTrue(published.await(10, TimeUnit.SECONDS))
+            async(start = CoroutineStart.UNDISPATCHED) {
+                manager.copyImageWithEvidence(sourceUri, "Target")
+            }.also {
+                assertFalse(it.isCompleted)
+                first.cancel()
+            }
+        } finally {
+            release.countDown()
+        }
+        first.join()
+        assertTrue(first.isCancelled)
+        val survivor = requireNotNull(second.await())
+        assertFalse(survivor.reused)
+        assertEquals(2, provider.publishUpdateUris.size)
+        assertEquals(listOf(provider.publishUpdateUris.first()), provider.deleteUris)
+        assertEquals(survivor.uri, provider.publishUpdateUris.last())
+        assertFalse(survivor.uri in provider.deleteUris)
+        val row = provider.rows.getValue(survivor.uri.lastPathSegment!!.toLong())
+        assertFalse(row.isPending)
+        assertArrayEquals(sourceBytes, row.file.readBytes())
+        assertArrayEquals(sourceBytes, sourceFile.readBytes())
+    }
+
+    @Test
+    fun queuedSdTargetSurvivesRefreshAndNeverReusesMatchingPrimaryCopy() = runBlocking {
+        val sd = "1234-abcd"
+        val path = "Pictures/Tabula/Target"
+        val wrongVolumeCopy = provider.addTargetCandidate(sourceFile.name, sourceBytes)
+        albumManager.refreshAlbumsFromSystem(
+            listOf(LocalImageRepository.SystemBucket("Target", 1, 12L, path, sd))
+        )
+        val action = albumManager.queueImageToAlbum(10L, sourceUri.toString(), "Target", "Target")
+        // 延迟提交之前，列表又刷新为同名主卷桶。
+        albumManager.refreshAlbumsFromSystem()
+        val receipt = albumManager.commitPendingArchiveWithReceipt(action.id)
+
+        assertEquals(ArchiveCommitOutcome.COMMITTED, receipt.outcome)
+        assertFalse(receipt.reused)
+        assertTrue(receipt.evidenceRecorded)
+        assertEquals(257L, receipt.byteCount)
+        assertEquals(listOf(MediaStore.Images.Media.getContentUri(sd)), provider.insertCollections)
+        val inserted = requireNotNull(provider.insertedTargetUri)
+        assertEquals(sd, inserted.pathSegments.first())
+        assertEquals(inserted.toString(), receipt.destinationUri)
+        assertEquals(receipt.destinationUri, albumManager.copyEvidenceStore.loadAll().getValue(sourceUri.toString()).destinationUri)
+        val row = provider.rows.getValue(inserted.lastPathSegment!!.toLong())
+        assertEquals("$path/", row.relativePath)
+        assertFalse(row.isPending)
+        assertArrayEquals(sourceBytes, row.file.readBytes())
+        assertFalse(wrongVolumeCopy in provider.openReadUris)
+        assertTrue(provider.deleteUris.isEmpty())
+        assertArrayEquals(sourceBytes, sourceFile.readBytes())
+    }
+
+    @Test
+    fun verifiedSdReuseDoesNotIncrementAlbumCountDuringBatch() = runBlocking {
+        val copy = provider.addTargetCandidate(
+            sourceFile.name, sourceBytes, volumeName = "1234-abcd",
+            bucketName = "Travel", relativePath = "DCIM/Travel/"
+        )
+        albumManager.refreshAlbumsFromSystem()
+        val action = albumManager.queueImageToAlbum(10L, sourceUri.toString(), "Travel", "Travel")
+        albumManager.queueImageToAlbum(10L, sourceUri.toString(), "Travel", "Travel")
+
+        val receipt = albumManager.commitPendingArchiveWithReceipt(action.id)
+
+        assertEquals(ArchiveCommitOutcome.COMMITTED, receipt.outcome)
+        assertTrue(receipt.reused)
+        assertTrue(receipt.evidenceRecorded)
+        assertEquals(copy.toString(), receipt.destinationUri)
+        assertEquals(1, albumManager.albums.value.single { it.name == "Travel" }.imageCount)
+        assertEquals(0, provider.insertCalls)
+        assertTrue(provider.openWriteUris.isEmpty())
+        assertTrue(provider.deleteUris.isEmpty())
+        assertNotNull(albumManager.cancelLastPendingArchive())
+    }
+
+    @Test
+    fun noSnapshotRejectsAmbiguousWritesAndEvidenceEvenWithAReusableCopy() = runBlocking {
+        val manager = SystemAlbumSyncManager.getInstance(context)
+        val matching = provider.addTargetCandidate(sourceFile.name, sourceBytes, volumeName = "1234-abcd")
+        assertNull(manager.copyImageWithEvidence(sourceUri, "Target"))
+        val result = manager.addImageToSystemAlbumOutcome(sourceUri, "Target")
+        assertEquals(SystemAlbumSyncManager.MediaTransferOutcome.FAILED, result.outcome)
+        assertNull(manager.addImageToSystemAlbum(sourceUri, "Target", "new-name.jpg"))
+        assertEquals(matching, manager.addImageToSystemAlbum(sourceUri, "Target"))
+        assertEquals(0, provider.insertCalls)
+        assertTrue(provider.openWriteUris.isEmpty())
+        assertTrue(provider.deleteUris.isEmpty())
+        assertTrue(albumManager.copyEvidenceStore.loadAll().isEmpty())
+    }
+
+    @Test
+    fun mergedNamesFailWithoutGuessingACopyDestination() = runBlocking {
+        provider.addTargetCandidate("other.jpg", sourceBytes, volumeName = "1234-abcd")
+        albumManager.refreshAlbumsFromSystem()
+        val action = albumManager.queueImageToAlbum(10L, sourceUri.toString(), "Target", "Target")
+
+        val receipt = albumManager.commitPendingArchiveWithReceipt(action.id)
+        val batch = albumManager.copyImagesByIdentity(listOf("external_primary|10"), "Target")
+
+        assertEquals(ArchiveCommitOutcome.COPY_FAILED, receipt.outcome)
+        assertTrue(receipt.ambiguousTarget)
+        assertTrue(batch.ambiguousTarget)
+        assertEquals(1, batch.failedCount)
+        assertTrue(copyImagesResultMessage(batch).contains("同名"))
+        assertEquals(0, provider.insertCalls)
+        assertTrue(albumManager.copyEvidenceStore.loadAll().isEmpty())
+        assertTrue(provider.deleteUris.isEmpty())
+    }
+
+    @Test
+    fun unknownOrUnavailableVolumeNeverFallsBackToPrimary() = runBlocking {
+        val sdCollection = MediaStore.Images.Media.getContentUri("1234-abcd")
+        provider.queryExceptionFor = { if (it == sdCollection) SecurityException("card unavailable") else null }
+        for (volume in listOf(null, "external", "1234-abcd")) {
+            albumManager.refreshAlbumsFromSystem(
+                listOf(LocalImageRepository.SystemBucket("Target", 1, 12L, "Pictures/Target", volume))
+            )
+            val action = albumManager.queueImageToAlbum(10L, sourceUri.toString(), "Target", "Target")
+            val receipt = albumManager.commitPendingArchiveWithReceipt(action.id)
+            assertEquals(ArchiveCommitOutcome.COPY_FAILED, receipt.outcome)
+        }
+        assertTrue(sdCollection in provider.queryUris)
+        assertEquals(0, provider.insertCalls)
+        assertTrue(provider.deleteUris.isEmpty())
+        assertTrue(albumManager.copyEvidenceStore.loadAll().isEmpty())
+        assertArrayEquals(sourceBytes, sourceFile.readBytes())
+    }
+
+    @Test
+    fun insertionReturningAnotherVolumeIsNeitherWrittenNorDeleted() = runBlocking {
+        provider.insertVolumeOverride = "external_primary"
+        albumManager.refreshAlbumsFromSystem(
+            listOf(LocalImageRepository.SystemBucket("Target", 1, 12L, "DCIM/Target", "1234-abcd"))
+        )
+        val action = albumManager.queueImageToAlbum(10L, sourceUri.toString(), "Target", "Target")
+
+        val receipt = albumManager.commitPendingArchiveWithReceipt(action.id)
+
+        assertEquals(ArchiveCommitOutcome.COPY_FAILED, receipt.outcome)
+        assertFalse(receipt.evidenceRecorded)
+        assertNull(receipt.destinationUri)
+        assertEquals(1, provider.insertCalls)
+        assertTrue(provider.openWriteUris.isEmpty())
+        assertTrue(provider.deleteUris.isEmpty())
+        assertTrue(albumManager.copyEvidenceStore.loadAll().isEmpty())
+        assertArrayEquals(sourceBytes, sourceFile.readBytes())
+    }
+
+    @Test
+    fun destinationMovedAtPublicationCannotAuthorizeSourceCleanup() = runBlocking {
+        provider.afterPublish = {
+            provider.rows.getValue(provider.insertedTargetUri!!.lastPathSegment!!.toLong()).relativePath = "DCIM/Elsewhere/"
+        }
+        val action = albumManager.queueImageToAlbum(10L, sourceUri.toString(), "Target", "Target")
+
+        val receipt = albumManager.commitPendingArchiveWithReceipt(action.id)
+
+        assertEquals(ArchiveCommitOutcome.COPY_FAILED, receipt.outcome)
+        assertEquals(1, provider.publishUpdateUris.size)
+        assertTrue(provider.deleteUris.isEmpty())
+        assertTrue(albumManager.copyEvidenceStore.loadAll().isEmpty())
+        assertTrue(albumManager.getSourceImagesForAlbum("Target").isEmpty())
+        assertArrayEquals(sourceBytes, sourceFile.readBytes())
+    }
+
+    @Test
     fun copyFailureLeavesNoLedgerOrSourceRecord() = runBlocking {
         val action = albumManager.queueImageToAlbum(1L, sourceUri.toString(), "Target", "Target")
         provider.failSourceReadOpen = true
@@ -126,9 +351,11 @@ class ArchiveCommitEvidenceTest {
         })
         val action = albumManager.queueImageToAlbum(1L, sourceUri.toString(), "Target", "Target")
 
-        val outcome = albumManager.commitPendingArchive(action.id)
+        val receipt = albumManager.commitPendingArchiveWithReceipt(action.id)
 
-        assertEquals(ArchiveCommitOutcome.COMMITTED, outcome)
+        assertEquals(ArchiveCommitOutcome.COMMITTED, receipt.outcome)
+        assertFalse(receipt.evidenceRecorded)
+        assertEquals(provider.insertedTargetUri.toString(), receipt.destinationUri)
         assertNotNull(provider.insertedTargetUri)
         assertFalse(provider.rows.getValue(provider.insertedTargetUri!!.lastPathSegment!!.toLong()).isPending)
         assertTrue(albumManager.copyEvidenceStore.loadAll().isEmpty())

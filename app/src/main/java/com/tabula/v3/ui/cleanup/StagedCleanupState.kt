@@ -45,6 +45,7 @@ internal class StagedCleanupState(private val preferences: AppPreferences) {
 
     /** Returning from the relay, a permission refresh or undo must not select a different photo. */
     fun refresh(library: List<ImageFile>, recycled: List<ImageFile>) {
+        retainedKeys = preferences.stagedCleanupRetainedIdentityKeys
         if (sourceDraft != null) sources = StagedCleanupRules.availableSources(library)
         if (!preferences.hasStagedCleanupSourceChoice) return
         val selectedSources = preferences.stagedCleanupSourceKeys.mapNotNull { raw ->

@@ -163,6 +163,7 @@ import com.tabula.v3.ui.components.isBackdropLiquidGlassSupported
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.CancellationException
@@ -1361,7 +1362,7 @@ private fun TabulaApp(
      * T02c：恢复（单条/批量共用）——单次对账、单次核验、逐项决策、共享记录事务。
      * UNKNOWN 保留在回收站，MISSING 清除死记录且不入图库，仅 PRESENT 恢复进图库。
      */
-    fun restoreImagesInOneTransaction(images: List<ImageFile>, undo: BatchRecycleUndo? = null) {
+    fun restoreImagesInOneTransaction(images: List<ImageFile>, undo: BatchRecycleUndo? = null, history: Boolean = false) {
         if (images.isEmpty() || isDeletingRecycleBin || deletePermissionInFlight) return
         if (undo != null) batchUndoInFlight = true
         scope.launch {
@@ -1414,13 +1415,15 @@ private fun TabulaApp(
                     when (decideRestoreAction(image.uri, verification)) {
                         RestoreDecision.PROCEED_RESTORE -> {
                             val visible = visibleByIdentity[image.mediaIdentityKey()]
-                            if (visible != null && (undo == null || visible.uri == image.uri)) {
+                            if (visible != null && (undo == null || visible.uri == image.uri) &&
+                                (!history || com.tabula.v3.data.repository.binHealth(image, emptySet(), verification, visible) ==
+                                    com.tabula.v3.data.repository.BinHealth.CURRENT)) {
                                 restorable += image
                             } else {
                                 keptUnknown++
                             }
                         }
-                        RestoreDecision.DROP_MISSING -> missing += image
+                        RestoreDecision.DROP_MISSING -> if (history) keptUnknown++ else missing += image
                         RestoreDecision.KEEP_UNKNOWN -> keptUnknown++
                     }
                 }
@@ -1479,7 +1482,11 @@ private fun TabulaApp(
                     }
                 }
                 // 恢复改变软删除集合，推荐派生集合同步失效（与移除路径对称）。
-                if (restored.isNotEmpty()) recommendationEngine.invalidateSimilarGroupCache()
+                if (restored.isNotEmpty()) {
+                    recommendationEngine.invalidateSimilarGroupCache()
+                    com.tabula.v3.data.repository.OrganizerHistory.record(context, "已恢复到图库 · ${restored.size} 张",
+                        restored.take(3).joinToString("、") { it.displayName })
+                }
                 // 重新查询媒体与持久回收站，统一刷新照片、相册数量和封面。
                 if (removed.isNotEmpty() || alreadyRestored > 0) recycleBinLoadRevision++
                 if (undo != null) {
@@ -1667,7 +1674,8 @@ private fun TabulaApp(
             // 从 PendingArchive 的 (imageUri 卷, imageId) 解析完整身份
             val archivedImage = ArchiveIdentityRules.findInSnapshot(action, snapshot)
 
-            val outcome = albumManager.commitPendingArchive(action.id)
+            val receipt = albumManager.commitPendingArchiveWithReceipt(action.id)
+            val outcome = receipt.outcome
             // 记账决策走 DeferredActionLedger（测试与生产同一条路径）：
             // 只有 COMMITTED 且发起时的会话/批次仍有效才计入
             if (tracksRoundIntent) {
@@ -1680,13 +1688,33 @@ private fun TabulaApp(
                 )
             }
             when (outcome) {
-                AlbumManager.ArchiveCommitOutcome.COMMITTED -> Unit  // 记账已在上面处理
-                AlbumManager.ArchiveCommitOutcome.COPY_FAILED ->
-                    Toast.makeText(context, "归档失败，照片未复制", Toast.LENGTH_LONG).show()
+                AlbumManager.ArchiveCommitOutcome.COMMITTED,
+                AlbumManager.ArchiveCommitOutcome.COPY_FAILED -> {
+                    val result = when {
+                        receipt.ambiguousTarget -> "多个位置有同名图集，未复制"
+                        outcome == AlbumManager.ArchiveCommitOutcome.COPY_FAILED -> "未能确认归档成功"
+                        receipt.reused -> "已复用副本"
+                        else -> "已新建副本"
+                    }
+                    val detail = if (receipt.destinationUri == null) "原图已保留" else
+                        "${receipt.byteCount} 字节 · ${receipt.destinationUri}" +
+                            if (receipt.evidenceRecorded) "" else " · 未保存副本凭证"
+                    val saved = com.tabula.v3.data.repository.OrganizerHistory.record(context,
+                        "$result · ${action.albumName}", "${archivedImage?.displayName ?: action.imageId}\n$detail")
+                    Toast.makeText(context, "$result · ${action.albumName}" +
+                        if (saved) "" else "（历史未保存）", Toast.LENGTH_SHORT).show()
+                }
                 AlbumManager.ArchiveCommitOutcome.NOT_CLAIMED ->
                     android.util.Log.w("TabulaApp", "Archive action not claimed (already committed/cancelled): ${action.id}")
             }
         }
+    }
+
+    val pendingArchive = remember { mutableStateOf<((Boolean) -> Unit)?>(null) }
+    fun settleArchive(commit: Boolean) {
+        val action = pendingArchive.value ?: return
+        pendingArchive.value = null
+        action(commit)
     }
 
     LaunchedEffect(currentScreen) {
@@ -1873,26 +1901,16 @@ private fun TabulaApp(
             albums = albums,
             systemBuckets = systemBuckets,
             onAlbumSelect = { imageId, imageUri, albumId ->
-                 scope.launch {
-                     // 先提交之前的 pending action（如果有）
-                     // 这样快速连续归档时，前一个会被自动提交
-                     albumManager.getLastPendingArchive()?.let {
-                         commitPendingArchiveWithFeedback(it)
-                     }
-                     
-                     // 加入新的 pending action（不立即复制）。
-                     // #90 第四轮：把**发起这一刻**的会话/批次标识绑进动作，
-                     // 等 Snackbar 超时才提交时才有得比对——不能等到提交那一刻
-                     // 再去读当前批次，那时可能已经换批了。
-                     val album = albums.find { it.id == albumId }
-                     albumManager.queueImageToAlbum(
-                         imageId = imageId,
-                         imageUri = imageUri,
-                         albumId = albumId,
-                         albumName = album?.name ?: albumId,
-                         intentTicket = capturedTicket()
-                     )
-                 }
+                settleArchive(commit = true)
+                val album = albums.find { it.id == albumId }
+                val action = albumManager.queueImageToAlbum(
+                    imageId, imageUri, albumId, album?.name ?: albumId, capturedTicket(),
+                    album?.copyTarget ?: com.tabula.v3.data.model.AlbumCopyTarget(null, null)
+                )
+                pendingArchive.value = { commit ->
+                    if (commit) commitPendingArchiveWithFeedback(action)
+                    else albumManager.cancelPendingArchive(action.id)
+                }
             },
             onCreateAlbum = { name, color, emoji ->
                 scope.launch {
@@ -1907,45 +1925,31 @@ private fun TabulaApp(
                 }
             },
             onCreateAlbumAndClassify = { name, color, emoji, image ->
-                scope.launch {
+                settleArchive(commit = true)
+                val ticket = capturedTicket()
+                val creation = scope.async {
                     try {
-                        // 先提交之前的 pending action（如果有）
-                        albumManager.getLastPendingArchive()?.let {
-                            commitPendingArchiveWithFeedback(it)
-                        }
-                        
-                        // 1. 创建图集
-                        val newAlbum = albumManager.createAlbum(name, color, emoji)
-                        // 2. 将图片加入待归档队列
-                        albumManager.queueImageToAlbum(
-                            imageId = image.id,
-                            imageUri = image.uri.toString(),
-                            albumId = newAlbum.id,
-                            albumName = newAlbum.name,
-                            intentTicket = capturedTicket()
+                        albumManager.createAlbum(name, color, emoji)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        Toast.makeText(context, "创建图集失败，原图已保留", Toast.LENGTH_LONG).show()
+                        null
+                    }
+                }
+                // Undo cancels the copy, even when the new album is still being created.
+                pendingArchive.value = { commit ->
+                    if (commit) scope.launch {
+                        val album = creation.await() ?: return@launch
+                        val action = albumManager.queueImageToAlbum(
+                            image.id, image.uri.toString(), album.id, album.name, ticket, album.copyTarget
                         )
-                    } catch (e: Exception) {
-                        Log.e("TabulaApp", "Failed to create album and classify: $name", e)
-                        withContext(Dispatchers.Main) {
-                            Toast.makeText(context, "创建图集失败: ${e.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
-                        }
+                        commitPendingArchiveWithFeedback(action)
                     }
                 }
             },
-            onUndoAlbumAction = {
-                scope.launch {
-                    // 取消待执行的归档操作（图片还没被复制，所以无需删除）
-                    albumManager.cancelLastPendingArchive()
-                }
-            },
-            onCommitArchive = {
-                scope.launch {
-                    // Snackbar 消失时提交归档，执行真正的复制
-                    albumManager.getLastPendingArchive()?.let {
-                        commitPendingArchiveWithFeedback(it)
-                    }
-                }
-            },
+            onUndoAlbumAction = { settleArchive(commit = false) },
+            onCommitArchive = { settleArchive(commit = true) },
             onReorderAlbums = { newOrder ->
                 scope.launch {
                     albumManager.reorderAlbums(newOrder)
@@ -2325,6 +2329,11 @@ private fun TabulaApp(
                 if (preferences.stagedCleanupSourceKeys.isEmpty()) "" else
                     "${preferences.stagedCleanupSourceKeys.size} 个来源"
             } else "",
+            onBackupRestored = {
+                pinnedAlbumNames = preferences.pinnedAlbumNames
+                staged.refresh(allImages, deletedImages)
+            },
+            onHistoryRestore = { restoreImagesInOneTransaction(it, history = true) },
             onNavigateToRelayReview = {
                 relayReviewOrigin = AppScreen.SETTINGS
                 relayRevision++
@@ -2396,38 +2405,42 @@ private fun TabulaApp(
                 }
             },
             onRemoveMark = { row ->
-                // 审计 #85：撤销/重试失败时保留页面状态并提示，不当作已完成
-                val result = RelayReviewController(shareRelayStore).undo(row.mark)
-                when (result) {
-                    is ShareRelayStore.WriteResult.Ok -> {
-                        Toast.makeText(context, "标记已移除", Toast.LENGTH_SHORT).show()
-                        relayRevision++
-                    }
-                    is ShareRelayStore.WriteResult.Failed -> {
-                        Toast.makeText(
-                            context,
-                            "标记移除失败：${result.reason}，记录已保留，可重试",
-                            Toast.LENGTH_LONG
-                        ).show()
+                scope.launch {
+                    // 审计 #85：撤销/重试失败时保留页面状态并提示，不当作已完成
+                    val result = withContext(Dispatchers.IO) { RelayReviewController(shareRelayStore).undo(row.mark) }
+                    when (result) {
+                        is ShareRelayStore.WriteResult.Ok -> {
+                            Toast.makeText(context, "标记已移除", Toast.LENGTH_SHORT).show()
+                            relayRevision++
+                        }
+                        is ShareRelayStore.WriteResult.Failed -> {
+                            Toast.makeText(
+                                context,
+                                "标记移除失败：${result.reason}，记录已保留，可重试",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
                     }
                 }
             },
             onChooseImage = { row, chosen ->
-                val result = RelayReviewController(shareRelayStore).manualConfirm(row.mark, chosen)
-                Toast.makeText(
-                    context,
-                    when (result) {
-                        is ShareRelayStore.WriteResult.Ok -> {
-                            // 确认后按身份去重：同一张只留一条
-                            val total = shareRelayStore.load()
-                            "已关联原图，共 ${total.size} 条记录"
-                        }
-                        is ShareRelayStore.WriteResult.Failed ->
-                            "确认失败：${result.reason}，原记录保留"
-                    },
-                    Toast.LENGTH_LONG
-                ).show()
-                relayRevision++
+                scope.launch {
+                    val result = withContext(Dispatchers.IO) { RelayReviewController(shareRelayStore).manualConfirm(row.mark, chosen) }
+                    Toast.makeText(
+                        context,
+                        when (result) {
+                            is ShareRelayStore.WriteResult.Ok -> {
+                                // 确认后按身份去重：同一张只留一条
+                                val total = withContext(Dispatchers.IO) { shareRelayStore.load() }
+                                "已关联原图，共 ${total.size} 条记录"
+                            }
+                            is ShareRelayStore.WriteResult.Failed ->
+                                "确认失败：${result.reason}，原记录保留"
+                        },
+                        Toast.LENGTH_LONG
+                    ).show()
+                    relayRevision++
+                }
             },
             onNavigateBack = { currentScreen = relayReviewOrigin }
         )

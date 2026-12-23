@@ -2,8 +2,10 @@ package com.tabula.v3.data.repository
 
 import android.content.Context
 import android.net.Uri
+import android.provider.MediaStore
 import android.util.Log
 import com.tabula.v3.data.model.Album
+import com.tabula.v3.data.model.AlbumCopyTarget
 import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.data.model.AlbumActionType
 import com.tabula.v3.data.model.AlbumMapping
@@ -124,7 +126,8 @@ class AlbumManager(private val context: Context) {
          * 旧动作会把统计记到新批次上。所以标识必须在排队时随动作一起带走。
          */
         val intentTicket: com.tabula.v3.data.balance.Ticket =
-            com.tabula.v3.data.balance.Ticket.None
+            com.tabula.v3.data.balance.Ticket.None,
+        val copyTarget: AlbumCopyTarget? = null
     )
     
     // 待执行队列（栈结构，后进先撤销）
@@ -216,6 +219,7 @@ class AlbumManager(private val context: Context) {
             order = maxOrder + 1,
             isSyncEnabled = true,
             systemAlbumPath = relativePath,
+            copyTarget = AlbumCopyTarget(MediaStore.VOLUME_EXTERNAL_PRIMARY, relativePath),
             imageCount = 0
         )
 
@@ -566,7 +570,9 @@ class AlbumManager(private val context: Context) {
         Log.d(TAG, "Copying image $imageId to bucket: $albumId")
         
         // 复制图片到目标 bucket（不是移动）
-        val newUri = syncManager.addImageToSystemAlbum(uri, albumId)
+        val newUri = syncManager.copyImageWithEvidence(
+            uri, albumId, copyTarget = _albums.value.find { it.id == albumId }?.copyTarget
+        )?.uri
         
         if (newUri != null) {
             Log.d(TAG, "Successfully copied image to $albumId, newUri: $newUri")
@@ -716,13 +722,19 @@ class AlbumManager(private val context: Context) {
 
         // C1/T03-MOVECOPY-IDENTITY：与移动同口径——按完整身份解析确认行，
         // 每行复制各自的卷限定源；失效选择跳过，不回退同数值 ID 的另一卷。
+        val albumsAtSelection = _albums.value
+        val copyTarget = albumsAtSelection.find { it.id == toAlbumId }?.copyTarget
+            ?: if (albumsAtSelection.isEmpty()) null else AlbumCopyTarget(null, null)
         val keySet = selectedIdentityKeys.toSet()
         val resolvedRows = imageRepository.getAllImages().filter { it.mediaIdentityKey() in keySet }
+        if (copyTarget?.ambiguous == true) {
+            return@withContext CopyImagesResult(0, 0, resolvedRows.size, selectedIdentityKeys.size, ambiguousTarget = true)
+        }
         var copiedCount = 0
         var permissionBlockedCount = 0
         var failedCount = 0
         for (image in resolvedRows) {
-            when (syncManager.addImageToSystemAlbumOutcome(image.uri, toAlbumId).outcome) {
+            when (syncManager.addImageToSystemAlbumOutcome(image.uri, toAlbumId, copyTarget = copyTarget).outcome) {
                 SystemAlbumSyncManager.MediaTransferOutcome.SUCCEEDED -> copiedCount++
                 SystemAlbumSyncManager.MediaTransferOutcome.NEEDS_PERMISSION -> permissionBlockedCount++
                 SystemAlbumSyncManager.MediaTransferOutcome.FAILED -> failedCount++
@@ -802,10 +814,11 @@ class AlbumManager(private val context: Context) {
         
         Log.d(TAG, "Copying ${imageIds.size} images to $toAlbumId")
         
+        val copyTarget = _albums.value.find { it.id == toAlbumId }?.copyTarget
         val images = imageRepository.getAllImages()
         for (imageId in imageIds) {
             val image = images.find { it.id == imageId } ?: continue
-            syncManager.addImageToSystemAlbum(image.uri, toAlbumId)
+            syncManager.copyImageWithEvidence(image.uri, toAlbumId, copyTarget = copyTarget)
         }
         
         // 刷新图集列表
@@ -829,7 +842,13 @@ class AlbumManager(private val context: Context) {
         try {
             // 1. 从系统相册获取所有 bucket（优先使用预加载数据，避免重复查询）
             // T03：bucket 层身份为 (卷, 路径)；Album 消费者簇未迁移前在此显式按显示名合并。
-            val systemBuckets = mergeBucketsByName(preloadedBuckets ?: imageRepository.getAllBucketsWithInfo())
+            val rawBuckets = preloadedBuckets ?: imageRepository.getAllBucketsWithInfo()
+            val systemBuckets = mergeBucketsByName(rawBuckets)
+            // 展示仍按名称合并。写入位置必须唯一，不能拼接来自不同桶的卷和路径。
+            val copyTargets = rawBuckets.groupBy { it.name }.mapValues { (_, buckets) ->
+                buckets.map { AlbumCopyTarget(it.volumeName, it.relativePath?.trimEnd('/')) }
+                    .distinct().singleOrNull() ?: AlbumCopyTarget(null, null, ambiguous = true)
+            }
             val systemBucketNames = systemBuckets.map { it.name }.toSet()
             
             // 2. 加载本地元数据
@@ -857,6 +876,7 @@ class AlbumManager(private val context: Context) {
                     createdAt = meta?.createdAt ?: System.currentTimeMillis(),
                     imageCount = bucket.imageCount,
                     systemAlbumPath = bucket.relativePath,
+                    copyTarget = copyTargets.getValue(bucket.name),
                     isSyncEnabled = true,  // 系统相册集成后，所有都是"已同步"状态
                     syncMode = SyncMode.MOVE,
                     isHidden = meta?.isHidden ?: false
@@ -882,6 +902,7 @@ class AlbumManager(private val context: Context) {
                         createdAt = meta.createdAt,
                         imageCount = 0,  // 空图集
                         systemAlbumPath = relativePath,
+                        copyTarget = AlbumCopyTarget(MediaStore.VOLUME_EXTERNAL_PRIMARY, relativePath),
                         isSyncEnabled = true,
                         syncMode = SyncMode.MOVE,
                         isHidden = meta.isHidden
@@ -1312,7 +1333,8 @@ class AlbumManager(private val context: Context) {
         val copiedCount: Int,
         val permissionBlockedCount: Int,
         val failedCount: Int,
-        val requestedCount: Int
+        val requestedCount: Int,
+        val ambiguousTarget: Boolean = false
     )
 
     // ========== 延迟执行归档功能（撤销核心） ==========
@@ -1330,7 +1352,8 @@ class AlbumManager(private val context: Context) {
         imageUri: String,
         albumId: String,
         albumName: String,
-        intentTicket: com.tabula.v3.data.balance.Ticket = com.tabula.v3.data.balance.Ticket.None
+        intentTicket: com.tabula.v3.data.balance.Ticket = com.tabula.v3.data.balance.Ticket.None,
+        copyTarget: AlbumCopyTarget? = _albums.value.find { it.id == albumId }?.copyTarget
     ): PendingArchive {
         val action = PendingArchive(
             id = UUID.randomUUID().toString(),
@@ -1338,7 +1361,8 @@ class AlbumManager(private val context: Context) {
             imageUri = imageUri,
             albumId = albumId,
             albumName = albumName,
-            intentTicket = intentTicket
+            intentTicket = intentTicket,
+            copyTarget = copyTarget
         )
         pendingArchiveQueue.add(action)
         Log.d(TAG, "Queued image for archive: imageId=$imageId -> album='$albumName' (pending, not copied yet)")
@@ -1353,14 +1377,19 @@ class AlbumManager(private val context: Context) {
      * 
      * @return 被撤销的操作信息，如果队列为空返回 null
      */
-    fun cancelLastPendingArchive(): PendingArchive? {
+    fun cancelLastPendingArchive(): PendingArchive? = cancelPendingArchive(null)
+
+    internal fun cancelPendingArchive(actionId: String?): PendingArchive? {
         // 使用 synchronized 保证 isEmpty 检查和 removeAt 操作的原子性
         synchronized(pendingArchiveQueue) {
             if (pendingArchiveQueue.isEmpty()) {
                 Log.d(TAG, "No pending archive to cancel")
                 return null
             }
-            val cancelled = pendingArchiveQueue.removeAt(pendingArchiveQueue.lastIndex)
+            val index = if (actionId == null) pendingArchiveQueue.lastIndex
+                else pendingArchiveQueue.indexOfFirst { it.id == actionId }
+            if (index < 0) return null
+            val cancelled = pendingArchiveQueue.removeAt(index)
             Log.d(TAG, "Cancelled pending archive: imageId=${cancelled.imageId} -> album='${cancelled.albumName}'")
             // T10 收尾（2026-11-09）：队尾撤销清空队列同样完成批次对账——
             // 撤销入口不经过 commitPendingArchive，既有脏标记（同批次先前的
@@ -1380,6 +1409,18 @@ class AlbumManager(private val context: Context) {
      */
     enum class ArchiveCommitOutcome { COMMITTED, COPY_FAILED, NOT_CLAIMED }
 
+    data class ArchiveReceipt(
+        val outcome: ArchiveCommitOutcome,
+        val destinationUri: String? = null,
+        val byteCount: Long = 0,
+        val reused: Boolean = false,
+        val evidenceRecorded: Boolean = false,
+        val ambiguousTarget: Boolean = false
+    )
+
+    suspend fun commitPendingArchive(actionId: String): ArchiveCommitOutcome =
+        commitPendingArchiveWithReceipt(actionId).outcome
+
     /**
      * 提交待归档操作，执行真正的复制
      *
@@ -1390,17 +1431,17 @@ class AlbumManager(private val context: Context) {
      *
      * @param actionId 要提交的操作 ID
      */
-    suspend fun commitPendingArchive(actionId: String): ArchiveCommitOutcome = withContext(Dispatchers.IO) {
+    suspend fun commitPendingArchiveWithReceipt(actionId: String): ArchiveReceipt = withContext(Dispatchers.IO) {
         val action = claimPendingArchive(actionId)
         if (action == null) {
             Log.w(TAG, "Pending archive not claimed: $actionId (might have been committed or cancelled)")
-            return@withContext ArchiveCommitOutcome.NOT_CLAIMED
+            return@withContext ArchiveReceipt(ArchiveCommitOutcome.NOT_CLAIMED)
         }
 
         Log.d(TAG, "Committing archive: imageId=${action.imageId} -> album='${action.albumName}'")
 
         val uri = Uri.parse(action.imageUri)
-        val evidence = syncManager.copyImageWithEvidence(uri, action.albumId)
+        val evidence = syncManager.copyImageWithEvidence(uri, action.albumId, copyTarget = action.copyTarget)
 
         if (evidence == null) {
             Log.e(TAG, "Failed to copy image to ${action.albumName}; source retained")
@@ -1409,7 +1450,10 @@ class AlbumManager(private val context: Context) {
             // 置下的脏标记会滞留，图集计数保持增量值直到下一次无关刷新。
             val batchDrainedOnFailure = synchronized(pendingArchiveQueue) { pendingArchiveQueue.isEmpty() }
             if (batchDrainedOnFailure) reconcileAlbumsIfDirty()
-            return@withContext ArchiveCommitOutcome.COPY_FAILED
+            return@withContext ArchiveReceipt(
+                ArchiveCommitOutcome.COPY_FAILED,
+                ambiguousTarget = action.copyTarget?.ambiguous == true
+            )
         }
 
         val recorded = copyEvidenceStore.put(
@@ -1433,10 +1477,16 @@ class AlbumManager(private val context: Context) {
         usageTracker.recordUsage(action.albumId)
 
         // T10：目标图集增量计数即时新鲜；批次末尾（队列清空）做一次全库对账
-        applyIncrementalAlbumsCountAfterArchive(action.albumName)
+        if (!evidence.reused) applyIncrementalAlbumsCountAfterArchive(action.albumName)
         val batchDrained = synchronized(pendingArchiveQueue) { pendingArchiveQueue.isEmpty() }
         if (batchDrained) reconcileAlbumsIfDirty()
-        return@withContext ArchiveCommitOutcome.COMMITTED
+        return@withContext ArchiveReceipt(
+            ArchiveCommitOutcome.COMMITTED,
+            destinationUri = evidence.uri.toString(),
+            byteCount = evidence.byteCount,
+            reused = evidence.reused,
+            evidenceRecorded = recorded
+        )
     }
 
     // ========== T10：连续归档增量计数 + 批次末统计对账（TC45–TC47） ==========
@@ -1563,7 +1613,7 @@ internal fun moveImagesResultMessage(result: AlbumManager.MoveImagesResult): Str
     )
 
 internal fun copyImagesResultMessage(result: AlbumManager.CopyImagesResult): String =
-    transferResultMessage(
+    if (result.ambiguousTarget) "多个位置有同名图集，未复制，原图已保留" else transferResultMessage(
         doneVerb = "已复制",
         doneCount = result.copiedCount,
         permissionBlockedCount = result.permissionBlockedCount,
