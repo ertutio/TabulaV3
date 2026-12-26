@@ -9,6 +9,9 @@ import androidx.compose.ui.unit.IntRect
 /** Read-only observation of the archive list, enabled by the device test on the main thread. */
 internal object ArchiveSheetListProbe {
     var enabled = false
+    var stream = ""
+    var openedPhotoKey: String? = null
+    var incoming: String? = null
     var active: Sheet? = null
     var backdrop: (() -> Backdrop?)? = null
 
@@ -31,6 +34,15 @@ internal object ArchiveSheetListProbe {
         private val state: LazyListState,
         val bitmapPreparation: () -> BitmapPreparation
     ) {
+        fun rowCounts(): Pair<Int, Int> {
+            val layout = state.layoutInfo
+            val rows = layout.visibleItemsInfo.filter {
+                it.key is String && it.key != "create_new" && it.key != "recent_albums" &&
+                    it.offset < layout.viewportEndOffset && it.offset + it.size > layout.viewportStartOffset
+            }
+            val full = rows.count { it.offset >= layout.viewportStartOffset && it.offset + it.size <= layout.viewportEndOffset }
+            return full to (rows.size - full)
+        }
         fun snapshot(): Snapshot? {
             if (!view.isAttachedToWindow || !view.isShown || !view.hasWindowFocus()) return null
             val token = view.windowToken ?: return null

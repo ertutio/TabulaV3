@@ -90,19 +90,93 @@ class EmptyAlbumDeletionTest {
         assertFalse(restarted.albums.value.any { it.id == dir.name })
     }
 
+    @Test fun obsoleteProjectionCannotResurrectAnAlreadyDeletedEmptyAlbum() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val manager = AlbumManager(app)
+        val dir = album()
+        manager.setAlbumExcludedFromRecommend(dir.name, true)
+        val buckets = emptyList<LocalImageRepository.SystemBucket>()
+        manager.publishProjection(manager.prepareProjection(buckets))
+        val stale = manager.prepareProjection(buckets)
+        assertTrue(manager.albums.value.any { it.name == dir.name })
+        assertTrue(manager.deleteEmptyAlbum(dir.name))
+        assertFalse(manager.albums.value.any { it.name == dir.name })
+        assertFalse(dir.exists())
+        manager.publishProjection(stale)
+        assertFalse(manager.albums.value.any { it.name == dir.name })
+        assertFalse(dir.name in manager.getExcludedAlbumIds())
+        val restarted = AlbumManager(app)
+        restarted.initialize(buckets)
+        assertFalse(restarted.albums.value.any { it.name == dir.name })
+    }
+
     @Test fun conflictingMetadataWriteCannotBeOverwrittenOrReportedAsSuccess() = runBlocking {
         val app = RuntimeEnvironment.getApplication()
         val file = File(app.filesDir, "albums_metadata.json")
         val albums = AlbumManager(app)
-        val newer = """[{"name":"empty"},{"name":"added"}]"""
-        file.writeText("""[{"name":"empty"}]""")
-        assertFalse(albums.removeEmptyAlbumRecord("empty") {
+        val dir = album()
+        val directory = trackedDirectory(dir)
+        val record = """{"name":"${dir.name}","creationId":"first"}"""
+        val newer = """[$record,{"name":"added","futureField":"preserve"}]"""
+        file.writeText("[$record]")
+        assertFalse(albums.removeEmptyAlbumRecord(dir.name, directory) {
+            assertTrue(deleteEmptyAlbumDirectory(root, dir))
             file.writeText(newer)
             true
         })
         assertEquals(newer, file.readText())
+        assertFalse(dir.exists())
         assertFalse(app.filesDir.listFiles().orEmpty().any { it.name.startsWith("album-removal-") })
+
+        assertFalse(AlbumManager(app).removeEmptyAlbumRecord(dir.name, directory))
+        assertEquals(newer, file.readText())
+        assertTrue(albums.removeEmptyAlbumRecord(dir.name, directory) {
+            error("A verified retry must not delete another directory")
+        })
+        assertEquals("""[{"name":"added","futureField":"preserve"}]""", file.readText())
     }
+
+    @Test fun retryCannotRemoveARecreatedDirectoryOrDifferentRecord() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val file = File(app.filesDir, "albums_metadata.json")
+        val albums = AlbumManager(app)
+        val dir = album()
+        var mounted = true
+        var parentKey = Any()
+        val directory = trackedDirectory(dir, fileKey = { parentKey }, mounted = { mounted })
+        val original = """[{"name":"${dir.name}","creationId":"first"}]"""
+        val afterSiblingChange = original.dropLast(1) + """,{"name":"added"}]"""
+        file.writeText(original)
+        assertFalse(albums.removeEmptyAlbumRecord(dir.name, directory) {
+            assertTrue(deleteEmptyAlbumDirectory(root, dir))
+            file.writeText(afterSiblingChange)
+            true
+        })
+        fun unexpectedRemoval(): Boolean = error("A stale retry must not request directory removal")
+        mounted = false
+        assertFalse(albums.removeEmptyAlbumRecord(dir.name, directory, removeDirectory = ::unexpectedRemoval))
+        mounted = true
+        assertTrue(dir.mkdir())
+        val image = File(dir, "replacement.jpg").apply { writeText("keep") }
+        assertFalse(albums.removeEmptyAlbumRecord(dir.name, directory, removeDirectory = ::unexpectedRemoval))
+        assertEquals("keep", image.readText())
+        assertEquals(afterSiblingChange, file.readText())
+        assertTrue(image.delete() && dir.delete())
+        val replacement = afterSiblingChange.replace("first", "second")
+        file.writeText(replacement)
+        assertFalse(albums.removeEmptyAlbumRecord(dir.name, directory, removeDirectory = ::unexpectedRemoval))
+        assertEquals(replacement, file.readText())
+        file.writeText(afterSiblingChange)
+        parentKey = Any()
+        assertFalse(albums.removeEmptyAlbumRecord(dir.name, directory, removeDirectory = ::unexpectedRemoval))
+        assertEquals(afterSiblingChange, file.readText())
+    }
+
+    // Windows JDK's WindowsFileAttributes.fileKey() always returns null. Simulate the
+    // identity source only; directory reads, absence checks and removal use real files.
+    private fun trackedDirectory(
+        dir: File, fileKey: (java.nio.file.Path) -> Any = { "test-root" }, mounted: () -> Boolean = { true }
+    ) = EmptyAlbumDirectory(root, dir, fileKey, mounted)
 
     @Test fun failedDirectoryRemovalOrAmbiguousMetadataNeverPublishesATentativeChange() = runBlocking {
         val app = RuntimeEnvironment.getApplication()
@@ -110,11 +184,12 @@ class EmptyAlbumDeletionTest {
         val albums = AlbumManager(app)
         val original = """[{"name":"empty"},{"name":"sibling"}]"""
         file.writeText(original)
-        assertFalse(albums.removeEmptyAlbumRecord("empty") { false })
+        val directory = trackedDirectory(File(root, "empty"))
+        assertFalse(albums.removeEmptyAlbumRecord("empty", directory) { false })
         assertEquals(original, file.readText())
         for (uncertain in listOf("""[{"name":"empty"},{"name":"empty"}]""", original + "[]")) {
             file.writeText(uncertain)
-            assertFalse(albums.removeEmptyAlbumRecord("empty") { error("Must not remove a directory") })
+            assertFalse(albums.removeEmptyAlbumRecord("empty", directory) { error("Must not remove a directory") })
             assertEquals(uncertain, file.readText())
         }
     }

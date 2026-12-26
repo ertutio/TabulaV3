@@ -58,7 +58,7 @@ class ArchiveSheetHardwareBitmapDeviceTest {
             } finally {
                 screen.recycle()
             }
-            val photo = mutableStateOf(ArchiveDeckPhoto(first, bounds))
+            val photo = mutableStateOf<ArchiveDeckPhoto?>(ArchiveDeckPhoto(first, bounds))
             val albums = List(42) { index -> Album(id = "hardware-$index", name = "Hardware album $index") }
 
             instrumentation.runOnMainSync { ArchiveSheetListProbe.enabled = true }
@@ -95,7 +95,13 @@ class ArchiveSheetHardwareBitmapDeviceTest {
                 previous = stop
             }
 
-            rule.runOnIdle { photo.value = ArchiveDeckPhoto(second, bounds) }
+            rule.runOnIdle { photo.value = null }
+            rule.waitForIdle()
+            rule.runOnIdle {
+                check(ArchiveSheetListProbe.backdrop?.invoke()?.sampled != true)
+                check(ArchiveSheetListProbe.active?.bitmapPreparation()?.ready == false)
+                photo.value = ArchiveDeckPhoto(second, bounds)
+            }
             rule.waitForIdle()
             val replacement = awaitRendered("replacement", copies = 2, warm = false)
             check(replacement.sameModal(original)) { "Archive modal changed on bitmap replacement" }

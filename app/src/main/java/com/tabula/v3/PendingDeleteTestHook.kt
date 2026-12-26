@@ -28,6 +28,33 @@ import com.tabula.v3.data.balance.Ticket
 object PendingDeleteTestHook {
     private const val TAG = "PendingDeleteHook"
 
+    private class Gate(val imageKey: String) {
+        val entered = java.util.concurrent.atomic.AtomicBoolean()
+        val released = kotlinx.coroutines.CompletableDeferred<Unit>()
+    }
+
+    @Volatile private var beforeWrite: Gate? = null
+
+    fun armBeforeWrite(imageKey: String) {
+        check(BuildConfig.DEBUG && beforeWrite == null)
+        beforeWrite = Gate(imageKey)
+    }
+
+    internal suspend fun beforeWrite(imageKey: String) {
+        val gate = beforeWrite ?: return
+        if (gate.imageKey != imageKey || !gate.entered.compareAndSet(false, true)) return
+        kotlinx.coroutines.withTimeout(60_000) { gate.released.await() }
+    }
+
+    fun isWriteParked(imageKey: String): Boolean =
+        beforeWrite?.let { it.imageKey == imageKey && it.entered.get() } == true
+
+    fun releaseBeforeWrite() {
+        val gate = beforeWrite
+        beforeWrite = null
+        gate?.released?.complete(Unit)
+    }
+
     data class Decision(
         val imageKey: String,
         val ticketSession: Long,
@@ -76,6 +103,7 @@ object PendingDeleteTestHook {
     /** 测试入口：清空。 */
     fun reset() {
         if (!BuildConfig.DEBUG) return
+        releaseBeforeWrite()
         decisions.clear()
     }
 }

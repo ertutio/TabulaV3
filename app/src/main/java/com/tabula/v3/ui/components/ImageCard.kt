@@ -34,7 +34,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.CachePolicy
 import coil.request.ImageRequest
-import coil.size.Size
+import com.tabula.v3.di.cardLoadSize
 import com.tabula.v3.BuildConfig
 import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.di.CoilSetup
@@ -50,10 +50,7 @@ import kotlinx.coroutines.delay
  * - Crop 模式：图片完全填充卡片，不留黑边（固定样式）
  * - Fit 模式：完整显示图片内容，可能有黑边（自适应样式）
  * 
- * 性能优化：
- * - 使用较小的目标尺寸 (1080px)，加快解码速度
- * - 禁用硬件位图避免 HDR/大图兼容性问题
- * - 使用稳定的缓存键，防止重复加载
+ * 预览与预加载共用尺寸、缩放方式和内容版本键。
  *
  * @param imageFile 要显示的图片
  * @param modifier 外部修饰符
@@ -79,33 +76,10 @@ fun ImageCard(
     val view = LocalView.current
     val shape = RoundedCornerShape(cornerRadius)
     
-    // 性能优化：使用 720px 尺寸以加快解码速度
-    // 卡片预览不需要高分辨率，720px 在手机屏幕上已经足够清晰
-    // 从 1080px 降到 720px 可以：
-    // 1. 减少约 55% 的内存占用
-    // 2. 加快解码速度
-    // 3. 减少磁盘 I/O
-    val targetSize = remember(imageFile.id, imageFile.aspectRatio, imageFile.hasDimensionInfo) {
-        if (!imageFile.hasDimensionInfo) {
-            // 无有效尺寸信息，使用默认的 3:4 尺寸
-            Size(540, 720)  // 从 810x1080 降到 540x720
-        } else {
-            val maxDimension = 720  // 从 1080 降到 720
-            if (imageFile.aspectRatio < 1f) {
-                // 竖图：高度为主
-                val height = maxDimension
-                val width = (height * imageFile.aspectRatio).toInt().coerceAtLeast(270)
-                Size(width, height)
-            } else {
-                // 横图：宽度为主
-                val width = maxDimension
-                val height = (width / imageFile.aspectRatio).toInt().coerceAtLeast(270)
-                Size(width, height)
-            }
-        }
+    val targetSize = remember(imageFile.aspectRatio, imageFile.hasDimensionInfo) {
+        cardLoadSize(imageFile)
     }
-    
-    // 使用稳定的缓存键，基于图片 ID
+
     // C4/T07 任务 C：remember 键必须含 uri——cardMemoryCacheKey 的键格式含
     // 卷限定 URI，同 ID 同 DATE_MODIFIED 但卷/URI 不同的行（跨卷同数值 ID）
     // 若只按 (id, dateModified) 记忆，请求会用新 URI 取数据却挂在旧卷的缓存
@@ -147,10 +121,12 @@ fun ImageCard(
             delay(CARD_IMAGE_CROSSFADE_MS.toLong())
             displayed = loaded
         }
+        // Read both inputs during composition. A crossfade can finish after
+        // the modal takes focus, with no further card layout or input.
+        val visiblePhoto = displayed.takeIf { it === decodedBitmap }
+        val bounds = photoBounds
         SideEffect {
-            archivePhotoState.update(
-                photoOwner, cacheKey, displayed.takeIf { it === decodedBitmap }, photoBounds, isDeckCardSettled
-            )
+            archivePhotoState.update(photoOwner, cacheKey, visiblePhoto, bounds, isDeckCardSettled)
         }
     }
 
@@ -189,6 +165,8 @@ fun ImageCard(
             model = ImageRequest.Builder(context)
                 .data(imageFile.uri)
                 .size(targetSize)
+                .scale(coil.size.Scale.FIT)
+                .precision(coil.size.Precision.INEXACT)
                 .memoryCacheKey(cacheKey)
                 .diskCacheKey(cacheKey)
                 .memoryCachePolicy(CachePolicy.ENABLED)

@@ -10,6 +10,8 @@ import android.net.Uri
 import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
+import android.system.ErrnoException
+import android.system.OsConstants
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,6 +35,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowContentResolver
+import org.robolectric.shadows.ShadowLog
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.FileInputStream
@@ -50,6 +53,7 @@ class MediaStoreCopySafetyTest {
     private val sourceAlias = Uri.parse("content://media/external_primary/images/media/10?alias=source")
     private val sourceFilesCollectionAlias = Uri.parse("content://media/external/files/10")
     private val sourceBytes = ByteArray(257) { (it * 31).toByte() }
+    private val enospcPrefixLength = 63
     private lateinit var sourceFile: File
     private lateinit var provider: CopyProvider
     private lateinit var manager: SystemAlbumSyncManager
@@ -543,6 +547,80 @@ class MediaStoreCopySafetyTest {
         assertSourceUnchanged()
     }
 
+    @Test
+    fun partialEnospcWriteRollsBackOnlyTheInsertedTarget() = runBlocking {
+        val target = partialEnospcCopy()
+        assertNull(provider.rows[target.lastPathSegment!!.toLong()])
+        assertTrue(ShadowLog.getLogsForTag("SystemAlbumSyncManager").any {
+            it.msg == "Rolled back owned copy target: $target"
+        })
+    }
+
+    @Test
+    fun partialEnospcWriteWithZeroRowRollbackReturnsFailureAndKeepsResiduePending() = runBlocking {
+        provider.deleteResult = 0
+
+        val target = partialEnospcCopy()
+
+        assertPendingEnospcResidue(target)
+        assertTrue(ShadowLog.getLogsForTag("SystemAlbumSyncManager").any {
+            it.msg == "Rollback deleted 0 rows; the copy target may remain: $target"
+        })
+    }
+
+    @Test
+    fun partialEnospcWriteWithRollbackExceptionReturnsFailureAndKeepsResiduePending() = runBlocking {
+        provider.deleteException = IllegalStateException("Synthetic provider refused rollback")
+
+        val target = partialEnospcCopy()
+
+        assertPendingEnospcResidue(target)
+        assertTrue(ShadowLog.getLogsForTag("SystemAlbumSyncManager").any {
+            it.msg == "Rollback failed; the copy target may remain: $target"
+        })
+    }
+
+    private suspend fun partialEnospcCopy(): Uri {
+        // A pre-existing entry with exactly the same filename and length must survive rollback.
+        val differentBytes = ByteArray(sourceBytes.size) { (sourceBytes[it] + 1).toByte() }
+        val candidate = provider.addTargetCandidate(provider.sourceRow.displayName, differentBytes)
+        val originalRows = provider.rows.mapValues { (_, row) -> row.copy() to row.file.readBytes() }
+        provider.enospcAfterBytes = enospcPrefixLength
+
+        val result = manager.addImageToSystemAlbumOutcome(sourceUri, "Target")
+
+        assertEquals(SystemAlbumSyncManager.MediaTransferOutcome.FAILED, result.outcome)
+        assertNull(result.uri)
+        assertEquals(1, provider.insertCalls)
+        val target = requireNotNull(provider.insertedTargetUri)
+        val targetId = target.lastPathSegment!!.toLong()
+        assertEquals(listOf(target), provider.openWriteUris)
+        assertEquals(listOf(target), provider.deleteUris)
+        assertEquals(listOf(null to null), provider.deleteSelections)
+        assertTrue(provider.updateUris.isEmpty())
+        assertTrue(provider.publishUpdateUris.isEmpty())
+        assertFalse(target in provider.openReadUris)
+        assertTrue(candidate in provider.openReadUris)
+        assertArrayEquals(sourceBytes.copyOf(enospcPrefixLength), provider.enospcWrittenPrefix)
+        val failure = provider.events.indexOf("enospc:w:$targetId")
+        assertTrue(failure > provider.events.indexOf("open:w:$targetId"))
+        assertTrue(provider.events.indexOf("close:w:$targetId") > failure)
+        assertTrue(provider.events.lastIndexOf("close:r:10") > failure)
+        originalRows.forEach { (rowId, snapshot) ->
+            val row = provider.rows.getValue(rowId)
+            assertEquals(snapshot.first, row)
+            assertArrayEquals(snapshot.second, row.file.readBytes())
+        }
+        assertSourceUnchanged()
+        return target
+    }
+
+    private fun assertPendingEnospcResidue(target: Uri) {
+        val residual = provider.rows.getValue(target.lastPathSegment!!.toLong())
+        assertTrue(residual.isPending)
+        assertArrayEquals(sourceBytes.copyOf(enospcPrefixLength), residual.file.readBytes())
+    }
+
     private fun assertSourceUnchanged(expectedRelativePath: String = "DCIM/Camera/") {
         assertArrayEquals(sourceBytes, sourceFile.readBytes())
         assertEquals(1_700_000_000L, provider.sourceRow.dateModified)
@@ -605,6 +683,7 @@ class MediaStoreCopySafetyTest {
         val publishUpdateUris = mutableListOf<Uri>()
         val dateModifiedUpdateUris = mutableListOf<Uri>()
         val deleteUris = mutableListOf<Uri>()
+        val deleteSelections = mutableListOf<Pair<String?, List<String>?>>()
         val events = mutableListOf<String>()
         var insertCalls = 0
         var insertBehavior = InsertBehavior.FRESH
@@ -618,6 +697,9 @@ class MediaStoreCopySafetyTest {
         var failTargetWriteOpen = false
         var returnNullTargetWrite = false
         var failTargetWrite = false
+        var enospcAfterBytes: Int? = null
+        var enospcWrittenPrefix: ByteArray? = null
+            private set
         var dropTargetWritesAfterBytes: Int? = null
         var failTargetFlush = false
         var failTargetClose = false
@@ -694,6 +776,8 @@ class MediaStoreCopySafetyTest {
             failTargetWriteOpen = false
             returnNullTargetWrite = false
             failTargetWrite = false
+            enospcAfterBytes = null
+            enospcWrittenPrefix = null
             dropTargetWritesAfterBytes = null
             failTargetFlush = false
             failTargetClose = false
@@ -716,6 +800,7 @@ class MediaStoreCopySafetyTest {
             publishUpdateUris.clear()
             dateModifiedUpdateUris.clear()
             deleteUris.clear()
+            deleteSelections.clear()
             events.clear()
         }
 
@@ -835,6 +920,7 @@ class MediaStoreCopySafetyTest {
 
         override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int {
             deleteUris += uri
+            deleteSelections += selection to selectionArgs?.toList()
             val id = uri.lastPathSegment?.toLongOrNull()
             val row = rowFor(uri)
             deleteException?.let { throw it }
@@ -992,8 +1078,16 @@ class MediaStoreCopySafetyTest {
             val delegate = FileOutputStream(row.file)
             var bytesWritten = 0
             return object : OutputStream() {
+                private fun noSpace(): Nothing {
+                    enospcWrittenPrefix = row.file.readBytes()
+                    events += "enospc:w:$id"
+                    throw IOException("Synthetic destination write failed (ENOSPC)",
+                        ErrnoException("write", OsConstants.ENOSPC))
+                }
+
                 override fun write(value: Int) {
                     if (id != 10L && failTargetWrite) throw IOException("Synthetic destination write failure")
+                    if (id != 10L && enospcAfterBytes?.let { bytesWritten >= it } == true) noSpace()
                     val limit = if (id != 10L) dropTargetWritesAfterBytes else null
                     if (limit == null || bytesWritten < limit) {
                         delegate.write(value)
@@ -1003,12 +1097,14 @@ class MediaStoreCopySafetyTest {
 
                 override fun write(buffer: ByteArray, offset: Int, length: Int) {
                     if (id != 10L && failTargetWrite) throw IOException("Synthetic destination write failure")
-                    val limit = if (id != 10L) dropTargetWritesAfterBytes else null
+                    val noSpaceLimit = if (id != 10L) enospcAfterBytes else null
+                    val limit = if (id != 10L) noSpaceLimit ?: dropTargetWritesAfterBytes else null
                     val allowedLength = if (limit == null) length else minOf(length, (limit - bytesWritten).coerceAtLeast(0))
                     if (allowedLength > 0) {
                         delegate.write(buffer, offset, allowedLength)
                         bytesWritten += allowedLength
                     }
+                    if (noSpaceLimit != null && allowedLength < length) noSpace()
                 }
 
                 override fun flush() {

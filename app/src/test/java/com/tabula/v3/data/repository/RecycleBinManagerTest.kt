@@ -8,10 +8,12 @@ import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
@@ -45,6 +47,180 @@ class RecycleBinManagerTest {
     private suspend fun expectFailure(block: suspend () -> Unit) {
         try { block(); fail("Expected persistence failure") }
         catch (expected: RecycleBinPersistenceException) { assertNotNull(expected.cause) }
+    }
+
+    private fun verifiedFixture(id: Long) = fixturePhoto(id).copy(
+        uri = Uri.parse("content://media/external_primary/images/media/$id"),
+        volumeName = "external_primary",
+        relativePath = "Pictures/Fixtures/",
+        dateAdded = 1L,
+        deletedAt = 0L
+    )
+
+    @Test fun queuedVerifiedWriteRejectsReplacementVersion() = runBlocking {
+        assertQueuedVerifiedWriteBecomesStale(replaceVersion = true)
+    }
+
+    @Test fun queuedVerifiedWriteRejectsNarrowedAccess() = runBlocking {
+        assertQueuedVerifiedWriteBecomesStale(replaceVersion = false)
+    }
+
+    private suspend fun assertQueuedVerifiedWriteBecomesStale(replaceVersion: Boolean) = withContext(Dispatchers.IO) {
+        val persisted = MemoryRecycleBinStorage()
+        val holdingWrite = CompletableDeferred<Unit>()
+        val releaseWrite = CountDownLatch(1)
+        val storage = object : RecycleBinStorage {
+            override fun read() = persisted.read()
+            override fun write(content: String) {
+                if (holdingWrite.complete(Unit)) {
+                    check(releaseWrite.await(10, TimeUnit.SECONDS)) { "Timed out waiting to release prior write" }
+                }
+                persisted.write(content)
+            }
+        }
+        val manager = RecycleBinManager(storage, MemoryRecycleBinStorage())
+        val initialRevision = manager.revision
+        val first = verifiedFixture(1)
+        val queued = verifiedFixture(2)
+        var permissionCurrent = true
+        var version = queued
+        var providerReads = 0
+        val prior = async { manager.addBatchToRecycleBin(listOf(first)) }
+
+        val waiting = try {
+            withTimeout(5_000) { holdingWrite.await() }
+            // Same dispatcher as transaction. The undispatched call runs to its first
+            // suspension while the prior write still owns the mutex.
+            async(start = CoroutineStart.UNDISPATCHED) {
+                manager.addVerifiedPhoto(
+                    queued,
+                    isCurrent = { permissionCurrent },
+                    visible = { rows ->
+                        providerReads++
+                        assertEquals(listOf(queued), rows)
+                        mapOf(queued.mediaIdentityKey() to version)
+                    }
+                )
+            }.also {
+                assertFalse(it.isCompleted)
+                assertEquals(0, providerReads)
+                assertEquals(0, persisted.writes)
+                assertEquals(initialRevision, manager.revision)
+                if (replaceVersion) version = queued.copy(dateModified = 2L, size = 300L)
+                else permissionCurrent = false
+            }
+        } finally {
+            releaseWrite.countDown()
+        }
+
+        val committed = withTimeout(5_000) { prior.await() }
+        val rejected = withTimeout(5_000) { waiting.await() }
+        assertTrue(rejected.stale)
+        assertTrue(rejected.added.isEmpty())
+        if (replaceVersion) assertEquals(1, providerReads)
+        assertEquals(1, persisted.writes)
+        assertEquals(committed.revision, manager.revision)
+        assertEquals(committed.revision, rejected.revision)
+        assertEquals(committed.added, manager.loadRecycleBin())
+        assertEquals(listOf(first.uri), committed.added.map { it.uri })
+    }
+
+    @Test fun verifiedWriteRechecksPermissionAfterProviderReturns() = runBlocking {
+        val storage = MemoryRecycleBinStorage()
+        val manager = RecycleBinManager(storage, MemoryRecycleBinStorage())
+        val photo = verifiedFixture(1)
+        val queried = CompletableDeferred<Unit>()
+        val releaseQuery = CompletableDeferred<Unit>()
+        val current = java.util.concurrent.atomic.AtomicBoolean(true)
+        val before = manager.revision
+        val pending = async {
+            manager.addVerifiedPhoto(
+                photo,
+                isCurrent = { current.get() },
+                visible = { rows ->
+                    assertEquals(listOf(photo), rows)
+                    queried.complete(Unit)
+                    releaseQuery.await()
+                    mapOf(photo.mediaIdentityKey() to photo)
+                }
+            )
+        }
+        try {
+            withTimeout(5_000) { queried.await() }
+            current.set(false)
+        } finally {
+            releaseQuery.complete(Unit)
+        }
+        val rejected = withTimeout(5_000) { pending.await() }
+        assertTrue(rejected.stale)
+        assertTrue(rejected.added.isEmpty())
+        assertEquals(before, manager.revision)
+        assertEquals(before, rejected.revision)
+        assertEquals(0, storage.writes)
+        assertNull(storage.content)
+        assertTrue(manager.loadRecycleBin().isEmpty())
+    }
+
+    @Test fun reverseCallbacksAndRestoreCannotPublishOlderRecycleSnapshots() = runBlocking {
+        val storage = MemoryRecycleBinStorage()
+        val manager = RecycleBinManager(storage, MemoryRecycleBinStorage())
+        val a = verifiedFixture(1)
+        val b = verifiedFixture(2)
+        val first = manager.addVerifiedPhoto(
+            a, isCurrent = { true }, visible = { mapOf(a.mediaIdentityKey() to a) }
+        )
+        assertFalse(first.stale)
+        assertEquals(listOf(a.uri), first.added.map { it.uri })
+        assertEquals(first.added, first.records)
+        assertEquals(first.revision, manager.revision)
+        val second = manager.addBatchToRecycleBin(listOf(b))
+        assertEquals(listOf(b.uri), second.added.map { it.uri })
+        assertEquals(first.added + second.added, second.records)
+        assertTrue(second.revision > first.revision)
+        assertEquals(second.revision, manager.revision)
+        assertEquals(second.records, manager.loadRecycleBin())
+
+        val delivered = listOf(second, first).filter { it.revision == manager.revision }
+        assertEquals(listOf(second), delivered)
+
+        assertEquals(first.added, manager.removeBatchRecords(first.added, emptyList()).restored)
+        val restoredRevision = manager.revision
+        assertTrue(restoredRevision > second.revision)
+        assertEquals(second.added, manager.loadRecycleBin())
+        assertTrue(listOf(first, second).none { it.revision == manager.revision })
+        val postRestore = manager.addBatchToRecycleBin(listOf(b))
+        assertTrue(postRestore.added.isEmpty())
+        assertEquals(second.added, postRestore.records)
+        assertEquals(restoredRevision, postRestore.revision)
+        assertEquals(postRestore.revision, manager.revision)
+    }
+
+    @Test fun failedBinWritesDoNotAdvancePublishedRevision() = runBlocking {
+        val storage = MemoryRecycleBinStorage()
+        val manager = RecycleBinManager(storage, MemoryRecycleBinStorage())
+        val initial = manager.addBatchToRecycleBin(listOf(verifiedFixture(1)))
+        val b = verifiedFixture(2)
+        val before = storage.content
+        storage.failWrite = true
+        expectFailure {
+            manager.addVerifiedPhoto(
+                b, isCurrent = { true }, visible = { mapOf(b.mediaIdentityKey() to b) }
+            )
+        }
+        expectFailure { manager.removeBatchRecords(initial.added, emptyList()) }
+        assertEquals(initial.revision, manager.revision)
+        assertEquals(before, storage.content)
+        assertEquals(initial.records, manager.loadRecycleBin())
+        assertEquals(1, storage.writes)
+
+        storage.failWrite = false
+        val committed = manager.addVerifiedPhoto(
+            b, isCurrent = { true }, visible = { mapOf(b.mediaIdentityKey() to b) }
+        )
+        assertEquals(initial.revision + 1, committed.revision)
+        assertEquals(committed.revision, manager.revision)
+        assertEquals(initial.records + committed.added, manager.loadRecycleBin())
+        assertEquals(2, storage.writes)
     }
 
     @Test fun partialBatchReceiptOnlyIncludesNewRowsAndKeepsOtherVolumes() = runBlocking {

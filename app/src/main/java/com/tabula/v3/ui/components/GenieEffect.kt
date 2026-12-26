@@ -982,30 +982,33 @@ class GenieAnimationController {
         this.isAnimating = true
         this.progress = 0f
 
-        animatable.snapTo(0f)
-        // T06 剩余场景（2026-11-14）：DEBUG 门测试挂起（GenieDeleteAnimTestHook，KDoc
-        // 见上）——动画已启动（isAnimating=true）后、animateTo 前挂起，仅组合销毁的
-        // 协程取消可结束（onComplete 因此不执行）；Release 构建 takeHold() 恒 false。
-        if (GenieDeleteAnimTestHook.takeHold()) {
-            Log.d("CardStackDebug", "deleteAnimHold genie=${System.identityHashCode(this)}")
-            while (true) delay(20)
+        try {
+            animatable.snapTo(0f)
+            // T06 剩余场景（2026-11-14）：DEBUG 门测试挂起（GenieDeleteAnimTestHook，KDoc
+            // 见上）——动画已启动（isAnimating=true）后、animateTo 前挂起，仅组合销毁的
+            // 协程取消可结束（onComplete 因此不执行）；Release 构建 takeHold() 恒 false。
+            if (GenieDeleteAnimTestHook.takeHold()) {
+                Log.d("CardStackDebug", "deleteAnimHold genie=${System.identityHashCode(this)}")
+                while (true) delay(20)
+            }
+            animatable.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = durationMs,
+                    // 极致丝滑的 ease-out 曲线（优化版）
+                    // 灵感来自 iOS 17 的弹性动画，开始快、结束缓慢平滑
+                    // 控制点 (0.22, 1.0, 0.36, 1.0) 比原来更柔和
+                    easing = CubicBezierEasing(0.2f, 0.9f, 0.25f, 1f)
+                )
+            ) {
+                // 每帧更新进度，保证动画流畅
+                progress = value
+            }
+
+            onComplete()
+        } finally {
+            if (this.bitmap === bitmap) reset()
         }
-        animatable.animateTo(
-            targetValue = 1f,
-            animationSpec = tween(
-                durationMillis = durationMs,
-                // 极致丝滑的 ease-out 曲线（优化版）
-                // 灵感来自 iOS 17 的弹性动画，开始快、结束缓慢平滑
-                // 控制点 (0.22, 1.0, 0.36, 1.0) 比原来更柔和
-                easing = CubicBezierEasing(0.2f, 0.9f, 0.25f, 1f)
-            )
-        ) {
-            // 每帧更新进度，保证动画流畅
-            progress = value
-        }
-        
-        onComplete()
-        reset()
     }
     
     fun reset() {

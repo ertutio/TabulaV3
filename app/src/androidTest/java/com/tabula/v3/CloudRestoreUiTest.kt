@@ -182,9 +182,16 @@ class CloudRestoreUiTest {
         val removed = prepareTrash(2)
         FileOperationManager.debugForceUnknownUris = removed.map { it.uri.toString() }.toSet()
         try {
-            gesture(removed[0].displayName)
-            gesture("恢复")
-            SystemClock.sleep(3000) // 让恢复协程完成；Toast 已在 run 40732503499 日志中捕获为证据
+            openViewerForRestore(removed[0].displayName)
+            val feedback = ins.uiAutomation.executeAndWaitForEvent(
+                { activateRestore() },
+                android.app.UiAutomation.AccessibilityEventFilter { event ->
+                    event.eventType == android.view.accessibility.AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED &&
+                        event.text.any { it.toString().contains("照片暂时不可见，已保留记录") }
+                }, 10000
+            )
+            feedback.recycle()
+            Log.i("RestoreAudit", "unknown feedback received")
         } finally {
             FileOperationManager.debugForceUnknownUris = emptySet()
         }
@@ -194,10 +201,86 @@ class CloudRestoreUiTest {
         SystemClock.sleep(1000)
         waitFor("2 项待处理")
 
-        // 解除注入后恢复成功
-        gesture(removed[0].displayName)
-        gesture("恢复")
+        // Do not reuse a previous viewer's control during the exit transition.
+        check(find(ins.uiAutomation.rootInActiveWindow, "彻底删除") == null)
+        openViewerForRestore(removed[0].displayName)
+        activateRestore()
+        val deadline = SystemClock.uptimeMillis() + 10000
+        while (SystemClock.uptimeMillis() < deadline && trash.loadRecycleBin().size == 2) SystemClock.sleep(100)
+        val remaining = trash.loadRecycleBin().map { it.uri }
+        Log.i("RestoreAudit", "after retry remaining=$remaining expected=" + removed[1].uri)
+        assertEquals(listOf(removed[1].uri), remaining)
         awaitAlbum(1, setOf(removed[0].id))
+        assertTrue(removed.all { present(it.uri) })
+    }
+
+    private fun openViewerForRestore(name: String) {
+        val deadline = SystemClock.uptimeMillis() + 10000
+        var stableSince = 0L
+        var previous: Rect? = null
+        var submitted = false
+        while (SystemClock.uptimeMillis() < deadline) {
+            val root = ins.uiAutomation.rootInActiveWindow
+            if (root != null && root.packageName?.toString() == ctx.packageName) {
+                if (find(root, "彻底删除") != null) {
+                    // A thumbnail behind the viewer is not evidence of the selected page.
+                    fun fullWidth(node: AccessibilityNodeInfo): Boolean {
+                        if (node.isVisibleToUser && node.contentDescription?.toString() == name) {
+                            val rect = Rect().also(node::getBoundsInScreen)
+                            if (rect.width() > ctx.resources.displayMetrics.widthPixels / 2) return true
+                        }
+                        return (0 until node.childCount).any { node.getChild(it)?.let(::fullWidth) == true }
+                    }
+                    if (fullWidth(root)) return
+                } else if (!submitted && find(root, "2 项待处理") != null) {
+                    var row = find(root, name)
+                    while (row != null && !row.isClickable) row = row.parent
+                    val rect = Rect()
+                    row?.getBoundsInScreen(rect)
+                    if (row != null && row.isEnabled && row.isVisibleToUser && !rect.isEmpty) {
+                        if (rect != previous) {
+                            previous = rect
+                            stableSince = SystemClock.uptimeMillis()
+                        } else if (SystemClock.uptimeMillis() - stableSince > 400L) {
+                            submitted = row.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                            Log.i("RestoreAudit", "open $name bounds=$rect accepted=$submitted")
+                            check(submitted)
+                        }
+                    }
+                }
+            }
+            SystemClock.sleep(80)
+        }
+        captureUiFailure("viewer photo")
+        error("No visible full-sized page for selected row, submitted=$submitted")
+    }
+
+    private fun activateRestore() {
+        val end = SystemClock.uptimeMillis() + 10000
+        var stableSince = 0L
+        var lastBounds: Rect? = null
+        while (SystemClock.uptimeMillis() < end) {
+            val root = ins.uiAutomation.rootInActiveWindow
+            if (root != null && root.packageName?.toString() == ctx.packageName && find(root, "彻底删除") != null) {
+                var button = find(root, "恢复")
+                while (button != null && !button.isClickable) button = button.parent
+                val bounds = Rect()
+                button?.getBoundsInScreen(bounds)
+                if (button != null && button.isEnabled && button.isVisibleToUser && !bounds.isEmpty) {
+                    if (bounds != lastBounds) {
+                        lastBounds = bounds
+                        stableSince = SystemClock.uptimeMillis()
+                    } else if (SystemClock.uptimeMillis() - stableSince > 280L) {
+                        Log.i("RestoreAudit", "tap viewer action bounds=$bounds")
+                        shell("input tap " + bounds.centerX() + " " + bounds.centerY())
+                        return
+                    }
+                }
+            }
+            SystemClock.sleep(70)
+        }
+        captureUiFailure("viewer restore")
+        error("Missing stable viewer restore action: $lastBounds")
     }
 
     @Test fun batchRestoreUpdatesAlbumWithoutManualRefresh() = runBlocking {

@@ -739,8 +739,8 @@ fi
 # Settings 推荐模式现值重选 → STALE_BOUNDARY_MARKER 边界后 batch-site-4 批次
 # 日志行 id 集 == 47 池集 → release() 释放（logcat "resumed rows=2" = 旧读取
 # 确实返回）→ 释放后观察窗（集合面仍 47 / 无门控 / 无"回收站记录未能读取"
-# 对话框 / 释放标记后无 2 行批次事件 / 无 TabulaApp "Could not load/reconcile
-# recycle bin" 错误行 = 取消不误报加载失败）→ 清理状态面读回（暂停前经生产写
+# 对话框或照片加载错误 / 释放标记后无 2 行批次事件 / 无 TabulaApp "Could not load media
+# or reconcile recycle bin" 错误行 = 取消不误报加载失败）→ 清理状态面读回（暂停前经生产写
 # 入口建立的 组{g1,g2}+断点([G],0)+已处理{g1} 原样 = stale initialize 无持久
 # 污染）→ 全程 pidof 恒等。
 # 覆盖层级：真实接线级（竞态构造点在生产链内 debug 接缝；单测级竞态语义由

@@ -1,5 +1,7 @@
 package com.tabula.v3.ui.components
 
+import android.app.ActivityManager
+
 import android.content.pm.ActivityInfo
 import android.os.Build
 import android.os.SystemClock
@@ -185,10 +187,6 @@ fun ViewerOverlay(
         settledHdPhoto = photo
     }
     
-    // 超高清图加载状态（用于放大时）
-    var isUltraHdLoaded by remember { mutableStateOf(false) }
-    var shouldLoadUltraHd by remember { mutableStateOf(false) }
-    
     // 底层缩略图请求：C3/T06-VIEWERKEY——构造统一走 deckViewerThumbnailRequest
     //（ui.util）：键与 deck 卡片位图一致（卷限定 URI+DATE_MODIFIED，跨卷同
     // ID 不串图、编辑后自然失效），内存只读借用卡片位图温命中、不回写挤占。
@@ -255,13 +253,6 @@ fun ViewerOverlay(
     val animScale = animatedUserScale.value
     val animOffsetX = animatedUserOffsetX.value
     val animOffsetY = animatedUserOffsetY.value
-    
-    // 当用户放大超过 1.5x 时，触发加载原图
-    LaunchedEffect(animScale) {
-        if (animScale > 1.5f && !shouldLoadUltraHd) {
-            shouldLoadUltraHd = true
-        }
-    }
     
     // 动画恢复到原比例
     fun animateToOriginalScale() {
@@ -411,10 +402,12 @@ fun ViewerOverlay(
     }
 
     val liquidGlassEnabled = LocalLiquidGlassEnabled.current
-    val backdropGateOpen = ViewerBackdropWiring.shouldLoadBackdropPhoto(
-        liquidGlassEnabled = liquidGlassEnabled,
-        sdkInt = Build.VERSION.SDK_INT
-    )
+    // Keep the glass theme's actions on low-RAM devices, but never start a second
+    // image request or feed a sampling layer. A null backdrop selects solid controls.
+    val backdropGateOpen = remember(context, liquidGlassEnabled) {
+        ViewerBackdropWiring.shouldLoadBackdropPhoto(liquidGlassEnabled, Build.VERSION.SDK_INT) &&
+            (ViewerRamTestHook.forceLowRam ?: context.getSystemService(ActivityManager::class.java)?.isLowRamDevice) == false
+    }
     val viewerBackdropPhoto = rememberViewerBackdropPhoto(
         gateOpen = backdropGateOpen,
         data = image.uri,
@@ -456,6 +449,7 @@ fun ViewerOverlay(
         )
     }
     val viewerBackdropState = rememberLiquidGlassBackdropState()
+    val useRegularControls = backdropGateOpen && allowShare
 
     LiquidGlassPhotoBackdropViewer(
         photo = viewerBackdropPhoto,
@@ -477,15 +471,23 @@ fun ViewerOverlay(
                 photoIdentity = photoIdentity,
                 sampleBitmapSize = viewerBackdropPhoto?.let { IntSize(it.width, it.height) }
             )
+            // Use the fitted photo, never the live zoom/pan transform. Keep both
+            // actions together and reachable even for narrow panoramas.
+            val actionInset = with(density) {
+                if (decision.pilotActive && targetWidth.toDp() >= 132.dp) {
+                    (targetX.toDp() + 10.dp).coerceIn(ViewerControlInset, 60.dp)
+                } else ViewerControlInset
+            }
             if (decision.pilotActive || !allowShare) {
                 ViewerControl(
                     icon = Icons.Outlined.Close,
                     contentDescription = "关闭",
                     onClick = ::exitViewer,
                     enabled = !isExiting,
+                    regular = useRegularControls, photo = viewerBackdropPhoto, rect = settledPhotoRect,
                     sampled = decision.sampling,
                     modifier = Modifier.align(Alignment.TopEnd),
-                    endInset = if (allowShare) ViewerControlInset + ViewerControlSize + ViewerControlGap else ViewerControlInset
+                    endInset = if (allowShare) actionInset + ViewerControlSize + ViewerControlGap else actionInset
                 )
             }
             if (allowShare) ViewerControl(
@@ -493,9 +495,10 @@ fun ViewerOverlay(
                 contentDescription = "分享当前照片",
                 onClick = { sharePhoto(image) },
                 enabled = !isExiting && !animProgress.isRunning,
+                regular = useRegularControls, photo = viewerBackdropPhoto, rect = settledPhotoRect,
                 sampled = decision.sampling,
                 modifier = Modifier.align(Alignment.TopEnd),
-                endInset = ViewerControlInset
+                endInset = actionInset
             )
         },
         content = {
@@ -667,37 +670,28 @@ fun ViewerOverlay(
                     modifier = Modifier.fillMaxSize()
                 )
             
-                // 上层：高清图片 (ARGB_8888)，加载完成后淡入覆盖
-                // 计算高清图目标尺寸：根据用户缩放比例动态调整，确保放大时不模糊
-                // 关键：graphicsLayer 的 scale 是对已渲染像素进行缩放，所以需要加载 scale 倍的分辨率
-                val hdTargetSize = run {
-                    val baseSize = maxOf(containerWidthPx, containerHeightPx)
-                    // 根据缩放比例计算所需尺寸：baseSize * scale，确保放大时有足够分辨率
-                    val scaledSize = (baseSize * animScale).toInt()
-                    // 同时考虑图片原始尺寸作为上限（避免请求超过原图分辨率）
-                    val imageDim = maxOf(image.actualWidth, image.actualHeight)
-                    val maxAllowed = if (imageDim > 0) imageDim.coerceAtMost(4096) else 4096
-                    // 最终尺寸：在 1 到 maxAllowed 之间
-                    val targetDim = scaledSize.coerceIn(1, maxAllowed)
-                    coil.size.Size(targetDim, targetDim)
-                }
+                // Layout already knows the viewport on the first frame. The animated
+                // bounds above are written later and would initially request a 1px decode.
+                // During a double tap use the animation destination, not every spring
+                // frame. A pinch uses snapTo, so the destination still follows the fingers.
+                val hdTarget = viewerDecodeDimension(
+                    actualWidth.toInt(), actualHeight.toInt(),
+                    maxOf(image.actualWidth, image.actualHeight), animatedUserScale.targetValue
+                )
                 // 上层：高清图片
                 // 注意：只有在长按播放 Live Photo 时才渲染 MotionPhotoPlayer
                 // 否则 TextureView 会覆盖底层的 HDR 图片，导致 HDR 效果消失
                 Box(modifier = Modifier.fillMaxSize()) {
-                    AsyncImage(
-                        model = viewerHdRequest(context, image, hdTargetSize),
+                    if (hdTarget != null) AsyncImage(
+                        model = remember(context, image, hdTarget) {
+                            viewerHdRequest(context, image, coil.size.Size(hdTarget, hdTarget))
+                        },
                         contentDescription = image.displayName,
                         imageLoader = imageLoader,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize(),
                         onState = { state ->
                             if (backdropGateOpen) hdPhotoState = state
-                            if (state is AsyncImagePainter.State.Success) {
-                                if (shouldLoadUltraHd) {
-                                    isUltraHdLoaded = true
-                                }
-                            }
                         }
                     )
                 
@@ -719,6 +713,13 @@ fun ViewerOverlay(
     )
 }
 
+internal fun viewerDecodeDimension(width: Int, height: Int, source: Int, scale: Float): Int? {
+    if (width <= 0 || height <= 0 || width == Int.MAX_VALUE || height == Int.MAX_VALUE) return null
+    val limit = if (source > 0) minOf(source, 4096) else 4096
+    val zoom = if (scale.isFinite()) scale.coerceAtLeast(1f) else 1f
+    return (maxOf(width, height) * zoom).toInt().coerceIn(1, limit)
+}
+
 private val ViewerControlSize = 48.dp
 private val ViewerControlInset = 12.dp
 private val ViewerControlGap = 12.dp
@@ -729,6 +730,9 @@ private fun ViewerControl(
     contentDescription: String,
     onClick: () -> Unit,
     enabled: Boolean,
+    regular: Boolean,
+    photo: android.graphics.Bitmap?,
+    rect: PhotoDisplayRect?,
     sampled: Boolean,
     modifier: Modifier,
     endInset: Dp
@@ -737,7 +741,17 @@ private fun ViewerControl(
         .statusBarsPadding()
         .padding(top = ViewerControlInset, end = endInset)
         .size(ViewerControlSize)
-    if (sampled) {
+    if (sampled && regular && photo != null && rect != null) {
+        ViewerRegularControl(
+            modifier = control,
+            photo = photo,
+            rect = rect,
+            icon = remember(icon) { icon.withViewerContrastOutline() },
+            label = contentDescription,
+            enabled = enabled,
+            onClick = onClick
+        )
+    } else if (sampled) {
         ActionIconButton(
             icon = remember(icon) { icon.withViewerContrastOutline() },
             contentDescription = contentDescription,
@@ -752,7 +766,7 @@ private fun ViewerControl(
             onClick = onClick,
             enabled = enabled,
             modifier = control
-                .clip(RoundedCornerShape(12.dp))
+                .clip(RoundedCornerShape(if (LocalLiquidGlassEnabled.current) 18.dp else 12.dp))
                 .background(Color(0xFF2C2C2E))
         ) {
             Icon(icon, contentDescription = contentDescription, tint = Color.White)

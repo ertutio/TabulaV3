@@ -6,7 +6,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import com.tabula.v3.data.intent.IntentAssistService
+import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.data.repository.LocalImageRepository
+import com.tabula.v3.data.repository.cleanupMemberProof
+import com.tabula.v3.data.repository.mediaIdentityKey
 
 /** 一条抽取冷却记录：抽取时间 + 随机冷却天数。 */
 data class PickCooldownEntry(val pickedAt: Long, val days: Int)
@@ -20,6 +23,9 @@ data class PickCooldownIndex(
     val byIdentityKey: Map<String, PickCooldownEntry>,
     val byLegacyBareId: Map<Long, PickCooldownEntry>
 )
+
+internal class CleanupAcknowledgementWriteException :
+    IllegalStateException("Could not persist acknowledged cleanup member")
 
 /**
  * 应用设置管理器
@@ -60,7 +66,7 @@ class AppPreferences(context: Context) {
 
     /**
      * 主题模式
-     * 注意：LIQUID_GLASS 已移至实验室，如果用户之前选择了此项，自动降级为 SYSTEM
+     * 注意：LIQUID_GLASS 已独立为界面风格，如果用户之前选择了此项，自动降级为 SYSTEM
      */
     var themeMode: ThemeMode
         get() {
@@ -70,7 +76,7 @@ class AppPreferences(context: Context) {
             } catch (e: Exception) {
                 ThemeMode.SYSTEM
             }
-            // LIQUID_GLASS 已移至实验室，降级为 SYSTEM
+            // LIQUID_GLASS 已独立为界面风格，降级为 SYSTEM
             return if (mode == ThemeMode.LIQUID_GLASS) ThemeMode.SYSTEM else mode
         }
         set(value) {
@@ -310,7 +316,7 @@ class AppPreferences(context: Context) {
         set(value) = prefs.edit().putInt(KEY_TAGS_PER_ROW, value.coerceIn(4, 10)).apply()
 
     /**
-     * 保存用户对液态玻璃实验功能的选择，默认关闭。
+     * 沿用旧版偏好键保存界面风格，默认经典。
      * 界面只在 Android 15 及以上应用此偏好。
      */
     var liquidGlassLabEnabled: Boolean
@@ -323,7 +329,20 @@ class AppPreferences(context: Context) {
      */
     var hasCompletedOnboarding: Boolean
         get() = prefs.getBoolean(KEY_HAS_COMPLETED_ONBOARDING, false)
-        set(value) = prefs.edit().putBoolean(KEY_HAS_COMPLETED_ONBOARDING, value).apply()
+        set(value) {
+            // 4.5 的所有教程出口（包括跳过）都已提供选择。与完成标记一起保存。
+            prefs.edit().putBoolean(KEY_HAS_COMPLETED_ONBOARDING, value)
+                .putBoolean(KEY_STYLE_HANDLED, value).apply()
+        }
+
+    internal fun shouldOfferGlass(api: Int): Boolean =
+        api >= 35 && hasCompletedOnboarding && !liquidGlassLabEnabled &&
+            !prefs.getBoolean(KEY_STYLE_HANDLED, false)
+
+    internal fun chooseStyle(glass: Boolean) {
+        prefs.edit().putBoolean(KEY_LIQUID_GLASS_LAB_ENABLED, glass)
+            .putBoolean(KEY_STYLE_HANDLED, true).apply()
+    }
 
     /**
      * 是否已确认使用前须知
@@ -455,8 +474,21 @@ class AppPreferences(context: Context) {
      * 并随机分配冷却天数
      */
     fun recordImagesPickedByIdentity(identityKeys: Collection<String>) {
-        if (identityKeys.isEmpty()) return
+        applyAcceptedPicks(identityKeys, emptyMap(), reset = false)
+    }
+
+    internal fun applyAcceptedPicks(
+        identityKeys: Collection<String>,
+        migrations: Map<Long, String>,
+        reset: Boolean
+    ) {
+        if (reset) {
+            pickTimestampsPrefs.edit().clear().apply()
+            return
+        }
+        if (identityKeys.isEmpty() && migrations.isEmpty()) return
         val editor = pickTimestampsPrefs.edit()
+        migrations.forEach { (id, key) -> migratePick(editor, id, key) }
         val now = System.currentTimeMillis()
 
         identityKeys.forEach { key ->
@@ -476,17 +508,22 @@ class AppPreferences(context: Context) {
      * @return 是否发生改写
      */
     fun migratePickRecordToIdentity(bareId: Long, identityKey: String): Boolean {
+        val editor = pickTimestampsPrefs.edit()
+        if (!migratePick(editor, bareId, identityKey)) return false
+        editor.apply()
+        return true
+    }
+
+    private fun migratePick(editor: android.content.SharedPreferences.Editor, bareId: Long, identityKey: String): Boolean {
         val pickedAt = pickTimestampsPrefs.getLong("time_$bareId", 0L)
         if (pickedAt == 0L) return false
         val days = pickTimestampsPrefs.getInt("days_$bareId", cooldownOptions.first())
-        val editor = pickTimestampsPrefs.edit()
         if (!pickTimestampsPrefs.contains("time_$identityKey")) {
             editor.putLong("time_$identityKey", pickedAt)
             editor.putInt("days_$identityKey", days)
         }
         editor.remove("time_$bareId")
         editor.remove("days_$bareId")
-        editor.apply()
         return true
     }
 
@@ -684,12 +721,86 @@ class AppPreferences(context: Context) {
      * @param totalGroups 总组数
      * @param groupIds 所有组的ID列表（JSON数组格式）
      */
-    fun saveAlbumAnalysisResult(albumId: String, totalGroups: Int, groupIds: List<String>) {
-        albumCleanupPrefs.edit()
+    fun saveAlbumAnalysisResult(
+        albumId: String, totalGroups: Int, groupIds: List<String>,
+        memberProofs: Map<String, String> = emptyMap()
+    ) = synchronized(albumCleanupPrefs) {
+        val editor = albumCleanupPrefs.edit()
             .putInt("total_$albumId", totalGroups)
             .putStringSet("groups_$albumId", groupIds.toSet())
             .putLong("analyzed_$albumId", System.currentTimeMillis())
-            .apply()
+        mergeCleanupMemberProofs(albumId, memberProofs, editor)
+        editor.apply()
+    }
+
+    // Serialize directory/proof changes with acknowledgement validation and commit.
+    // All AppPreferences instances for the same app share this SharedPreferences object.
+    internal fun saveCleanupDirectory(
+        albumId: String, members: Map<String, List<String>>, proofs: Map<String, String>,
+        reset: Boolean = false
+    ) = synchronized(albumCleanupPrefs) {
+        // Keep the old checkpoint intact until a full replacement is ready.
+        val editor = albumCleanupPrefs.edit()
+        if (reset) clearAlbumProgress(albumId, editor)
+        editor.putInt("total_$albumId", members.size)
+            .putStringSet("groups_$albumId", members.keys.toSet())
+            .putLong("analyzed_$albumId", System.currentTimeMillis())
+            .putInt("total_images_$albumId", members.values.sumOf { it.size })
+        if (reset) {
+            editor.putStringSet("member_proofs_$albumId", proofs.mapTo(hashSetOf()) { (key, proof) -> "$key:$proof" })
+        } else mergeCleanupMemberProofs(albumId, proofs, editor)
+        members.forEach { (groupId, keys) ->
+            editor.putInt("group_size_${albumId}_$groupId", keys.size)
+            editor.putString("group_images_${albumId}_$groupId", keys.joinToString(","))
+        }
+        editor.apply()
+    }
+
+    // Preserve the original receipt while the current version cannot be verified.
+    internal fun setHeldCleanupGroups(albumId: String, held: Set<String>) {
+        val key = "held_groups_$albumId"
+        if (albumCleanupPrefs.getStringSet(key, null).orEmpty() == held) return
+        albumCleanupPrefs.edit().putStringSet(key, held).apply()
+    }
+
+    private fun verifiedProcessedGroups(albumId: String): Set<String> =
+        getAlbumPermanentlyProcessedGroups(albumId) -
+            albumCleanupPrefs.getStringSet("held_groups_$albumId", null).orEmpty()
+
+    // Keep the first known version until an explicit reset. A refresh must not rebind
+    // old progress or acknowledgements to a replacement at the same MediaStore URI.
+    internal fun cleanupMemberProofs(albumId: String): Map<String, String> =
+        albumCleanupPrefs.getStringSet("member_proofs_$albumId", null).orEmpty().associate {
+            it.substringBefore(':') to it.substringAfter(':', "")
+        }
+
+    internal fun addCleanupMemberProofs(albumId: String, proofs: Map<String, String>) {
+        if (proofs.isEmpty()) return
+        synchronized(albumCleanupPrefs) {
+            val editor = albumCleanupPrefs.edit()
+            mergeCleanupMemberProofs(albumId, proofs, editor)
+            editor.apply()
+        }
+    }
+
+    private fun mergeCleanupMemberProofs(
+        albumId: String, proofs: Map<String, String>, editor: SharedPreferences.Editor
+    ) {
+        if (proofs.isEmpty()) return
+        val existing = cleanupMemberProofs(albumId)
+        val merged = proofs + existing
+        val entries = merged.mapTo(hashSetOf()) { (key, proof) -> "$key:$proof" }
+        editor.putStringSet("member_proofs_$albumId", entries)
+    }
+
+    // Narrowing the next snapshot cannot resolve a previously observed volume collision.
+    internal fun rememberAmbiguousCleanupGroups(albumId: String, groups: Set<String>): Set<String> {
+        val key = "ambiguous_groups_$albumId"
+        val previous = albumCleanupPrefs.getStringSet(key, null).orEmpty()
+        if (previous.containsAll(groups)) return previous
+        val combined = previous + groups
+        albumCleanupPrefs.edit().putStringSet(key, combined).apply()
+        return combined
     }
     
     /**
@@ -760,7 +871,7 @@ class AppPreferences(context: Context) {
      */
     fun getAlbumRemainingImages(albumId: String): Int {
         val groupIds = getAlbumGroupIds(albumId)
-        val permanentlyProcessed = getAlbumPermanentlyProcessedGroups(albumId)
+        val permanentlyProcessed = verifiedProcessedGroups(albumId)
         
         // 计算未处理组的照片数之和
         return groupIds
@@ -796,7 +907,7 @@ class AppPreferences(context: Context) {
      */
     fun getAlbumProcessedGroups(albumId: String): Int {
         val groupIds = getAlbumGroupIds(albumId)
-        val permanentlyProcessed = getAlbumPermanentlyProcessedGroups(albumId)
+        val permanentlyProcessed = verifiedProcessedGroups(albumId)
         // 使用永久标记计算已处理的组数
         return groupIds.count { it in permanentlyProcessed }
     }
@@ -840,7 +951,7 @@ class AppPreferences(context: Context) {
      * 迁移的组目录写回通道——groups_ 与 processed_ 口径必须一致，否则
      * 已处理数/剩余数/完成状态失真）。
      */
-    fun replaceAlbumGroupIds(albumId: String, groupIds: Set<String>) {
+    fun replaceAlbumGroupIds(albumId: String, groupIds: Set<String>) = synchronized(albumCleanupPrefs) {
         albumCleanupPrefs.edit()
             .putStringSet("groups_$albumId", groupIds)
             .apply()
@@ -850,9 +961,9 @@ class AppPreferences(context: Context) {
      * 组成员持久化键改名（C1/T03-GROUPID 复验轮：group_images_ 与组目录
      * 同步迁移；源键不存在时为无操作）。
      */
-    fun renameGroupMembersKey(albumId: String, fromGroupId: String, toGroupId: String) {
+    fun renameGroupMembersKey(albumId: String, fromGroupId: String, toGroupId: String) = synchronized(albumCleanupPrefs) {
         val members = albumCleanupPrefs.getString("group_images_${albumId}_$fromGroupId", null)
-            ?: return
+            ?: return@synchronized
         albumCleanupPrefs.edit()
             .putString("group_images_${albumId}_$toGroupId", members)
             .remove("group_images_${albumId}_$fromGroupId")
@@ -937,25 +1048,43 @@ class AppPreferences(context: Context) {
      * 
      * @param albumId 图集ID
      */
-    fun resetAlbumCleanupState(albumId: String) {
+    fun resetAlbumCleanupState(albumId: String) = synchronized(albumCleanupPrefs) {
+        val editor = albumCleanupPrefs.edit()
+        clearAlbumProgress(albumId, editor)
+        editor.apply()
+    }
+
+    private fun clearAlbumProgress(albumId: String, editor: SharedPreferences.Editor) {
+        getAlbumGroupIds(albumId).forEach { id ->
+            editor.remove("group_images_${albumId}_$id").remove("group_size_${albumId}_$id")
+        }
         val completedSet = getCompletedCleanupAlbumIds().toMutableSet()
         completedSet.remove(albumId)
         
-        albumCleanupPrefs.edit()
+        editor.remove("total_images_$albumId")
             .remove("total_$albumId")
             .remove("groups_$albumId")
             .remove("analyzed_$albumId")
             .remove("processed_$albumId")  // 清除永久处理记录
             .remove("acknowledged_members_$albumId")
+            .remove("member_proofs_$albumId")
+            .remove("ambiguous_groups_$albumId")
+            .remove("held_groups_$albumId")
+            .remove("checkpoint_groups_$albumId")
+            .remove("checkpoint_groups_order_$albumId")
+            .remove("checkpoint_index_$albumId")
+            .remove("checkpoint_time_$albumId")
             .putStringSet(KEY_COMPLETED_CLEANUP_ALBUMS, completedSet)
-            .apply()
+
     }
     
     /**
      * 清除所有图集清理状态
      */
     fun clearAllAlbumCleanupState() {
-        albumCleanupPrefs.edit().clear().apply()
+        synchronized(albumCleanupPrefs) {
+            albumCleanupPrefs.edit().clear().apply()
+        }
         currentCleanupAlbumId = null
     }
     
@@ -1062,7 +1191,12 @@ class AppPreferences(context: Context) {
         acknowledgeCleanupMembers(setOf(identityKey))
     }
 
-    fun acknowledgeCleanupMembers(identityKeys: Set<String>) {
+    internal fun acknowledgeCleanupRows(rows: List<ImageFile>) {
+        val proofs = rows.associate { it.mediaIdentityKey() to it.cleanupMemberProof() }
+        acknowledgeCleanupMembers(proofs.keys, proofs)
+    }
+
+    fun acknowledgeCleanupMembers(identityKeys: Set<String>, proofs: Map<String, String?> = emptyMap()) {
         if (identityKeys.isEmpty()) return
         // 不同 AppPreferences 实例仍共享此对象，读并集与写入必须共用同一把锁。
         synchronized(albumCleanupPrefs) {
@@ -1075,7 +1209,12 @@ class AppPreferences(context: Context) {
                 val members = getAlbumGroupIds(albumId).flatMap { groupId ->
                     getGroupImageIds(albumId, groupId).orEmpty()
                 }.toSet()
-                val confirmed = identityKeys.intersect(members)
+                val expected = cleanupMemberProofs(albumId)
+                val confirmed = identityKeys.intersect(members).filter { key ->
+                    // Legacy key-only confirmations are valid only on unversioned directories.
+                    if (key in expected) expected[key] == proofs[key]
+                    else key !in proofs || proofs[key] != null
+                }
                 if (confirmed.isEmpty()) continue
                 val acknowledged = getAlbumAcknowledgedCleanupMembers(albumId)
                 editor.putStringSet("acknowledged_members_$albumId", acknowledged + confirmed)
@@ -1083,7 +1222,7 @@ class AppPreferences(context: Context) {
             }
             // commit=false 也可能先改变内存；同值重试仍须同步落盘，不能据内存跳过。
             if (hasConfirmedMembers && !editor.commit()) {
-                throw IllegalStateException("Could not persist acknowledged cleanup member")
+                throw CleanupAcknowledgementWriteException()
             }
         }
     }
@@ -1100,7 +1239,7 @@ class AppPreferences(context: Context) {
      * @param groupId 组ID
      * @param imageIds 组内图片 ID 列表（按顺序）
      */
-    fun saveGroupImageIds(albumId: String, groupId: String, imageIds: List<Long>) {
+    fun saveGroupImageIds(albumId: String, groupId: String, imageIds: List<Long>) = synchronized(albumCleanupPrefs) {
         albumCleanupPrefs.edit()
             .putString("group_images_${albumId}_$groupId", imageIds.joinToString(","))
             .apply()
@@ -1114,7 +1253,7 @@ class AppPreferences(context: Context) {
      * @param albumId 图集ID
      * @param groupImageIds 组ID到成员身份键列表的映射
      */
-    fun saveGroupsImageIds(albumId: String, groupImageIds: Map<String, List<String>>) {
+    fun saveGroupsImageIds(albumId: String, groupImageIds: Map<String, List<String>>) = synchronized(albumCleanupPrefs) {
         val editor = albumCleanupPrefs.edit()
         groupImageIds.forEach { (groupId, memberKeys) ->
             editor.putString("group_images_${albumId}_$groupId", memberKeys.joinToString(","))
@@ -1329,6 +1468,7 @@ class AppPreferences(context: Context) {
         private const val KEY_CARD_STYLE_MODE = "card_style_mode"
         private const val KEY_SWIPE_STYLE = "swipe_style"
         private const val KEY_LIQUID_GLASS_LAB_ENABLED = "liquid_glass_lab_enabled"
+        private const val KEY_STYLE_HANDLED = "style_choice_handled_45"
         private const val KEY_HAS_COMPLETED_ONBOARDING = "has_completed_onboarding"
         private const val KEY_HAS_ACKNOWLEDGED_DISCLAIMER = "has_acknowledged_disclaimer"
         

@@ -26,12 +26,19 @@ import com.tabula.v3.data.preferences.RecommendMode
 import com.tabula.v3.data.preferences.TagSelectionMode
 import com.tabula.v3.data.preferences.ThemeMode
 import com.tabula.v3.data.repository.AlbumManager
+import com.tabula.v3.data.repository.AlbumUsageTracker
+import com.tabula.v3.data.repository.OrganizerHistory
+import com.tabula.v3.data.repository.SystemAlbumSyncManager
 import com.tabula.v3.ui.components.ArchiveSheetListProbe
+import com.tabula.v3.ui.components.GenieDeleteAnimTestHook
+import com.tabula.v3.ui.components.FixedTagRequest
+import com.tabula.v3.ui.components.UNDO_SNACKBAR_DURATION_MS
 import kotlinx.coroutines.runBlocking
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
 import java.io.FileInputStream
+import java.util.UUID
 import kotlin.math.abs
 
 @RunWith(AndroidJUnit4::class)
@@ -40,25 +47,39 @@ class ArchiveSheetRealDeckDeviceTest {
     private val context = instrumentation.targetContext
     private val automation = instrumentation.uiAutomation
     private val out = File(requireNotNull(context.getExternalFilesDir(null)), "archive-glass-evidence")
-    private val albumPrefix = "Archive bench "
+    private val nonce = UUID.randomUUID().toString().take(8)
+    private val args = InstrumentationRegistry.getArguments()
+    private val mode = args.getString("archiveMode")
+    private val direct = TagSelectionMode.entries.find { it.name == mode }
+    private val albumPrefix = if (direct == null) "Archive bench " else "QA$nonce "
+    private val glass = args.getString("archiveGlass", "true").toBooleanStrict()
+    private val case = args.getString("archiveCase", "undo")
     private val sheetTitle = "选择相册"
     private val deckHint = "↓ 下滑选择图集"
     private val observeNativeList = Build.VERSION.SDK_INT >= 35
 
     @Test
     fun realDeckArchiveEvidence() {
-        val mode = InstrumentationRegistry.getArguments().getString("archiveMode")
+        require(case in listOf("undo", "commit", "sequence", "reuse", "reuseCommit", "switch", "failure", "cancel", "hidden", "fallback"))
+        require(case == "undo" || direct == TagSelectionMode.FIXED_TAP)
+        val indices = when {
+            direct == null -> 1..25
+            case == "hidden" -> 0..1
+            else -> 1..1
+        }
         val undoOnly = mode == "undo"
         val paired = mode == "paired" || undoOnly
         out.mkdirs()
         File(out, "diagnostics.txt").writeText("")
         File(out, "scrolls.txt").writeText("")
         File(out, "conditions.txt").writeText(
-            "sdk=${Build.VERSION.SDK_INT}\nmode=${if (paired) "paired" else "probe"}\n" +
+            if (mode == "window") "mode=window glass=$glass run=$nonce style=${args.getString("archiveStyle")} fast=${args.getString("fast")}"
+            else if (direct != null || mode == "tour") "sdk=${Build.VERSION.SDK_INT} mode=$mode case=$case glass=$glass fixtureAlbums=${indices.count()}"
+            else "sdk=${Build.VERSION.SDK_INT}\nmode=${if (paired) "paired" else "probe"}\n" +
                 "requested=${if (paired) "off,on" else "off"}\neffectiveOn=${paired && Build.VERSION.SDK_INT >= 35}\n" +
                 "windowObservation=${if (Build.VERSION.SDK_INT >= 34) "clearCache" else "resetSameServiceInfo"}\n" +
                 "scrollObservation=${if (observeNativeList) "focusedModalLazyListState" else "freshAccessibilityTree"}\n" +
-                "scene=real Deck swipe to archive; opaque sheet; light paired frames; 25 fixture albums\n"
+                "scene=real Deck swipe to archive; archive sheet; light paired frames; 25 fixture albums\n"
         )
         val serviceInfo = automation.serviceInfo
         val previousFlags = serviceInfo.flags
@@ -69,6 +90,7 @@ class ArchiveSheetRealDeckDeviceTest {
         val originalTheme = prefs.themeMode
         val originalGlass = prefs.liquidGlassLabEnabled
         val originalTagMode = prefs.tagSelectionMode
+        val originalStyle = prefs.swipeStyle
         val originalRecommend = prefs.recommendMode
         val originalOnboarding = prefs.hasCompletedOnboarding
         val originalDisclaimer = prefs.hasAcknowledgedDisclaimer
@@ -88,7 +110,87 @@ class ArchiveSheetRealDeckDeviceTest {
             val warmPhoto = insertPhoto().also(media::add)
             runBlocking {
                 manager.initialize()
-                for (index in 1..25) albumIds += manager.createAlbum(albumName(index)).id
+                for (index in indices) {
+                    check(manager.albums.value.none { it.id == albumName(index) }) { "Fixture name already in use" }
+                    albumIds += manager.createAlbum(albumName(index)).id
+                }
+                if (case == "hidden") manager.hideAlbum(albumName(0))
+            }
+            if (direct != null) {
+                val cool = insertPhoto(warm = false).also(media::add)
+                prefs.tagSelectionMode = direct
+                args.getString("archiveStyle")?.let {
+                    prefs.swipeStyle = com.tabula.v3.data.preferences.SwipeStyle.valueOf(it)
+                    check(prefs.swipeStyle.name == it)
+                }
+                record("style=${prefs.swipeStyle}")
+                prefs.liquidGlassLabEnabled = glass
+                prefs.themeMode = ThemeMode.LIGHT
+                val oldFailure = SystemAlbumSyncManager.debugForceArchiveCopyFailure
+                try {
+                    SystemAlbumSyncManager.debugForceArchiveCopyFailure = case == "failure"
+                    FixedTagRequest.forceFallbackForTest = case == "fallback"
+                    ActivityScenario.launch(MainActivity::class.java).use {
+                        exerciseArchive(direct, manager, warmPhoto, cool, media)
+                    }
+                } finally {
+                    FixedTagRequest.forceFallbackForTest = false
+                    SystemAlbumSyncManager.debugForceArchiveCopyFailure = oldFailure
+                }
+                return
+            }
+            if (mode == "window") {
+                insertPhoto(warm = false).also(media::add)
+                prefs.swipeStyle = com.tabula.v3.data.preferences.SwipeStyle.valueOf(args.getString("archiveStyle","DRAW"))
+                prefs.liquidGlassLabEnabled = glass
+                prefs.themeMode = ThemeMode.LIGHT
+                if (args.getString("fast") in listOf("direct", "short")) {
+                    ArchiveSheetListProbe.incoming = null
+                    ArchiveSheetListProbe.stream = ""
+                }
+                record("style=${prefs.swipeStyle}")
+                ActivityScenario.launch(MainActivity::class.java).use {
+                    val first = deckPalette("window")
+                    windowProfile(first, prefs.swipeStyle.name == "DRAW")
+                    check(manager.getLastPendingArchive() == null)
+                }
+                return
+            }
+            if (mode == "timed") {
+                val immediate = args.getString("immediate") == "ready"
+                if (immediate) prefs.swipeStyle = com.tabula.v3.data.preferences.SwipeStyle.DRAW
+                record("style=${prefs.swipeStyle}")
+                insertPhoto(warm = false).also(media::add)
+                prefs.liquidGlassLabEnabled = true
+                prefs.themeMode = ThemeMode.LIGHT
+                ActivityScenario.launch(MainActivity::class.java).use {
+                    val first = deckPalette("timed")
+                    profileSheet(first, "first")
+                    profileSheet(first, "again")
+                    if (immediate) {
+                        profileSheet(!first, "switched", changeCard = true)
+                    } else {
+                        val screen = Rect().also(waitForWindow("card", deckHint).window::getBoundsInScreen)
+                        val y = screen.centerY()
+                        shell("input swipe ${screen.centerX()} $y ${screen.width()/14} $y 420")
+                        if (runCatching { deckPalette("left", !first, 2500) }.isFailure) {
+                            shell("input swipe ${screen.centerX()} $y ${screen.width()*13/14} $y 420")
+                            deckPalette("right", !first, 4000)
+                        }
+                        profileSheet(!first, "switched")
+                    }
+                }
+                return
+            }
+            if (mode == "tour") {
+                prefs.liquidGlassLabEnabled = glass
+                prefs.themeMode = if (args.getString("archiveDark") == "true") ThemeMode.DARK else ThemeMode.LIGHT
+                ActivityScenario.launch(MainActivity::class.java).use {
+                    deckPalette("tour")
+                    captureDeck("tour-deck").recycle()
+                    sheetTour(openSheet("tour"), manager, glass && observeNativeList)
+                }
+                return
             }
             phase("fixture-ready")
             val off = if (undoOnly) emptyList() else measure("off", false, if (paired) 3 else 1, prefs)
@@ -114,6 +216,10 @@ class ArchiveSheetRealDeckDeviceTest {
                     val reference = captureDeck("first-deck")
                     var window = openSheet("dark-on")
                     screenshot("dark-on", window)
+                    if (undoOnly && observeNativeList) {
+                        sheetTour(window, manager, expand = true)
+                        window = openSheet("dark-reopened")
+                    }
                     val firstPatch = if (observeNativeList && !undoOnly) readPatch("dark-first", reference) else null
                     reference.recycle()
                     if (firstPatch != null) {
@@ -143,7 +249,7 @@ class ArchiveSheetRealDeckDeviceTest {
                     newReference.recycle()
                     val album = visibleRows(window.root).minBy { it.first }
                     tap(bounds(album.second))
-                    waitForWindow("archive selection", "已添加到「${albumName(album.first)}」")
+                    waitForWindow("archive selection", "待归档至「${albumName(album.first)}」")
                     check(targetWindow(sheetTitle) == null) { "sheet remained open after archive selection" }
                     phase("archive-undo")
                     val selected = if (second) warmPhoto else coolPhoto
@@ -179,12 +285,274 @@ class ArchiveSheetRealDeckDeviceTest {
             prefs.themeMode = originalTheme
             prefs.liquidGlassLabEnabled = originalGlass
             prefs.tagSelectionMode = originalTagMode
+            prefs.swipeStyle = originalStyle
             prefs.recommendMode = originalRecommend
             prefs.hasCompletedOnboarding = originalOnboarding
             prefs.hasAcknowledgedDisclaimer = originalDisclaimer
             media.forEach { runCatching { context.contentResolver.delete(it, null, null) } }
-            runBlocking { albumIds.forEach { runCatching { manager.deleteAlbum(it) } } }
+            runBlocking {
+                if (case == "hidden" && albumName(0) in albumIds) manager.unhideAlbum(albumName(0))
+                albumIds.forEach { runCatching { manager.deleteAlbum(it) } }
+            }
         }
+    }
+
+    private fun bytes(uri: Uri) = requireNotNull(context.contentResolver.openInputStream(uri)).use { it.readBytes() }
+
+    private fun copies(album: String): Map<Uri, String> {
+        val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        return requireNotNull(context.contentResolver.query(
+            collection, arrayOf("_id", "_display_name"), "relative_path = ?",
+            arrayOf("Pictures/Tabula/$album/"), null
+        )).use { cursor ->
+            buildMap {
+                while (cursor.moveToNext()) put(ContentUris.withAppendedId(collection, cursor.getLong(0)), cursor.getString(1))
+            }
+        }
+    }
+
+    private fun await(label: String, condition: () -> Boolean) {
+        val end = SystemClock.uptimeMillis() + 6_000
+        while (!condition()) {
+            check(SystemClock.uptimeMillis() < end) { label }
+            SystemClock.sleep(75)
+        }
+    }
+
+    // DRAW deals to the right. Left on its first card is a no-op, so it cannot prove cancellation.
+    private fun advanceX(area: Rect): Int =
+        area.left + area.width() * (if (AppPreferences(context).swipeStyle.name == "DRAW") 13 else 1) / 14
+
+    private fun exerciseArchive(
+        entry: TagSelectionMode, manager: AlbumManager, warm: Uri, cool: Uri, media: MutableList<Uri>
+    ) {
+        val album = albumName(1)
+        val originals = listOf(warm, cool).associateWith(::bytes)
+        val firstWarm = deckPalette("direct fixture")
+        val first = if (firstWarm) warm else cool
+        val second = if (firstWarm) cool else warm
+        val tracker = AlbumUsageTracker.getInstance(context)
+        fun history() = runBlocking { OrganizerHistory.read(context).filter { it.title.endsWith(" · $album") } }
+        fun uses() = tracker.getAlbumStats(album)?.totalCount ?: 0
+        check(copies(album).isEmpty() && uses() == 0 && history().isEmpty())
+        check(manager.getLastPendingArchive() == null && manager.getSourceImagesForAlbum(album).isEmpty())
+        val existing = if (case == "reuse" || case == "reuseCommit") {
+            insertPhoto(firstWarm, "Pictures/Tabula/$album/").also {
+                media += it
+                check(bytes(it).contentEquals(originals.getValue(first)))
+            }
+        } else null
+        record("before source=$first second=$second existing=$existing album=$album case=$case glass=$glass")
+        fun switchPages() {
+            val deck = waitForWindow("before gallery", "图库")
+            tap(bounds(requireNotNull(find(deck.root, "图库"))))
+            val gallery = waitForWindow("gallery", "暂存清理")
+            captureDeck("gallery").recycle()
+            tap(bounds(requireNotNull(find(gallery.root, "卡片"))))
+            waitForWindow("returned", "选择图集")
+            deckPalette("returned", if (case == "cancel") firstWarm else !firstWarm)
+            captureDeck("returned").recycle()
+        }
+        fun select(expected: Uri): AlbumManager.PendingArchive? {
+            val deck = waitForWindow("ready", "卡片")
+            val area = Rect().also(deck.window::getBoundsInScreen)
+            val previous = manager.getLastPendingArchive()?.id
+            when (entry) {
+                TagSelectionMode.FIXED_TAP -> {
+                    if (case == "hidden") {
+                        val ordered = manager.albums.value.filter { it.id in setOf(albumName(0), album) }
+                        check(ordered.map { it.id } == listOf(albumName(0), album) && ordered.first().isHidden)
+                        check(find(deck.root, albumName(0))?.isVisibleToUser != true)
+                        record("before tap hidden=${ordered.first().id} then visible=$album")
+                    }
+                    val target = bounds(requireNotNull(find(deck.root, album)))
+                    check(!target.isEmpty && target.bottom < bounds(requireNotNull(find(deck.root, "卡片"))).top)
+                    if (case == "cancel") {
+                        check(!GenieDeleteAnimTestHook.holdNextStart)
+                        GenieDeleteAnimTestHook.holdNextStart = true
+                        try {
+                            tap(target)
+                            await("Genie never entered hold") { !GenieDeleteAnimTestHook.holdNextStart }
+                            val y = area.centerY()
+                            shell("input swipe ${area.centerX()} $y ${advanceX(area)} $y 420")
+                            SystemClock.sleep(400)
+                            captureDeck("held-after-drag").recycle()
+                            check(manager.getLastPendingArchive() == null)
+                            record("Genie held through drag, no pending action")
+                            switchPages()
+                            return null
+                        } finally {
+                            GenieDeleteAnimTestHook.holdNextStart = false
+                        }
+                    }
+                    tap(target)
+                }
+                TagSelectionMode.LIST_POPUP -> {
+                    val window = openSheet("single", minimumRows = 1)
+                    screenshot("single", window)
+                    tap(bounds(visibleRows(window.root).single().second))
+                }
+                TagSelectionMode.SWIPE_AUTO -> {
+                    touchSwipe(area.centerX(), area.height() * 3 / 10, area.height() * 6 / 10) {
+                        SystemClock.sleep(400)
+                        captureDeck("$entry-moving").recycle()
+                    }
+                }
+            }
+            await("New archive not queued for $expected") {
+                manager.getLastPendingArchive()?.let { it.id != previous } == true
+            }
+            val action = requireNotNull(manager.getLastPendingArchive())
+            record("queued action=${action.id} source=${action.imageUri} target=${action.albumId}")
+            check(action.albumId == album && action.imageId == ContentUris.parseId(expected) &&
+                action.imageUri == expected.toString())
+            waitForWindow("archive confirmation", "待归档至「$album」")
+            return action
+        }
+        try {
+            captureDeck("$entry-start").recycle()
+            val initial = select(first)
+            val sequence = case == "sequence"
+            if (sequence) {
+                deckPalette("next", !firstWarm)
+                check(manager.getLastPendingArchive()?.id == requireNotNull(initial).id)
+                select(second)
+            }
+            if (case != "cancel") {
+                waitForWindow("direct undo", "撤销")
+                captureDeck("$entry-undo").recycle()
+            }
+            val undoRequested = case == "fallback" || case == "undo" || case == "reuse" || sequence
+            if (undoRequested) {
+                val undo = waitForWindow("ready to undo", "撤销")
+                tap(bounds(requireNotNull(find(undo.root, "撤销"))))
+                await("Undo did not clear pending archive") { manager.getLastPendingArchive() == null }
+                deckPalette("restored", if (sequence) !firstWarm else firstWarm)
+            } else if (case == "switch") {
+                switchPages()
+            }
+            val committed = case in setOf("commit", "reuseCommit", "sequence", "switch", "hidden")
+            val title = when {
+                case == "failure" -> "未能确认归档成功"
+                committed && existing != null -> "已复用副本"
+                committed -> "已新建副本"
+                else -> null
+            }
+            SystemClock.sleep(UNDO_SNACKBAR_DURATION_MS + 1_200)
+            if (title != null) await("No terminal history for $album") { history().isNotEmpty() }
+            instrumentation.waitForIdleSync()
+            val after = copies(album)
+            val members = runBlocking { manager.getImageIdsForAlbum(album) }
+            val sources = manager.getSourceImagesForAlbum(album)
+            val ledger = runBlocking { manager.copyEvidenceStore.loadAll().filterKeys { it in originals.keys.map(Uri::toString) } }
+            val log = history().map { it.title }
+            record("after copies=$after members=$members sources=$sources ledger=$ledger usage=${uses()} history=$log")
+            check(manager.getLastPendingArchive() == null && targetWindow("撤销") == null)
+            originals.forEach { (uri, data) -> check(bytes(uri).contentEquals(data)) }
+            if (undoRequested || case == "cancel") deckPalette("after timeout", if (sequence) !firstWarm else firstWarm)
+            check(members.sorted() == after.keys.map(ContentUris::parseId).sorted())
+            check(after.size == if (committed || existing != null) 1 else 0)
+            if (existing != null) check(after.keys.single() == existing)
+            after.keys.forEach { check(bytes(it).contentEquals(originals.getValue(first))) }
+            check(uses() == if (committed) 1 else 0)
+            check(sources == if (committed) listOf(first) else emptyList())
+            check(log == listOfNotNull(title?.let { "$it · $album" }))
+            if (case == "hidden") {
+                val hidden = albumName(0)
+                check(copies(hidden).isEmpty() && manager.getSourceImagesForAlbum(hidden).isEmpty())
+                check(tracker.getAlbumStats(hidden) == null)
+                check(runBlocking { OrganizerHistory.read(context).none { it.title.endsWith(" · $hidden") } })
+                record("hidden=$hidden has no copies, sources, usage or history")
+            }
+            if (committed) {
+                val evidence = ledger.values.single()
+                check(ledger.keys.single() == first.toString() && evidence.albumId == album &&
+                    Uri.parse(evidence.destinationUri) == after.keys.single())
+            } else check(ledger.isEmpty())
+            captureDeck("$entry-final").recycle()
+            if (case == "cancel") {
+                // A held animation can still paint the old photo while all gestures stay blocked.
+                val deck = waitForWindow("after cancellation", "选择图集")
+                val area = Rect().also(deck.window::getBoundsInScreen)
+                val y = area.centerY()
+                shell("input swipe ${area.centerX()} $y ${advanceX(area)} $y 420")
+                deckPalette("gesture unlocked after cancellation", !firstWarm)
+                captureDeck("unlocked-next").recycle()
+                check(manager.getLastPendingArchive() == null && copies(album).isEmpty() && history().isEmpty())
+                record("After cancellation a real swipe advanced to $second")
+            }
+            phase("$entry $case glass=$glass verified")
+        } finally {
+            // Only remove our own generated, byte-verified fixtures after all observations.
+            val targets = if (case == "hidden") listOf(albumName(0), album) else listOf(album)
+            targets.flatMap { copies(it).entries }.forEach { (uri, name) ->
+                val source = when (name) {
+                    photoName(true) -> warm
+                    photoName(false) -> cool
+                    else -> null
+                }
+                if (source != null && uri !in media && bytes(uri).contentEquals(originals.getValue(source))) media += uri
+            }
+            targets.filter { tracker.getAlbumStats(it) != null }.forEach(tracker::clearAlbumRecords)
+            runBlocking { manager.clearDeletedUris(originals.keys.map(Uri::toString).toSet()) }
+        }
+    }
+
+    private fun sheetTour(initial: AppWindow, manager: AlbumManager, expand: Boolean) {
+        fun settled(label: String): AppWindow {
+            SystemClock.sleep(600)
+            val sheet = waitForWindow(label, sheetTitle)
+            check(sheet.window.id == initial.window.id)
+            screenshot(label, sheet)
+            instrumentation.runOnMainSync {
+                ArchiveSheetListProbe.active?.let { probe ->
+                    val info = probe.rowCounts()
+                    record("$label complete=${info.first} partial=${info.second}")
+                }
+            }
+            return sheet
+        }
+        val normal = settled("tour-normal")
+        val before = visibleRows(normal.root).size
+        if (expand) {
+            tap(bounds(requireNotNull(find(normal.root, "展开相册列表"))))
+            val expanded = settled("tour-expanded")
+            val more = visibleRows(expanded.root).size
+            check(more > before) { "Expanded sheet still shows $more rows, before=$before" }
+            record("visible rows normal=$before expanded=$more")
+            tap(bounds(requireNotNull(find(expanded.root, "收起相册列表"))))
+            val collapsed = settled("tour-collapsed")
+            check(visibleRows(collapsed.root).size == before && find(collapsed.root, "展开相册列表") != null)
+        }
+        val list = waitForScrollWindow("tour", 0, initial.window.id)
+        val rows = list.rows
+        val anchor = if (observeNativeList) requireNotNull(readNativeList()) else null
+        touchSwipe(bounds(list.scrollable).centerX(), bounds(rows[rows.lastIndex - 1].second).centerY(),
+            bounds(rows.first().second).centerY()) {}
+        val moved = settled("tour-scrolled")
+        if (anchor != null) {
+            val later = requireNotNull(awaitNativeList("tour moved") { it.sameModal(anchor) && it.hasAdvancedFrom(anchor) })
+            record("scroll before=${anchor.describe()} after=${later.describe()}")
+        } else {
+            check(visibleRows(moved.root).maxOf { it.first } > rows.maxOf { it.first })
+        }
+        shell("input keyevent KEYCODE_BACK")
+        waitForWindow("tour-back", deckHint)
+        await("Archive sheet still open") { targetWindow(sheetTitle) == null }
+        check(manager.getLastPendingArchive() == null)
+        captureDeck("tour-back").recycle()
+        if (args.getString("archiveDrag") == "true") {
+            val reopened = openSheet("drag")
+            val title = bounds(requireNotNull(find(reopened.root, sheetTitle)))
+            val area = Rect().also(reopened.window::getBoundsInScreen)
+            touchSwipe(area.centerX(), title.centerY(), area.bottom - 180) {}
+            await("drag did not dismiss") { targetWindow(sheetTitle) == null }
+            waitForWindow("drag closed", deckHint)
+            check(manager.getLastPendingArchive() == null)
+            record("drag dismissed without archive")
+        }
+        captureDeck("tour-closed").recycle()
+        phase("sheet tour passed")
     }
 
     private data class Patch(val bounds: androidx.compose.ui.unit.IntRect, val red: Int, val blue: Int) {
@@ -303,7 +671,6 @@ class ArchiveSheetRealDeckDeviceTest {
             phase("$label modal visible")
             var measuredModal: NativeArchiveList? = null
             var firstModal: NativeArchiveList? = null
-            val pixels = screenshot(label, window)
             val initialPatch = if (enabled && observeNativeList) {
                 readPatch("warm-light").also {
                     check(it.isWarm())
@@ -313,6 +680,8 @@ class ArchiveSheetRealDeckDeviceTest {
                 check(readBackdrop()?.sampled != true)
                 null
             }
+            val pixels = screenshot(label, window)
+            File(out, "$label-memory.txt").writeText(shell("dumpsys meminfo ${context.packageName}"))
             phase("$label initial render verified")
             shell("dumpsys gfxinfo ${context.packageName} reset")
             try {
@@ -353,8 +722,9 @@ class ArchiveSheetRealDeckDeviceTest {
                     }
                     touchSwipe(x, from, to) {
                         if (initialPatch != null) {
-                            check(readBackdrop()?.sampled != true) {
-                                "photo sample remained active during a moving album list"
+                            val moving = readBackdrop()
+                            check(moving?.sampled == true && moving.patch == initialPatch.bounds) {
+                                "title background lost alignment during list motion"
                             }
                             if (round == rounds - 1) {
                                 val frame = requireNotNull(automation.takeScreenshot())
@@ -366,7 +736,7 @@ class ArchiveSheetRealDeckDeviceTest {
                                 val delta = colors.average()
                                 save(frame, "$label-during-scroll")
                                 record("moving frame sampled area red-blue=$delta")
-                                check(abs(delta) < 30) { "previous warm sample remained visible during scroll ($delta)" }
+                                check(delta > 30) { "warm title lost its photo during scroll ($delta)" }
                             }
                         }
                     }
@@ -399,7 +769,7 @@ class ArchiveSheetRealDeckDeviceTest {
                 }
             } finally {
                 val frames = File(out, "$label-framestats.txt")
-                if (!frames.isFile) frames.writeText(shell("dumpsys gfxinfo ${context.packageName} framestats"))
+                frames.writeText(shell("dumpsys gfxinfo ${context.packageName} framestats"))
             }
             val finalModal = measuredModal
             val sameModal = if (finalModal != null) {
@@ -465,7 +835,167 @@ class ArchiveSheetRealDeckDeviceTest {
         return null
     }
 
-    private fun openSheet(stage: String): AppWindow {
+    private fun windowProfile(first: Boolean, draw: Boolean) {
+        val rect = Rect().also(waitForWindow("front", deckHint).window::getBoundsInScreen)
+        val x = rect.centerX()
+        val y = rect.centerY()
+        val endX = if (draw) rect.width()*13/14 else rect.width()/14
+        val fast = args.getString("fast", "normal")
+        fun forward() = shell("input swipe $x $y $endX $y 420")
+        fun ready() = await("front switched and usable") {
+            val root = targetWindow(deckHint)?.root ?: return@await false
+            find(root, photoName(!first))?.isVisibleToUser == true &&
+                find(root, "分享当前照片")?.isEnabled == true
+        }
+        for (label in listOf("first", "again", "switch")) {
+            val changed = label == "switch"
+            val warm = if (changed) !first else first
+            if (changed && fast == "normal") {
+                forward()
+                ready()
+                deckPalette("next", warm)
+            }
+            SystemClock.sleep(450)
+            shell("dumpsys gfxinfo ${context.packageName} reset")
+            val times = mutableMapOf<String, Long>()
+            val callback = object : android.view.Choreographer.FrameCallback {
+                override fun doFrame(frameTimeNanos: Long) {
+                    val now = SystemClock.uptimeMillis()
+                    val sheet = ArchiveSheetListProbe.active
+                    if (sheet != null) {
+                        times.putIfAbsent("mounted", now)
+                        if ("focus" !in times && sheet.snapshot()?.visibleItems?.isNotEmpty() == true)
+                            times["focus"] = now
+                        if (sheet.bitmapPreparation().ready) times.putIfAbsent("bitmap", now)
+                        if (ArchiveSheetListProbe.backdrop?.invoke()?.sampled == true)
+                            times.putIfAbsent("draw", now)
+                    }
+                    if ("draw" !in times || "focus" !in times)
+                        android.view.Choreographer.getInstance().postFrameCallback(this)
+                }
+            }
+            val down = "input swipe $x ${rect.height()*30/100} $x ${rect.height()*86/100} 400"
+            instrumentation.runOnMainSync { android.view.Choreographer.getInstance().postFrameCallback(callback) }
+            val start: Long
+            try {
+                if (changed && fast == "ready") { forward(); ready() }
+                start = SystemClock.uptimeMillis()
+                if (changed && fast in listOf("direct", "baseline", "short")) {
+                    forward()
+                    val release = SystemClock.uptimeMillis()
+                    val duration = if (args.getString("earlyRelease") == "true") "32" else "110"
+                    shell(if (fast == "short") down.removeSuffix("400") + duration else down)
+                    times["release"] = release
+                }
+                else shell(down)
+                SystemClock.sleep((start + 3500 - SystemClock.uptimeMillis()).coerceAtLeast(0))
+            } finally {
+                instrumentation.runOnMainSync { android.view.Choreographer.getInstance().removeFrameCallback(callback) }
+            }
+            val elapsed = SystemClock.uptimeMillis()-start
+            File(out, "$label-window.txt").writeText(shell("dumpsys gfxinfo ${context.packageName} framestats"))
+            record("window $label start=$start elapsed=$elapsed warm=$warm fast=$fast ${times.mapValues { it.value-start }}")
+            if (changed) {
+                if (fast in listOf("direct", "short")) record("incoming=${ArchiveSheetListProbe.incoming} expected=${photoName(warm)}")
+                if (fast in listOf("direct", "short")) {
+                    record("stream=${ArchiveSheetListProbe.stream}")
+                    check(ArchiveSheetListProbe.incoming == photoName(warm))
+                }
+            }
+            check("draw" in times && "focus" in times) { "panel not ready $label" }
+            val patch = requireNotNull(readBackdrop()).patch
+            val shot = captureDeck("window-$label")
+            val pixel = shot.getPixel(patch.center.x,patch.center.y)
+            shot.recycle()
+            val diff = Color.red(pixel)-Color.blue(pixel)
+            record("delta=$diff expected=${photoName(warm)}")
+            check(abs(diff)>30 && (diff>0)==warm)
+            shell("input keyevent KEYCODE_BACK")
+            await("dismiss") { targetWindow(sheetTitle)==null && readBackdrop()==null }
+            check(deckPalette("back")==warm)
+        }
+        File(out, "post-memory.txt").writeText(shell("dumpsys meminfo ${context.packageName}"))
+    }
+
+    private fun profileSheet(warm: Boolean, label: String, changeCard: Boolean = false) {
+        val area = Rect().also(waitForWindow(label, deckHint).window::getBoundsInScreen)
+        val x = area.centerX()
+        val top = area.height() * 30 / 100
+        val bottom = area.height() * 86 / 100
+        shell("dumpsys gfxinfo ${context.packageName} reset")
+        val stamps = java.util.concurrent.ConcurrentHashMap<String, Long>()
+        val armed = java.util.concurrent.atomic.AtomicBoolean(true)
+        val callback = object : android.view.Choreographer.FrameCallback {
+            override fun doFrame(time: Long) {
+                if (!armed.get()) return
+                val now = SystemClock.uptimeMillis()
+                val sheet = ArchiveSheetListProbe.active
+                if (sheet != null) {
+                    stamps.putIfAbsent("mounted", now)
+                    val prep = sheet.bitmapPreparation()
+                    if (prep.ready) stamps.putIfAbsent("ready", now)
+                    if (sheet.snapshot() != null) stamps.putIfAbsent("focused", now)
+                    if (ArchiveSheetListProbe.backdrop?.invoke()?.sampled == true) stamps.putIfAbsent("drawn", now)
+                }
+                android.view.Choreographer.getInstance().postFrameCallback(this)
+            }
+        }
+        instrumentation.runOnMainSync { android.view.Choreographer.getInstance().postFrameCallback(callback) }
+        var release = 0L
+        var start = 0L
+        var shots = 0
+        var worst = 0L
+        var wrong = 0
+        try {
+            if (changeCard) {
+                val y = area.centerY()
+                shell("input swipe $x $y ${area.left + area.width()*13/14} $y 420")
+                release = SystemClock.uptimeMillis()
+                await("next DRAW card and enabled share") {
+                    val root = targetWindow(deckHint)?.root ?: return@await false
+                    find(root, photoName(warm))?.isVisibleToUser == true &&
+                        find(root, "分享当前照片")?.isEnabled == true
+                }
+            }
+            start = SystemClock.uptimeMillis()
+            automation.executeShellCommand("input swipe $x $top $x $bottom 400").use {
+                while (SystemClock.uptimeMillis() - start < 6500) {
+                    val tick = SystemClock.uptimeMillis()
+                    val shot = automation.takeScreenshot() ?: continue
+                    val now = SystemClock.uptimeMillis()
+                    worst = maxOf(worst, now-tick)
+                    shots++
+                    // Light sheet crossing the lower card, then the title over the front photo.
+                    val edge = shot.getPixel(area.width()/24, area.height() * 65 / 100)
+                    val sample = shot.getPixel(x, area.height() * 33 / 100)
+                    shot.recycle()
+                    if (Color.blue(edge) > 205 && Color.red(edge) > 205 && Color.green(edge) > 205 &&
+                        stamps.containsKey("mounted")) stamps.putIfAbsent("visible", now)
+                    val delta = Color.red(sample)-Color.blue(sample)
+                    if (stamps.containsKey("visible") &&
+                        minOf(Color.red(sample), Color.blue(sample)) > 85 && abs(delta) >= 30) {
+                        if ((delta > 0) != warm) wrong++
+                        else {
+                            stamps.putIfAbsent("tint", now)
+                            if (stamps.containsKey("drawn")) { stamps["color"] = now; break }
+                        }
+                    }
+                    SystemClock.sleep(12)
+                }
+            }
+        } finally { armed.set(false) }
+        var prep: ArchiveSheetListProbe.BitmapPreparation? = null
+        instrumentation.runOnMainSync { prep = ArchiveSheetListProbe.active?.bitmapPreparation?.invoke() }
+        if (changeCard) record("right release to new card and swipe=${start-release} ms")
+        record("time $label warm=$warm ${stamps.mapValues { it.value-start }} shots=$shots captureMax=$worst wrong=$wrong prep=$prep")
+        File(out, "$label-frames.txt").writeText(shell("dumpsys gfxinfo ${context.packageName} framestats"))
+        check(stamps.containsKey("color") && wrong == 0)
+        shell("input keyevent KEYCODE_BACK")
+        await("close after timing") { targetWindow(sheetTitle) == null }
+        SystemClock.sleep(350)
+    }
+
+    private fun openSheet(stage: String, minimumRows: Int = 3): AppWindow {
         val deck = waitForWindow("$stage Deck", deckHint)
         val bar = Rect().also(deck.window::getBoundsInScreen)
         check(!bar.isEmpty)
@@ -477,11 +1007,11 @@ class ArchiveSheetRealDeckDeviceTest {
         check(sheet.window.id != deck.window.id) { "archive UI did not open in its modal window" }
         val sheetId = sheet.window.id
         val readyBy = SystemClock.uptimeMillis() + 5_000
-        while (visibleRows(sheet.root).size < 3 && SystemClock.uptimeMillis() < readyBy) {
+        while (visibleRows(sheet.root).size < minimumRows && SystemClock.uptimeMillis() < readyBy) {
             SystemClock.sleep(100)
             targetWindow(windowId = sheetId)?.let { sheet = it }
         }
-        check(visibleRows(sheet.root).size >= 3) { "archive window did not have fixture list rows" }
+        check(visibleRows(sheet.root).size >= minimumRows) { "archive window did not have fixture list rows" }
         record("$stage Deck=${deck.window.id} sheet=${sheet.window.id} owner=${sheet.root.packageName} title=$sheetTitle rows=${visibleRows(sheet.root).map { it.first }}")
         return sheet
     }
@@ -635,7 +1165,11 @@ class ArchiveSheetRealDeckDeviceTest {
         val tones = colors.map { color -> (color shr 16) and 0xff }
         save(bitmap, label)
         check(abs(tones.max() - tones.min()) >= 90) { "$label: title pixels lack visible light/dark separation" }
-        return colors.toList()
+        // The expand action shortens only the glass title node. Compare the same
+        // leading glyph region in both themes, retaining the full-node contrast check.
+        val width = (96 * context.resources.displayMetrics.density).toInt()
+        check(title.width() >= width)
+        return List(width * title.height()) { i -> colors[(i / width) * title.width() + i % width] }
     }
 
     private fun save(bitmap: Bitmap, label: String) {
@@ -643,12 +1177,14 @@ class ArchiveSheetRealDeckDeviceTest {
         finally { bitmap.recycle() }
     }
 
-    private fun insertPhoto(warm: Boolean = true): Uri {
+    private fun photoName(warm: Boolean) = "archive-deck-$nonce-${if (warm) "warm" else "cool"}.jpg"
+
+    private fun insertPhoto(warm: Boolean = true, path: String = "Pictures/ArchiveBench/"): Uri {
         val resolver = context.contentResolver
         val photo = requireNotNull(resolver.insert(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, if (warm) "archive-deck-warm.jpg" else "archive-deck-cool.jpg")
+            put(MediaStore.MediaColumns.DISPLAY_NAME, photoName(warm))
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-            put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/ArchiveBench/")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, path)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }))
         try {

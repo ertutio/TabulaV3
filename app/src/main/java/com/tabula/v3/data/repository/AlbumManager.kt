@@ -4,9 +4,13 @@ import android.content.Context
 import android.net.Uri
 import android.provider.MediaStore
 import android.util.Log
+import com.tabula.v3.permission.MediaPermissionPolicy
 import com.tabula.v3.data.model.Album
+import com.tabula.v3.data.album.isConcrete
 import com.tabula.v3.data.model.AlbumCopyTarget
 import com.tabula.v3.data.model.ImageFile
+import com.tabula.v3.data.model.MediaItemKey
+import com.tabula.v3.data.model.mediaItemKeyFromUri
 import com.tabula.v3.data.model.AlbumActionType
 import com.tabula.v3.data.model.AlbumMapping
 import com.tabula.v3.data.model.PendingAlbumAction
@@ -14,7 +18,6 @@ import com.tabula.v3.data.model.SyncMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Job
@@ -127,7 +130,10 @@ class AlbumManager(private val context: Context) {
          */
         val intentTicket: com.tabula.v3.data.balance.Ticket =
             com.tabula.v3.data.balance.Ticket.None,
-        val copyTarget: AlbumCopyTarget? = null
+        val copyTarget: AlbumCopyTarget? = null,
+        val selectedSource: ImageFile? = null,
+        val emptyCreatedAt: Long? = null,
+        val displayName: String = albumName
     )
     
     // 待执行队列（栈结构，后进先撤销）
@@ -155,8 +161,17 @@ class AlbumManager(private val context: Context) {
         // C1/T03-COVER：用户设置的封面完整媒体身份（卷+数值 ID）。
         // coverVolumeName=null 为旧口径（卷未知，展示端唯一解析/歧义回退）。
         val coverImageId: Long? = null,
-        val coverVolumeName: String? = null
+        val coverVolumeName: String? = null,
+        // False for old records and system albums with only a color/order preference.
+        val creationId: String? = null,
+        val label: AlbumLabel? = null
     )
+
+    /** Local label bound to a concrete destination. Never used to build a path. */
+    data class AlbumLabel(val value: String, val volume: String, val path: String, val sequence: Long = 0) {
+        fun toJson() = JSONObject().put("value", value).put("volume", volume).put("path", path)
+            .put("sequence", sequence)
+    }
 
     // ========== 系统相册同步管理器 ==========
 
@@ -177,6 +192,20 @@ class AlbumManager(private val context: Context) {
         AlbumUsageTracker.getInstance(context)
     }
 
+    // A new, still-empty album can accept direct gestures until its first photo.
+    // On restart a missing bucket needs a fresh, explicit location choice.
+    private val freshAlbums = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    // Only completed removals may resume after a failed private metadata commit.
+    // In-memory by design: a restart cannot prove who removed an absent directory.
+    private data class RemovedEmptyAlbum(
+        val record: String,
+        val path: File,
+        val parent: EmptyAlbumDirectory.ParentIdentity
+    )
+    private val removedEmptyAlbums = mutableMapOf<String, RemovedEmptyAlbum>()
+    private val emptyAlbumOperations = Mutex()
+
     // ========== 相册 CRUD ==========
 
     /**
@@ -189,37 +218,33 @@ class AlbumManager(private val context: Context) {
         color: Long? = null,
         emoji: String? = null
     ): Album = withContext(Dispatchers.IO) {
-        // 1. 在系统中创建文件夹
-        val relativePath = syncManager.createBucket(name)
-        if (relativePath == null) {
-            // 系统文件夹创建失败，不保存元数据，避免数据不一致
-            Log.e(TAG, "Failed to create system bucket for $name, aborting album creation")
-            throw IllegalStateException("无法创建图集文件夹，请检查存储权限")
+        val (relativePath, metadata) = emptyAlbumOperations.withLock {
+            val path = syncManager.createBucket(name)
+                ?: throw IllegalStateException("无法创建图集文件夹，请检查存储权限")
+            val created = synchronized(this@AlbumManager) {
+                val current = loadMetadata()
+                val maxOrder = current.values.maxOfOrNull { it.order } ?: _albums.value.size
+                val meta = AlbumMetadata(name = name, color = color, order = maxOrder + 1,
+                    creationId = UUID.randomUUID().toString())
+                val updated = current + (name to meta)
+                saveMetadata(updated)
+                _metadata.value = updated
+                freshAlbums[name] = requireNotNull(meta.creationId)
+                meta
+            }
+            path to created
         }
-
-        // 2. 保存元数据（颜色、排序）- 只有系统文件夹创建成功才保存
-        val currentMetadata = loadMetadata()
-        val maxOrder = currentMetadata.values.maxOfOrNull { it.order } ?: _albums.value.size
-        
-        val metadata = AlbumMetadata(
-            name = name,
-            color = color,
-            order = maxOrder + 1
-        )
-        val updatedMetadata = currentMetadata + (name to metadata)
-        saveMetadata(updatedMetadata)
-        _metadata.value = updatedMetadata
-
         // 3. 构建 Album 对象返回
         val newAlbum = Album(
             id = name,  // 使用名称作为 ID（与系统 bucket 对应）
             name = name,
             color = color,
             emoji = emoji,
-            order = maxOrder + 1,
+            order = metadata.order,
+            createdAt = metadata.createdAt,
             isSyncEnabled = true,
             systemAlbumPath = relativePath,
-            copyTarget = AlbumCopyTarget(MediaStore.VOLUME_EXTERNAL_PRIMARY, relativePath),
+            copyTarget = AlbumCopyTarget(MediaStore.VOLUME_EXTERNAL_PRIMARY, relativePath, creationId = metadata.creationId),
             imageCount = 0
         )
 
@@ -231,29 +256,144 @@ class AlbumManager(private val context: Context) {
     }
 
     /**
+     * Only a present, unambiguous location owns a display name. A remounted album
+     * must not steal a name assigned while it was absent. Real bucket names win.
+     */
+    private fun applyLabels(physical: List<Album>, metadata: Map<String, AlbumMetadata>): List<Album> {
+        if (metadata.values.none { it.label != null } && physical.none { it.label != null }) return physical
+        val names = physical.mapTo(java.util.TreeSet(String.CASE_INSENSITIVE_ORDER)) { it.name }
+        val owners = java.util.TreeMap<String, String>(String.CASE_INSENSITIVE_ORDER)
+        for (album in physical) {
+            val label = metadata[album.name]?.label ?: continue
+            val target = album.copyTarget ?: continue
+            if (label.value == album.name || label.value.isBlank() ||
+                (!label.value.equals(album.name, true) && label.value in names) ||
+                !target.isConcrete() || target.volumeName != label.volume ||
+                target.relativePath?.trimEnd('/') != label.path
+            ) continue
+            val owner = owners[label.value]
+            if (owner == null || label.sequence > requireNotNull(metadata[owner]?.label).sequence) {
+                owners[label.value] = album.name
+            }
+        }
+        return physical.map { album ->
+            val title = metadata[album.name]?.label?.value?.takeIf { owners[it] == album.name }
+            if (title == album.label) album else album.copy(label = title)
+        }
+    }
+
+    private fun hasPhotoAccess() = MediaPermissionPolicy.hasMediaReadPermission(android.os.Build.VERSION.SDK_INT) {
+        context.checkSelfPermission(it) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+
+    /** The edit affordance never renames or creates a folder. Keep the physical bucket as the key. */
+    suspend fun setDisplayName(
+        album: Album,
+        value: String,
+        canCommit: () -> Boolean = { true }
+    ): Boolean = withContext(Dispatchers.IO) {
+        val display = value.trim()
+        val target = album.copyTarget ?: return@withContext false
+        if (album.name != album.id || display.isBlank() || display == "." || display == ".." ||
+            display.any { it.isISOControl() || it in "\\/:*?\"<>|" } ||
+            !target.isConcrete() || (target.metadataOnly && target.creationId == null) ||
+            !hasPhotoAccess()
+        ) return@withContext false
+        val label = AlbumLabel(display, requireNotNull(target.volumeName), requireNotNull(target.relativePath).trimEnd('/'))
+        try {
+            val saved = synchronized(this@AlbumManager) {
+                if (album.id in removedEmptyAlbums) return@synchronized false
+                val file = metadataFile
+                val original = if (file.exists()) file.readText() else null
+                val rows = if (original == null) JSONArray() else {
+                    val input = org.json.JSONTokener(original)
+                    val rows = input.nextValue() as? JSONArray ?: return@synchronized false
+                    if (input.nextClean() != 0.toChar()) return@synchronized false
+                    rows
+                }
+                val existing = (0 until rows.length()).map { rows.getJSONObject(it) }
+                if (existing.map { it.getString("name") }.distinct().size != existing.size) return@synchronized false
+                val row = existing.singleOrNull { it.getString("name") == album.name }
+                if (target.metadataOnly && (row == null || row.optString("creationId") != target.creationId ||
+                        row.optLong("createdAt", -1L) != album.createdAt)) return@synchronized false
+                val lastSequence = existing.maxOfOrNull {
+                    it.optJSONObject("localLabel")?.optLong("sequence", 0) ?: 0L
+                } ?: 0L
+                if (lastSequence == Long.MAX_VALUE) return@synchronized false
+                val edited = row ?: JSONObject().put("name", album.name).put("createdAt", album.createdAt)
+                    .put("order", album.order).also { rows.put(it) }
+                // Retain the binding when reverting a system name, so a missing system
+                // bucket can't turn into a synthetic empty album later.
+                if (display == album.name && target.creationId != null) edited.remove("localLabel")
+                else edited.put("localLabel", label.copy(sequence = lastSequence + 1).toJson())
+                val updated = parseMetadata(rows)
+                val albums = _albums.value
+                val current = albums.singleOrNull { it.id == album.id } ?: return@synchronized false
+                if (current.copyTarget != target || current.displayName != album.displayName ||
+                    albums.any { it.id != album.id &&
+                        (it.name.equals(display, true) || it.displayName.equals(display, true)) }
+                ) return@synchronized false
+                val renamed = applyLabels(albums, updated)
+                val staged = File.createTempFile("album-label-", ".tmp", file.parentFile)
+                try {
+                    staged.outputStream().use { out ->
+                        out.write(rows.toString().toByteArray())
+                        out.fd.sync()
+                    }
+                    if (!hasPhotoAccess() || (if (file.exists()) file.readText() else null) != original)
+                        return@synchronized false
+                    synchronized(publication) publish@ {
+                        if (_albums.value !== albums || !canCommit()) return@publish false
+                        // Atomic rename only. All IO for the contents is done outside this lock.
+                        java.nio.file.Files.move(staged.toPath(), file.toPath(),
+                            java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                        metadataRevision++
+                        _metadata.value = updated
+                        _albums.value = renamed
+                        true
+                    }
+                } finally {
+                    staged.delete()
+                }
+            }
+            saved
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not save album label", e)
+            false
+        }
+    }
+
+    /**
      * 更新相册元数据（颜色等）
      */
     suspend fun updateAlbum(album: Album) = withContext(Dispatchers.IO) {
+        require(album.id == album.name) { "Changing a bucket key would create an unrelated album" }
         // 更新元数据。C1/T03-COVER 复验轮四：名称/颜色等属性编辑**不得**把
         // 显示态的桶默认封面持久化为用户封面（否则自动封面被冻结）——封面
         // 字段保留元数据中已持久化的用户设置（无则继续走桶默认）。
         // 显式设置封面走 setAlbumCover。
-        val currentMetadata = loadMetadata()
-        val existing = currentMetadata[album.name]
-        val metadata = AlbumMetadata(
-            name = album.name,
-            color = album.color,
-            textColor = album.textColor,
-            order = album.order,
-            createdAt = album.createdAt,
-            isHidden = existing?.isHidden ?: false,
-            isExcludedFromRecommend = existing?.isExcludedFromRecommend ?: false,
-            coverImageId = existing?.coverImageId,
-            coverVolumeName = existing?.coverVolumeName
-        )
-        val updatedMetadata = currentMetadata + (album.name to metadata)
-        saveMetadata(updatedMetadata)
-        _metadata.value = updatedMetadata
+        synchronized(this@AlbumManager) {
+            val currentMetadata = loadMetadata()
+            val existing = currentMetadata[album.name]
+            val metadata = AlbumMetadata(
+                name = album.name,
+                color = album.color,
+                textColor = album.textColor,
+                order = album.order,
+                createdAt = album.createdAt,
+                isHidden = existing?.isHidden ?: false,
+                isExcludedFromRecommend = existing?.isExcludedFromRecommend ?: false,
+                coverImageId = existing?.coverImageId,
+                coverVolumeName = existing?.coverVolumeName,
+                creationId = existing?.creationId,
+                label = existing?.label
+            )
+            val updatedMetadata = currentMetadata + (album.name to metadata)
+            saveMetadata(updatedMetadata)
+            _metadata.value = updatedMetadata
+        }
 
         // 刷新图集列表
         refreshAlbumsFromSystem()
@@ -265,21 +405,25 @@ class AlbumManager(private val context: Context) {
      * 重启/刷新均保持。升级前无此通道（设置即被桶默认覆盖，从不生效）。
      */
     suspend fun setAlbumCover(albumName: String, image: ImageFile) = withContext(Dispatchers.IO) {
-        val currentMetadata = loadMetadata()
-        val existing = currentMetadata[albumName]
-        val metadata = AlbumMetadata(
-            name = albumName,
-            color = existing?.color,
-            textColor = existing?.textColor,
-            order = existing?.order ?: Int.MAX_VALUE,
-            createdAt = existing?.createdAt ?: System.currentTimeMillis(),
-            isHidden = existing?.isHidden ?: false,
-            isExcludedFromRecommend = existing?.isExcludedFromRecommend ?: false,
-            coverImageId = image.id,
-            coverVolumeName = image.volumeName
-        )
-        saveMetadata(currentMetadata + (albumName to metadata))
-        _metadata.value = currentMetadata + (albumName to metadata)
+        synchronized(this@AlbumManager) {
+            val currentMetadata = loadMetadata()
+            val existing = currentMetadata[albumName]
+            val metadata = AlbumMetadata(
+                name = albumName,
+                color = existing?.color,
+                textColor = existing?.textColor,
+                order = existing?.order ?: Int.MAX_VALUE,
+                createdAt = existing?.createdAt ?: System.currentTimeMillis(),
+                isHidden = existing?.isHidden ?: false,
+                isExcludedFromRecommend = existing?.isExcludedFromRecommend ?: false,
+                coverImageId = image.id,
+                coverVolumeName = image.volumeName,
+                creationId = existing?.creationId,
+                label = existing?.label
+            )
+            saveMetadata(currentMetadata + (albumName to metadata))
+            _metadata.value = currentMetadata + (albumName to metadata)
+        }
 
         // 刷新图集列表（用户封面优先于桶默认封面）
         refreshAlbumsFromSystem()
@@ -290,11 +434,13 @@ class AlbumManager(private val context: Context) {
      */
     suspend fun deleteAlbum(albumId: String) = withContext(Dispatchers.IO) {
         // 只删除元数据，不删除系统文件夹
-        val currentMetadata = loadMetadata()
-        val updatedMetadata = currentMetadata - albumId
-        saveMetadata(updatedMetadata)
-        _metadata.value = updatedMetadata
-        
+        synchronized(this@AlbumManager) {
+            val currentMetadata = loadMetadata()
+            val updatedMetadata = currentMetadata - albumId
+            saveMetadata(updatedMetadata)
+            _metadata.value = updatedMetadata
+        }
+
         // 刷新图集列表
         refreshAlbumsFromSystem()
         
@@ -305,20 +451,22 @@ class AlbumManager(private val context: Context) {
      * 隐藏图集（不删除系统文件夹和图片，只是不显示在列表中）
      */
     suspend fun hideAlbum(albumId: String) = withContext(Dispatchers.IO) {
-        val currentMetadata = loadMetadata().toMutableMap()
-        val existing = currentMetadata[albumId]
-        if (existing != null) {
-            currentMetadata[albumId] = existing.copy(isHidden = true)
-        } else {
-            // 创建新的元数据
-            currentMetadata[albumId] = AlbumMetadata(name = albumId, isHidden = true)
+        synchronized(this@AlbumManager) {
+            val currentMetadata = loadMetadata().toMutableMap()
+            val existing = currentMetadata[albumId]
+            if (existing != null) {
+                currentMetadata[albumId] = existing.copy(isHidden = true)
+            } else {
+                // 创建新的元数据
+                currentMetadata[albumId] = AlbumMetadata(name = albumId, isHidden = true)
+            }
+            saveMetadata(currentMetadata)
+            _metadata.value = currentMetadata
+
+            // 更新隐藏/屏蔽图集数量
+            updateHiddenAndExcludedCounts(currentMetadata)
         }
-        saveMetadata(currentMetadata)
-        _metadata.value = currentMetadata
-        
-        // 更新隐藏/屏蔽图集数量
-        updateHiddenAndExcludedCounts(currentMetadata)
-        
+
         // 刷新图集列表
         refreshAlbumsFromSystem()
         
@@ -329,21 +477,18 @@ class AlbumManager(private val context: Context) {
      * 取消隐藏图集
      */
     suspend fun unhideAlbum(albumId: String) = withContext(Dispatchers.IO) {
-        val currentMetadata = loadMetadata().toMutableMap()
-        val existing = currentMetadata[albumId]
-        if (existing != null) {
+        synchronized(this@AlbumManager) {
+            val currentMetadata = loadMetadata().toMutableMap()
+            val existing = currentMetadata[albumId] ?: return@withContext
             currentMetadata[albumId] = existing.copy(isHidden = false)
             saveMetadata(currentMetadata)
             _metadata.value = currentMetadata
-            
-            // 更新隐藏/屏蔽图集数量
             updateHiddenAndExcludedCounts(currentMetadata)
-            
-            // 刷新图集列表
-            refreshAlbumsFromSystem()
-            
-            Log.d(TAG, "Unhidden album: $albumId")
         }
+
+        // 刷新图集列表
+        refreshAlbumsFromSystem()
+        Log.d(TAG, "Unhidden album: $albumId")
     }
 
     // ========== 屏蔽图集（从推荐中排除） ==========
@@ -358,20 +503,22 @@ class AlbumManager(private val context: Context) {
      * @param excluded true 表示屏蔽，false 表示取消屏蔽
      */
     suspend fun setAlbumExcludedFromRecommend(albumId: String, excluded: Boolean) = withContext(Dispatchers.IO) {
-        val currentMetadata = loadMetadata().toMutableMap()
-        val existing = currentMetadata[albumId]
-        if (existing != null) {
-            currentMetadata[albumId] = existing.copy(isExcludedFromRecommend = excluded)
-        } else {
-            // 创建新的元数据
-            currentMetadata[albumId] = AlbumMetadata(name = albumId, isExcludedFromRecommend = excluded)
+        synchronized(this@AlbumManager) {
+            val currentMetadata = loadMetadata().toMutableMap()
+            val existing = currentMetadata[albumId]
+            if (existing != null) {
+                currentMetadata[albumId] = existing.copy(isExcludedFromRecommend = excluded)
+            } else {
+                // 创建新的元数据
+                currentMetadata[albumId] = AlbumMetadata(name = albumId, isExcludedFromRecommend = excluded)
+            }
+            saveMetadata(currentMetadata)
+            _metadata.value = currentMetadata
+
+            // 更新隐藏/屏蔽图集数量
+            updateHiddenAndExcludedCounts(currentMetadata)
         }
-        saveMetadata(currentMetadata)
-        _metadata.value = currentMetadata
-        
-        // 更新隐藏/屏蔽图集数量
-        updateHiddenAndExcludedCounts(currentMetadata)
-        
+
         Log.d(TAG, "Set album '$albumId' excludedFromRecommend=$excluded")
     }
 
@@ -449,7 +596,12 @@ class AlbumManager(private val context: Context) {
         
         val path = album.systemAlbumPath ?: return@withContext false
         val deleted = try {
-            removeEmptyAlbumRecord(albumId) { syncManager.deleteBucket(path) }
+            emptyAlbumOperations.withLock {
+                if (_albums.value.none { it == album }) return@withLock false
+                val directory = syncManager.emptyAlbumDirectory(path)
+                if (directory.album.name != album.name) return@withLock false
+                removeEmptyAlbumRecord(albumId, directory, expectedAlbum = album)
+            }
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -458,9 +610,6 @@ class AlbumManager(private val context: Context) {
         }
         if (!deleted) return@withContext false
 
-        val updated = loadMetadata()
-        _metadata.value = updated
-        updateHiddenAndExcludedCounts(updated)
         refreshAlbumsFromSystem()
         true
     }
@@ -468,17 +617,41 @@ class AlbumManager(private val context: Context) {
     // An unreadable list must never take the normal loadMetadata() fallback to an empty map.
     // Stage just this change in private storage, preserving even fields we don't yet recognise.
     internal suspend fun removeEmptyAlbumRecord(
-        albumId: String, removeDirectory: suspend () -> Boolean
+        albumId: String,
+        directory: EmptyAlbumDirectory,
+        expectedAlbum: Album? = null,
+        removeDirectory: () -> Boolean = { deleteEmptyAlbumDirectory(directory.root, directory.album) }
     ): Boolean {
+        currentCoroutineContext().ensureActive()
+        // Directory removal and committing its record form one non-suspending critical section.
+        return synchronized(this) {
+            removeEmptyAlbumRecordLocked(albumId, directory, expectedAlbum, removeDirectory)
+        }
+    }
+
+    private fun removeEmptyAlbumRecordLocked(
+        albumId: String, directory: EmptyAlbumDirectory, expectedAlbum: Album?, removeDirectory: () -> Boolean
+    ): Boolean {
+        val previousRemoval = removedEmptyAlbums[albumId]
         val file = metadataFile
-        if (!file.exists()) return albumId !in _metadata.value && removeDirectory()
+        if (!file.exists()) return false
         val original = file.readText()
         val input = org.json.JSONTokener(original)
         val rows = input.nextValue() as? JSONArray ?: return false
         if (input.nextClean() != 0.toChar()) return false
         val matches = (0 until rows.length()).filter { rows.getJSONObject(it).getString("name") == albumId }
-        if (matches.isEmpty()) return albumId !in _metadata.value && removeDirectory()
         val index = matches.singleOrNull() ?: return false
+        val selected = rows.getJSONObject(index)
+        if (expectedAlbum != null &&
+            (selected.optLong("createdAt", -1L) != expectedAlbum.createdAt ||
+                selected.optString("creationId", "") != expectedAlbum.copyTarget?.creationId.orEmpty())
+        ) return false
+        val record = selected.toString()
+        val path = directory.album.absoluteFile
+        if (previousRemoval != null &&
+            (previousRemoval.record != record || previousRemoval.path != path ||
+                !directory.isVerifiedAbsent(previousRemoval.parent))
+        ) return false
         rows.remove(index)
         val replacement = rows.toString()
         val staged = File.createTempFile("album-removal-", ".tmp", file.parentFile)
@@ -487,14 +660,32 @@ class AlbumManager(private val context: Context) {
                 it.write(replacement.toByteArray())
                 it.fd.sync()
             }
-            currentCoroutineContext().ensureActive()
-            // Do not abandon the private record between a successful rmdir and the rename.
-            return withContext(NonCancellable) {
-                if (file.readText() != original || !removeDirectory()) return@withContext false
-                synchronized(this@AlbumManager) {
-                    file.readText() == original && staged.renameTo(file) && file.readText() == replacement
+            if (file.readText() != original) return false
+            if (previousRemoval == null) {
+                val parent = directory.parentIdentity()
+                if (!removeDirectory()) return false
+                if (parent != null) {
+                    if (!directory.isVerifiedAbsent(parent)) return false
+                    removedEmptyAlbums[albumId] = RemovedEmptyAlbum(record, path, parent)
                 }
             }
+            if (file.readText() != original) return false
+            if (previousRemoval != null && !directory.isVerifiedAbsent(previousRemoval.parent)) return false
+            // Never unlink working metadata as a fallback for unsupported atomic replacement.
+            java.nio.file.Files.move(
+                staged.toPath(), file.toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING
+            )
+            synchronized(publication) { metadataRevision++ }
+            if (file.readText() != replacement) return false
+            removedEmptyAlbums.remove(albumId)
+            freshAlbums.remove(albumId)
+            _albums.update { current -> current.filterNot { it.id == albumId } }
+            val updated = loadMetadata()
+            _metadata.value = updated
+            updateHiddenAndExcludedCounts(updated)
+            return true
         } finally {
             staged.delete()
         }
@@ -515,23 +706,22 @@ class AlbumManager(private val context: Context) {
      * 在锁定期内保持用户设定的顺序，不受智能排序影响。
      */
     suspend fun reorderAlbums(albumIds: List<String>) {
-        // 1. 更新元数据中的排序
-        val currentMetadata = _metadata.value.toMutableMap()
-        albumIds.forEachIndexed { index, albumName ->
-            val existing = currentMetadata[albumName]
-            if (existing != null) {
-                currentMetadata[albumName] = existing.copy(order = index)
-            } else {
-                // 新图集，创建元数据
-                currentMetadata[albumName] = AlbumMetadata(name = albumName, order = index)
+        withContext(Dispatchers.IO) {
+            synchronized(this@AlbumManager) {
+                val current = loadMetadata().toMutableMap()
+                val displayed = _albums.value.mapTo(hashSetOf()) { it.name }
+                albumIds.forEachIndexed { index, albumName ->
+                    val existing = current[albumName]
+                    if (existing != null) {
+                        current[albumName] = existing.copy(order = index)
+                    } else if (albumName in displayed && albumName !in removedEmptyAlbums) {
+                        current[albumName] = AlbumMetadata(name = albumName, order = index)
+                    }
+                }
+                saveMetadata(current)
+                _metadata.value = current
             }
         }
-        
-        // 2. 保存元数据
-        withContext(Dispatchers.IO) {
-            saveMetadata(currentMetadata)
-        }
-        _metadata.value = currentMetadata
         
         // 3. 更新内存中的图集列表排序
         val sortedAlbums = _albums.value.map { album ->
@@ -584,7 +774,7 @@ class AlbumManager(private val context: Context) {
             usageTracker.recordUsage(albumId)
             
             // 刷新图集列表以更新图片数量
-            refreshAlbumsFromSystem()
+            refreshAfterMediaChange()
         } else {
             Log.e(TAG, "Failed to copy image to $albumId")
         }
@@ -695,7 +885,7 @@ class AlbumManager(private val context: Context) {
 
         if (movedCount > 0) {
             // 只在有成功移动时刷新图集列表，失败项仍保留在原图集中。
-            refreshAlbumsFromSystem()
+            refreshAfterMediaChange()
         }
 
         Log.d(TAG, "Moved $movedCount identity-selected images to $toAlbumId; retained $retainedCount at source")
@@ -742,7 +932,7 @@ class AlbumManager(private val context: Context) {
         }
 
         // 刷新图集列表
-        refreshAlbumsFromSystem()
+        refreshAfterMediaChange()
 
         Log.d(TAG, "Copied ${resolvedRows.size}/${selectedIdentityKeys.size} identity-selected images to $toAlbumId")
         CopyImagesResult(
@@ -791,7 +981,7 @@ class AlbumManager(private val context: Context) {
 
         if (movedCount > 0) {
             // 只在有成功移动时刷新图集列表，失败项仍保留在原图集中。
-            refreshAlbumsFromSystem()
+            refreshAfterMediaChange()
         }
 
         Log.d(TAG, "Moved $movedCount images to $toAlbumId; retained $retainedCount at source")
@@ -822,153 +1012,214 @@ class AlbumManager(private val context: Context) {
         }
         
         // 刷新图集列表
-        refreshAlbumsFromSystem()
+        refreshAfterMediaChange()
         
         Log.d(TAG, "Copied ${imageIds.size} images to $toAlbumId")
     }
 
     // ========== 核心方法：从系统相册刷新图集列表 ==========
 
-    /**
-     * 从系统相册刷新图集列表
-     * 
-     * 这是核心方法：图集列表 = 系统相册 bucket 列表 + 元数据中的空图集
-     * 
-     * 重要：MediaStore 只返回包含图片的 bucket，所以空图集需要从元数据中恢复。
-     */
+    // The active gallery supplies buckets projected through permissions and the
+    // recycle bin. Metadata-only edits must not repopulate them from raw MediaStore.
+    private val publication = Any()
+    // Writers hold the metadata monitor, then advance this stamp under the
+    // publication lock. Publishing on Main never waits for metadata file IO.
+    private var metadataRevision = 0L
+    @Volatile private var appliedBuckets: List<LocalImageRepository.SystemBucket>? = null
+    private val _mediaChanges = MutableStateFlow(0L)
+    internal val mediaChanges = _mediaChanges.asStateFlow()
+    private val initialization = Mutex()
+    private var initialized = false
+
+    internal class AlbumProjection(
+        val buckets: List<LocalImageRepository.SystemBucket>,
+        val albums: List<Album>,
+        val metadata: Map<String, AlbumMetadata>,
+        val revision: Long
+    )
+
+    /** Prepare on IO. This must not expose any album or consume a fresh destination. */
+    internal suspend fun prepareProjection(
+        buckets: List<LocalImageRepository.SystemBucket>
+    ): AlbumProjection = withContext(Dispatchers.IO) {
+        initialization.withLock {
+            if (!initialized) {
+                _sourceImages.value = loadSourceImages()
+                usageTracker.initialize()
+                initialized = true
+            }
+        }
+        deriveAlbums(buckets)
+    }
+
+    /** Called at the same non-suspending commit point as the gallery rows. */
+    internal fun publishProjection(projection: AlbumProjection): Boolean = synchronized(publication) {
+        if (projection.revision != metadataRevision) return@synchronized false
+        appliedBuckets = projection.buckets
+        publishAlbums(projection)
+        true
+    }
+
+    private fun publishAlbums(projection: AlbumProjection) {
+        projection.buckets.forEach { freshAlbums.remove(it.name) }
+        _metadata.value = projection.metadata
+        updateHiddenAndExcludedCounts(projection.metadata)
+        _albums.value = projection.albums
+    }
+
+    // Keep an independent manager useful to callers outside the app. In the app,
+    // a completed move/copy needs one authoritative read of both rows and albums.
+    private suspend fun refreshAfterMediaChange() {
+        if (appliedBuckets == null) refreshAlbumsFromSystem()
+        else _mediaChanges.update { it + 1 }
+    }
+
     suspend fun refreshAlbumsFromSystem(
         preloadedBuckets: List<LocalImageRepository.SystemBucket>? = null
     ) = withContext(Dispatchers.IO) {
+        val known = appliedBuckets
         try {
-            // 1. 从系统相册获取所有 bucket（优先使用预加载数据，避免重复查询）
-            // T03：bucket 层身份为 (卷, 路径)；Album 消费者簇未迁移前在此显式按显示名合并。
-            val rawBuckets = preloadedBuckets ?: imageRepository.getAllBucketsWithInfo()
-            val systemBuckets = mergeBucketsByName(rawBuckets)
-            // 展示仍按名称合并。写入位置必须唯一，不能拼接来自不同桶的卷和路径。
-            val copyTargets = rawBuckets.groupBy { it.name }.mapValues { (_, buckets) ->
-                buckets.map { AlbumCopyTarget(it.volumeName, it.relativePath?.trimEnd('/')) }
-                    .distinct().singleOrNull() ?: AlbumCopyTarget(null, null, ambiguous = true)
-            }
-            val systemBucketNames = systemBuckets.map { it.name }.toSet()
-            
-            // 2. 加载本地元数据
-            val metadata = loadMetadata()
-            
-            // 3. 从系统 bucket 创建 Album 列表
-            // C1/T03-COVER：封面身份来源优先级 = 用户设置（metadata 持久化，
-            // 卷+ID）> 桶默认封面（该卷最新照片，卷随桶携带）。旧口径（metadata
-            // 无封面字段）行为与升级前一致。
-            val albumsFromSystem = systemBuckets.map { bucket ->
-                val meta = metadata[bucket.name]
-                val userCover = meta?.coverImageId
-                Album(
-                    id = bucket.name,  // 使用 bucket 名称作为 ID
-                    name = bucket.name,
-                    coverImageId = userCover ?: bucket.coverImageId,
-                    coverVolumeName = if (userCover != null) {
-                        meta.coverVolumeName
-                    } else {
-                        bucket.volumeName
-                    },
-                    color = meta?.color,
-                    textColor = meta?.textColor,
-                    order = meta?.order ?: Int.MAX_VALUE,  // 无元数据的排在最后
-                    createdAt = meta?.createdAt ?: System.currentTimeMillis(),
-                    imageCount = bucket.imageCount,
-                    systemAlbumPath = bucket.relativePath,
-                    copyTarget = copyTargets.getValue(bucket.name),
-                    isSyncEnabled = true,  // 系统相册集成后，所有都是"已同步"状态
-                    syncMode = SyncMode.MOVE,
-                    isHidden = meta?.isHidden ?: false
-                )
-            }
-            
-            // 4. 从元数据中恢复空图集（在系统 bucket 中不存在的图集）
-            // 这解决了新建空图集不显示的问题
-            val emptyAlbumsFromMetadata = metadata.values
-                .filter { meta -> meta.name !in systemBucketNames }
-                .map { meta ->
-                    // 构建相对路径（与 createBucket 保持一致）
-                    val safeName = meta.name.replace(Regex("[\\\\/:*?\"<>|]"), "_")
-                    val relativePath = "${android.os.Environment.DIRECTORY_PICTURES}/Tabula/$safeName"
-                    
-                    Album(
-                        id = meta.name,
-                        name = meta.name,
-                        coverImageId = null,  // 空图集没有封面
-                        color = meta.color,
-                        textColor = meta.textColor,
-                        order = meta.order,
-                        createdAt = meta.createdAt,
-                        imageCount = 0,  // 空图集
-                        systemAlbumPath = relativePath,
-                        copyTarget = AlbumCopyTarget(MediaStore.VOLUME_EXTERNAL_PRIMARY, relativePath),
-                        isSyncEnabled = true,
-                        syncMode = SyncMode.MOVE,
-                        isHidden = meta.isHidden
-                    )
+            val buckets = preloadedBuckets ?: known ?: imageRepository.getAllBucketsWithInfo()
+            val projection = deriveAlbums(buckets)
+            ensureActive()
+            synchronized(publication) {
+                if (known === appliedBuckets && projection.revision == metadataRevision &&
+                    (known == null || preloadedBuckets == null)
+                ) {
+                    publishAlbums(projection)
+                } else {
+                    _mediaChanges.update { it + 1 }
                 }
-            
-            // 5. 合并两个来源的图集列表
-            val allAlbums = albumsFromSystem + emptyAlbumsFromMetadata
-            
-            // 6. 智能排序：优先使用频率得分，兼顾手动排序锁定
-            val usageScores = usageTracker.getAlbumScores()
-            val hasManualLock = usageTracker.hasAnyManualOrderLock()
-            
-            val albums = if (hasManualLock) {
-                // 有手动排序锁定：优先按锁定状态排序，然后按 order
-                allAlbums.sortedWith(compareBy(
-                    { album -> 
-                        // 锁定中的图集排在前面（锁定值越大越靠前）
-                        val score = usageScores[album.id]
-                        if (score == null || score < Double.MAX_VALUE / 2) {
-                            // 未锁定或普通得分，使用负数让其排在后面
-                            -(score ?: 0.0)
-                        } else {
-                            // 锁定中，使用极大负数让其排在最前面（值越大越靠前）
-                            -score
-                        }
-                    },
-                    { it.order },
-                    { -it.imageCount }
-                ))
-            } else if (usageScores.isNotEmpty()) {
-                // 无手动锁定，有使用记录：按使用频率得分排序
-                allAlbums.sortedWith(compareByDescending<Album> { album ->
-                    // 使用得分，未使用过的图集给予基础分
-                    usageScores[album.id] ?: AlbumUsageTracker.NEW_ALBUM_BASE_SCORE
-                }.thenBy { it.order }.thenByDescending { it.imageCount })
-            } else {
-                // 无使用记录：按传统方式排序（order + 图片数量）
-                allAlbums.sortedWith(compareBy({ it.order }, { -it.imageCount }))
             }
-            
-            _albums.value = albums
-            Log.d(TAG, "Refreshed ${albums.size} albums from system (${albumsFromSystem.size} with images, ${emptyAlbumsFromMetadata.size} empty), hasManualLock=$hasManualLock, usageScores=${usageScores.size}")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Error refreshing albums from system", e)
         }
     }
 
-    /**
-     * 初始化（从系统相册加载图集）
-     */
+    private fun deriveAlbums(rawBuckets: List<LocalImageRepository.SystemBucket>): AlbumProjection {
+        // T03：bucket 层身份为 (卷, 路径)；Album 消费者簇未迁移前在此显式按显示名合并。
+        val systemBuckets = mergeBucketsByName(rawBuckets)
+        // 展示仍按名称合并。写入位置必须唯一，不能拼接来自不同桶的卷和路径。
+        val copyTargets = rawBuckets.groupBy { it.name }.mapValues { (_, buckets) ->
+            buckets.map { AlbumCopyTarget(it.volumeName, it.relativePath?.trimEnd('/')) }
+                .distinct().singleOrNull() ?: AlbumCopyTarget(null, null, ambiguous = true)
+        }
+        val systemBucketNames = systemBuckets.map { it.name }.toSet()
+
+        // 2. 加载本地元数据
+        val (metadata, revision) = synchronized(this) { loadMetadata() to metadataRevision }
+
+        // 3. 从系统 bucket 创建 Album 列表
+        // C1/T03-COVER：封面身份来源优先级 = 用户设置（metadata 持久化，
+        // 卷+ID）> 桶默认封面（该卷最新照片，卷随桶携带）。旧口径（metadata
+        // 无封面字段）行为与升级前一致。
+        val albumsFromSystem = systemBuckets.map { bucket ->
+            val meta = metadata[bucket.name]
+            val userCover = meta?.coverImageId
+            Album(
+                id = bucket.name,  // 使用 bucket 名称作为 ID
+                name = bucket.name,
+                coverImageId = userCover ?: bucket.coverImageId,
+                coverVolumeName = if (userCover != null) {
+                    meta.coverVolumeName
+                } else {
+                    bucket.volumeName
+                },
+                color = meta?.color,
+                textColor = meta?.textColor,
+                order = meta?.order ?: Int.MAX_VALUE,  // 无元数据的排在最后
+                createdAt = meta?.createdAt ?: System.currentTimeMillis(),
+                imageCount = bucket.imageCount,
+                systemAlbumPath = bucket.relativePath,
+                copyTarget = copyTargets.getValue(bucket.name),
+                isSyncEnabled = true,  // 系统相册集成后，所有都是"已同步"状态
+                syncMode = SyncMode.MOVE,
+                isHidden = meta?.isHidden ?: false
+            )
+        }
+
+        // 4. 从元数据中恢复空图集（在系统 bucket 中不存在的图集）
+        // 这解决了新建空图集不显示的问题
+        val emptyAlbumsFromMetadata = metadata.values
+            // Editing a system bucket never creates an empty Pictures/Tabula projection.
+            .filter { meta -> meta.name !in systemBucketNames && (meta.label == null || meta.creationId != null) }
+            .map { meta ->
+                // 构建相对路径（与 createBucket 保持一致）
+                val safeName = meta.name.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                val relativePath = "${android.os.Environment.DIRECTORY_PICTURES}/Tabula/$safeName"
+
+                Album(
+                    id = meta.name,
+                    name = meta.name,
+                    coverImageId = null,  // 空图集没有封面
+                    color = meta.color,
+                    textColor = meta.textColor,
+                    order = meta.order,
+                    createdAt = meta.createdAt,
+                    imageCount = 0,  // 空图集
+                    systemAlbumPath = relativePath,
+                    copyTarget = AlbumCopyTarget(
+                        MediaStore.VOLUME_EXTERNAL_PRIMARY, relativePath,
+                        confirmLocation = meta.creationId == null || freshAlbums[meta.name] != meta.creationId,
+                        creationId = meta.creationId
+                    ),
+                    isSyncEnabled = true,
+                    syncMode = SyncMode.MOVE,
+                    isHidden = meta.isHidden
+                )
+            }
+
+        // 5. 合并两个来源的图集列表
+        val physical = albumsFromSystem + emptyAlbumsFromMetadata
+        val allAlbums = applyLabels(physical, metadata)
+
+        // 6. 智能排序：优先使用频率得分，兼顾手动排序锁定
+        val usageScores = usageTracker.getAlbumScores()
+        val hasManualLock = usageTracker.hasAnyManualOrderLock()
+
+        val albums = if (hasManualLock) {
+            // 有手动排序锁定：优先按锁定状态排序，然后按 order
+            allAlbums.sortedWith(compareBy(
+                { album ->
+                    // 锁定中的图集排在前面（锁定值越大越靠前）
+                    val score = usageScores[album.id]
+                    if (score == null || score < Double.MAX_VALUE / 2) {
+                        // 未锁定或普通得分，使用负数让其排在后面
+                        -(score ?: 0.0)
+                    } else {
+                        // 锁定中，使用极大负数让其排在最前面（值越大越靠前）
+                        -score
+                    }
+                },
+                { it.order },
+                { -it.imageCount }
+            ))
+        } else if (usageScores.isNotEmpty()) {
+            // 无手动锁定，有使用记录：按使用频率得分排序
+            allAlbums.sortedWith(compareByDescending<Album> { album ->
+                // 使用得分，未使用过的图集给予基础分
+                usageScores[album.id] ?: AlbumUsageTracker.NEW_ALBUM_BASE_SCORE
+            }.thenBy { it.order }.thenByDescending { it.imageCount })
+        } else {
+            // 无使用记录：按传统方式排序（order + 图片数量）
+            allAlbums.sortedWith(compareBy({ it.order }, { -it.imageCount }))
+        }
+
+        return AlbumProjection(rawBuckets, albums, metadata, revision)
+    }
+
     suspend fun initialize(
         preloadedBuckets: List<LocalImageRepository.SystemBucket>? = null
     ) = withContext(Dispatchers.IO) {
-        val loadedMetadata = loadMetadata()
-        _metadata.value = loadedMetadata
-        _sourceImages.value = loadSourceImages()
-        
-        // 初始化隐藏/屏蔽图集数量
-        updateHiddenAndExcludedCounts(loadedMetadata)
-        
-        // 初始化使用频率追踪器（用于智能排序）
-        usageTracker.initialize()
-        
-        refreshAlbumsFromSystem(preloadedBuckets)
-        Log.d(TAG, "AlbumManager initialized with system album integration, sourceImages=${_sourceImages.value.size} albums, excludedAlbums=${_excludedAlbumCount.value}")
+        val known = appliedBuckets
+        val projection = prepareProjection(preloadedBuckets ?: imageRepository.getAllBucketsWithInfo())
+        ensureActive()
+        synchronized(publication) {
+            if (known == null && appliedBuckets == null && metadataRevision == projection.revision) publishAlbums(projection)
+            else _mediaChanges.update { it + 1 }
+        }
     }
 
     /**
@@ -1139,33 +1390,41 @@ class AlbumManager(private val context: Context) {
             val jsonString = metadataFile.readText()
             if (jsonString.isBlank()) return emptyMap()
 
-            val jsonArray = JSONArray(jsonString)
-            val metadata = mutableMapOf<String, AlbumMetadata>()
-
-            for (i in 0 until jsonArray.length()) {
-                val obj = jsonArray.getJSONObject(i)
-                val name = obj.getString("name")
-                metadata[name] = AlbumMetadata(
-                    name = name,
-                    color = obj.optLong("color", -1).takeIf { it != -1L },
-                    textColor = obj.optLong("textColor", -1).takeIf { it != -1L },
-                    order = obj.optInt("order", Int.MAX_VALUE),
-                    createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
-                    isHidden = obj.optBoolean("isHidden", false),
-                    isExcludedFromRecommend = obj.optBoolean("isExcludedFromRecommend", false),
-                    // C1/T03-COVER：旧 JSON 无封面字段 → opt 兜底 null（升级
-                    // 前行为=桶默认封面，兼容）；卷缺失为旧口径（展示端唯一
-                    // 解析/歧义回退）。
-                    coverImageId = obj.optLong("coverImageId", -1).takeIf { it != -1L },
-                    coverVolumeName = obj.optString("coverVolumeName", "").takeIf { it.isNotEmpty() }
-                )
-            }
-
-            return metadata
+            return parseMetadata(JSONArray(jsonString))
         } catch (e: Exception) {
             Log.e(TAG, "Error loading metadata", e)
             return emptyMap()
         }
+    }
+
+    private fun parseMetadata(jsonArray: JSONArray): Map<String, AlbumMetadata> {
+        val metadata = mutableMapOf<String, AlbumMetadata>()
+
+        for (i in 0 until jsonArray.length()) {
+            val obj = jsonArray.getJSONObject(i)
+            val name = obj.getString("name")
+            metadata[name] = AlbumMetadata(
+                name = name,
+                color = obj.optLong("color", -1).takeIf { it != -1L },
+                textColor = obj.optLong("textColor", -1).takeIf { it != -1L },
+                order = obj.optInt("order", Int.MAX_VALUE),
+                createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
+                isHidden = obj.optBoolean("isHidden", false),
+                isExcludedFromRecommend = obj.optBoolean("isExcludedFromRecommend", false),
+                // C1/T03-COVER：旧 JSON 无封面字段 → opt 兜底 null（升级
+                // 前行为=桶默认封面，兼容）；卷缺失为旧口径（展示端唯一
+                // 解析/歧义回退）。
+                coverImageId = obj.optLong("coverImageId", -1).takeIf { it != -1L },
+                coverVolumeName = obj.optString("coverVolumeName", "").takeIf { it.isNotEmpty() },
+                creationId = obj.optString("creationId", "").takeIf { it.isNotBlank() },
+                label = obj.optJSONObject("localLabel")?.let {
+                    AlbumLabel(it.optString("value"), it.optString("volume"), it.optString("path"),
+                        it.optLong("sequence", 0))
+                }
+            )
+        }
+
+        return metadata
     }
 
     @Synchronized
@@ -1178,6 +1437,8 @@ class AlbumManager(private val context: Context) {
                     put("color", meta.color ?: -1)
                     put("textColor", meta.textColor ?: -1)
                     put("order", meta.order)
+                    meta.creationId?.let { put("creationId", it) }
+                    meta.label?.let { put("localLabel", it.toJson()) }
                     put("createdAt", meta.createdAt)
                     put("isHidden", meta.isHidden)
                     put("isExcludedFromRecommend", meta.isExcludedFromRecommend)
@@ -1188,6 +1449,7 @@ class AlbumManager(private val context: Context) {
                 jsonArray.put(obj)
             }
             metadataFile.writeText(jsonArray.toString())
+            synchronized(publication) { metadataRevision++ }
         } catch (e: Exception) {
             Log.e(TAG, "Error saving metadata", e)
         }
@@ -1228,49 +1490,76 @@ class AlbumManager(private val context: Context) {
         computeCleanableUris(getSourceImagesForAlbum(albumId))
     }
 
-    private suspend fun computeCleanableUris(sources: List<Uri>): CleanableUrisResult {
-        val ledger = copyEvidenceStore.loadAll()
-        val cleanable = mutableListOf<Uri>()
-        for (sourceUri in sources) {
-            val entry = ledger[sourceUri.toString()] ?: continue
-            if (syncManager.isIndependentExistingCopy(sourceUri, Uri.parse(entry.destinationUri))) {
-                cleanable.add(sourceUri)
-            }
-        }
-        return CleanableUrisResult(
-            sourceUris = cleanable,
-            orphanUris = emptyList(),
-            sourceTotalCount = sources.size,
-            orphanTotalCount = 0
-        )
+    suspend fun getReverifiedCleanableUrisForAllAlbums(): CleanableUrisResult = withContext(Dispatchers.IO) {
+        computeCleanableUris(getAllSourceImages(), deep = true)
     }
 
-    /**
-     * 清理确认时刻使用：对账本候选逐项做全文深度复核（源/目标 SHA-256 一致且身份独立）。
-     * 复核不过的源落回"未验证"，绝不进入删除集合。
-     */
-    suspend fun getReverifiedCleanableUrisForAllAlbums(): CleanableUrisResult = withContext(Dispatchers.IO) {
-        val sources = getAllSourceImages()
+    // A permission prompt can last arbitrarily long. Revalidate the particular
+    // proof the user saw immediately before each request, including split retries.
+    internal suspend fun deleteVerifiedSources(
+        confirmed: CleanableUrisResult,
+        batchSize: Int = 100,
+        request: suspend (List<Uri>) -> BatchDeleteResult<Uri>,
+        onDeleted: suspend (Set<Uri>) -> Unit
+    ): BatchDeleteSummary<Uri> {
+        val retained = mutableSetOf<Uri>()
+        val summary = deleteInBatches(confirmed.sourceUris, batchSize, deleteBatch = { batch ->
+            val eligible = withContext(Dispatchers.IO) {
+                val tracked = getAllSourceImages().toSet()
+                val bound = batch.filter { it in tracked && it in confirmed.proofs }
+                val verified = computeCleanableUris(bound, deep = true)
+                // A bin change or a new archive may have landed while the full
+                // byte comparison was running. Re-read the live eligibility too.
+                val current = computeCleanableUris(verified.sourceUris)
+                verified.sourceUris.filter { uri ->
+                    val expected = confirmed.proofs.getValue(uri)
+                    verified.proofs[uri] == expected && current.proofs[uri] == expected
+                }
+            }
+            // A rejected request may be split. Count each skipped source
+            // once and only if its final check declined to submit it.
+            retained.removeAll(eligible.toSet())
+            if (eligible.size < batch.size) retained.addAll(batch - eligible.toSet())
+            currentCoroutineContext().ensureActive()
+            if (eligible.isEmpty()) BatchDeleteResult.Completed(emptySet()) else request(eligible)
+        }, onDeleted = onDeleted)
+        return if (retained.isNotEmpty() && !summary.cancelled && summary.error == null) {
+            summary.copy(error = "副本尚未验证，已保留 ${retained.size} 张原图")
+        } else summary
+    }
+
+    // Check the full ledger even for a single-album preview. A -> B -> C may
+    // offer A, never B. In a cycle every participant is someone's only copy.
+    private suspend fun computeCleanableUris(sources: List<Uri>, deep: Boolean = false): CleanableUrisResult {
+        fun retained() = CleanableUrisResult(emptyList(), emptyList(), sources.size, 0)
+        if (sources.isEmpty()) return retained()
         val ledger = copyEvidenceStore.loadAll()
-        val cleanable = mutableListOf<Uri>()
-        for (sourceUri in sources) {
-            val entry = ledger[sourceUri.toString()] ?: continue
-            val destination = try {
-                Uri.parse(entry.destinationUri)
-            } catch (e: Exception) {
-                Log.w(TAG, "Ledger destination unparsable for $sourceUri", e)
-                continue
-            }
-            if (syncManager.verifyCopyIntegrity(sourceUri, destination)) {
-                cleanable.add(sourceUri)
-            }
+        if (ledger.isEmpty()) return retained()
+        fun key(uri: Uri) = mediaItemKeyFromUri(uri) ?: syncManager.resolveMediaItemKey(uri)
+        val backingCopies = ledger.values.mapNotNullTo(mutableSetOf()) { key(Uri.parse(it.destinationUri)) }
+        val bin = RecycleBinManager.getInstance(context)
+        val unavailable = try {
+            val blocked = bin.readRecycleBinForReview().map { it.uri } + bin.pendingDeletionUris()
+            blocked.mapNotNullTo(mutableSetOf(), ::key)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not check recycle bin before source cleanup", e)
+            return retained()
         }
-        CleanableUrisResult(
-            sourceUris = cleanable,
-            orphanUris = emptyList(),
-            sourceTotalCount = sources.size,
-            orphanTotalCount = 0
-        )
+        val proofs = linkedMapOf<Uri, SourceProof>()
+        for (source in sources) {
+            val entry = ledger[source.toString()] ?: continue
+            val sourceKey = key(source) ?: continue
+            if (sourceKey in backingCopies || sourceKey in unavailable) continue
+            val target = Uri.parse(entry.destinationUri)
+            val targetKey = key(target) ?: continue
+            if (targetKey in unavailable || targetKey !in backingCopies) continue
+            val verified = if (deep) syncManager.verifyCopyIntegrity(source, target, entry)
+                else syncManager.isIndependentExistingCopy(source, target)
+            if (verified) proofs[source] = SourceProof(sourceKey, targetKey, entry)
+        }
+        return CleanableUrisResult(proofs.keys.toList(), emptyList(), sources.size, 0, proofs)
     }
 
     /**
@@ -1304,11 +1593,14 @@ class AlbumManager(private val context: Context) {
         val imagesSynced get() = newlySynced
     }
 
+    data class SourceProof(val source: MediaItemKey, val copy: MediaItemKey, val entry: CopyEvidenceEntry)
+
     data class CleanableUrisResult(
         val sourceUris: List<Uri>,
         val orphanUris: List<Uri>,
         val sourceTotalCount: Int,
-        val orphanTotalCount: Int
+        val orphanTotalCount: Int,
+        val proofs: Map<Uri, SourceProof> = emptyMap()
     ) {
         val allUris: List<Uri> get() = sourceUris + orphanUris
         val isEmpty: Boolean get() = sourceUris.isEmpty() && orphanUris.isEmpty()
@@ -1353,7 +1645,10 @@ class AlbumManager(private val context: Context) {
         albumId: String,
         albumName: String,
         intentTicket: com.tabula.v3.data.balance.Ticket = com.tabula.v3.data.balance.Ticket.None,
-        copyTarget: AlbumCopyTarget? = _albums.value.find { it.id == albumId }?.copyTarget
+        copyTarget: AlbumCopyTarget? = _albums.value.find { it.id == albumId }?.copyTarget,
+        selectedSource: ImageFile? = null,
+        emptyCreatedAt: Long? = null,
+        displayName: String = albumName
     ): PendingArchive {
         val action = PendingArchive(
             id = UUID.randomUUID().toString(),
@@ -1362,7 +1657,10 @@ class AlbumManager(private val context: Context) {
             albumId = albumId,
             albumName = albumName,
             intentTicket = intentTicket,
-            copyTarget = copyTarget
+            copyTarget = copyTarget,
+            selectedSource = selectedSource,
+            emptyCreatedAt = emptyCreatedAt,
+            displayName = displayName
         )
         pendingArchiveQueue.add(action)
         Log.d(TAG, "Queued image for archive: imageId=$imageId -> album='$albumName' (pending, not copied yet)")
@@ -1415,8 +1713,72 @@ class AlbumManager(private val context: Context) {
         val byteCount: Long = 0,
         val reused: Boolean = false,
         val evidenceRecorded: Boolean = false,
-        val ambiguousTarget: Boolean = false
+        val ambiguousTarget: Boolean = false,
+        val failureReason: String? = null
     )
+
+    internal fun queueSelectedArchive(
+        image: ImageFile, album: Album, ticket: com.tabula.v3.data.balance.Ticket
+    ): PendingArchive = queueImageToAlbum(
+        image.id, image.uri.toString(), album.id, album.name, ticket,
+        album.copyTarget ?: AlbumCopyTarget(null, null),
+        selectedSource = image, emptyCreatedAt = album.createdAt.takeIf { album.copyTarget?.metadataOnly == true },
+        displayName = album.displayName
+    )
+
+    // Recheck inside the copy lock. A changed source, missing destination or
+    // revoked permission must not turn into a copy to a newly guessed folder.
+    private suspend fun selectionFailure(action: PendingArchive): String? {
+        val source = action.selectedSource ?: return null // Older non-Deck callers.
+        val target = action.copyTarget ?: return "无法确认图集位置"
+        if (!target.isConcrete()) return "无法确认图集位置"
+        val album = _albums.value.singleOrNull { it.id == action.albumId && !it.isHidden }
+        if (album == null || album.name != action.albumName) return "图集已失效"
+        val visible = imageRepository.visibleRestoreRows(listOf(source))[source.mediaIdentityKey()]
+        if (source != visible || source.uri.toString() != action.imageUri || source.id != action.imageId)
+            return "原图已更改或无法访问"
+
+        val path = requireNotNull(target.relativePath).trimEnd('/')
+        val volume = requireNotNull(target.volumeName)
+        if (action.emptyCreatedAt != null) {
+            // Only allow creation of the exact primary path named in the sheet,
+            // or an empty album this session created. A replacement is a new album.
+            val meta = loadMetadata()[action.albumName]
+            if (meta == null || meta.isHidden || meta.createdAt != action.emptyCreatedAt ||
+                meta.creationId != target.creationId || volume != MediaStore.VOLUME_EXTERNAL_PRIMARY ||
+                path != "Pictures/Tabula/" + action.albumName ||
+                (!target.confirmLocation && meta.creationId == null)
+            ) return "空图集已更改，请重新选择"
+            val columns = arrayOf(MediaStore.MediaColumns.VOLUME_NAME, MediaStore.MediaColumns.RELATIVE_PATH)
+            val rows = context.contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, columns,
+                "${MediaStore.Images.Media.BUCKET_DISPLAY_NAME} = ? AND is_pending = 0 AND is_trashed = 0",
+                arrayOf(action.albumName), null
+            )?.use { cursor ->
+                var result = 0
+                while (cursor.moveToNext()) {
+                    if (cursor.getString(0) != volume || cursor.getString(1) != "$path/") return@use -1
+                    result = 1
+                }
+                result
+            } ?: -1
+            if (rows == 0 && album.imageCount == 0 && album.copyTarget == target &&
+                (target.confirmLocation || freshAlbums[meta.name] == meta.creationId)
+            ) return null
+            if (rows != 1) return "图集位置已更改，请重新选择"
+        }
+
+        val columns = arrayOf(MediaStore.MediaColumns.VOLUME_NAME, MediaStore.MediaColumns.RELATIVE_PATH)
+        val exists = context.contentResolver.query(
+            MediaStore.Images.Media.getContentUri(volume), columns,
+            "${columns[1]} = ? AND ${MediaStore.Images.Media.BUCKET_DISPLAY_NAME} = ? AND " +
+                "is_pending = 0 AND is_trashed = 0",
+            arrayOf("$path/", action.albumName), null
+        )?.use { cursor ->
+            cursor.moveToFirst() && cursor.getString(0) == volume && cursor.getString(1) == "$path/"
+        } == true
+        return if (exists) null else "图集位置已更改或无法访问"
+    }
 
     suspend fun commitPendingArchive(actionId: String): ArchiveCommitOutcome =
         commitPendingArchiveWithReceipt(actionId).outcome
@@ -1441,7 +1803,11 @@ class AlbumManager(private val context: Context) {
         Log.d(TAG, "Committing archive: imageId=${action.imageId} -> album='${action.albumName}'")
 
         val uri = Uri.parse(action.imageUri)
-        val evidence = syncManager.copyImageWithEvidence(uri, action.albumId, copyTarget = action.copyTarget)
+        var failureReason: String? = null
+        val evidence = syncManager.copyImageWithEvidence(uri, action.albumId, copyTarget = action.copyTarget) {
+            failureReason = selectionFailure(action)
+            failureReason == null
+        }
 
         if (evidence == null) {
             Log.e(TAG, "Failed to copy image to ${action.albumName}; source retained")
@@ -1452,7 +1818,8 @@ class AlbumManager(private val context: Context) {
             if (batchDrainedOnFailure) reconcileAlbumsIfDirty()
             return@withContext ArchiveReceipt(
                 ArchiveCommitOutcome.COPY_FAILED,
-                ambiguousTarget = action.copyTarget?.ambiguous == true
+                ambiguousTarget = action.copyTarget?.ambiguous == true,
+                failureReason = failureReason
             )
         }
 
@@ -1504,8 +1871,13 @@ class AlbumManager(private val context: Context) {
 
     /** 归档提交后的统计更新：目标图集内存增量计数 + 标记待对账。 */
     private suspend fun applyIncrementalAlbumsCountAfterArchive(albumName: String) {
+        freshAlbums.remove(albumName)
         _albums.update { list ->
-            list.map { album -> if (album.name == albumName) album.copy(imageCount = album.imageCount + 1) else album }
+            list.map { album ->
+                if (album.name == albumName) album.copy(imageCount = album.imageCount + 1,
+                    copyTarget = album.copyTarget?.copy(confirmLocation = false, creationId = null))
+                else album
+            }
         }
         albumsReconciliationDirty = true
     }
@@ -1519,16 +1891,14 @@ class AlbumManager(private val context: Context) {
      * 原实现"刷新后 finally 清脏"存在丢失唤醒窄窗（对账进行中的并发提交
      * 置脏后阻塞于互斥，醒来双检见 false 直接返回，该次提交的对账被吞，
      * 计数少 1 直至下一次任意刷新）。先清脏使对账期间新置的脏在循环下一
-     * 轮被再次对账，直至无脏收敛。refreshAlbumsFromSystem 内部自吞异常
-     * （仅记日志）属登记边界：吞异常轮次的脏已清，计数陈旧由下一次任意
-     * 刷新兜底，不扩大本修复。
+     * 轮被再次对账，直至无脏收敛。应用内由图库按同一访问版本刷新照片和图集。
      */
     private suspend fun reconcileAlbumsIfDirty() {
         while (true) {
             albumsReconcileMutex.withLock {
                 if (!albumsReconciliationDirty) return
                 albumsReconciliationDirty = false
-                refreshAlbumsFromSystem()
+                refreshAfterMediaChange()
             }
         }
     }
