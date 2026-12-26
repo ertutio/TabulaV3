@@ -29,6 +29,8 @@ import com.tabula.v3.data.repository.AlbumManager
 import com.tabula.v3.data.repository.AlbumUsageTracker
 import com.tabula.v3.data.repository.OrganizerHistory
 import com.tabula.v3.data.repository.SystemAlbumSyncManager
+import com.tabula.v3.data.repository.DeckCheckpointStore
+import com.tabula.v3.ui.components.archiveAlbumKey
 import com.tabula.v3.ui.components.ArchiveSheetListProbe
 import com.tabula.v3.ui.components.GenieDeleteAnimTestHook
 import com.tabula.v3.ui.components.FixedTagRequest
@@ -51,6 +53,7 @@ class ArchiveSheetRealDeckDeviceTest {
     private val args = InstrumentationRegistry.getArguments()
     private val mode = args.getString("archiveMode")
     private val direct = TagSelectionMode.entries.find { it.name == mode }
+    private val fixtureKeys = mutableMapOf<Int, String>()
     private val albumPrefix = if (direct == null) "Archive bench " else "QA$nonce "
     private val glass = args.getString("archiveGlass", "true").toBooleanStrict()
     private val case = args.getString("archiveCase", "undo")
@@ -112,7 +115,9 @@ class ArchiveSheetRealDeckDeviceTest {
                 manager.initialize()
                 for (index in indices) {
                     check(manager.albums.value.none { it.id == albumName(index) }) { "Fixture name already in use" }
-                    albumIds += manager.createAlbum(albumName(index)).id
+                    val album = manager.createAlbum(albumName(index))
+                    albumIds += album.id
+                    fixtureKeys[index] = archiveAlbumKey(album)
                 }
                 if (case == "hidden") manager.hideAlbum(albumName(0))
             }
@@ -210,6 +215,8 @@ class ArchiveSheetRealDeckDeviceTest {
                     check(readBackdrop()?.sampled != true)
                 }
                 val coolPhoto = insertPhoto(warm = false).also(media::add)
+                // The preceding one-photo session can resume without the newly inserted fixture.
+                DeckCheckpointStore.get(context).save(prefs.recommendMode, emptyList())
                 prefs.liquidGlassLabEnabled = true
                 ActivityScenario.launch(MainActivity::class.java).use {
                     val first = deckPalette("first fixture")
@@ -711,7 +718,7 @@ class ArchiveSheetRealDeckDeviceTest {
                     val nativeBefore = if (observeNativeList) {
                         requireNotNull(awaitNativeList("binding archive window ${window.window.id}") {
                             it.snapshot.windowToken != requireNotNull(deckToken) &&
-                                it.snapshot.visibleItems.any { row -> row.key == albumName(first.first) }
+                                it.snapshot.visibleItems.any { row -> row.key == fixtureKeys.getValue(first.first) }
                         }) { "archive list did not bind to focused modal ${window.window.id}" }
                     } else null
                     if (nativeBefore != null) record("$label round=$round native before=${nativeBefore.describe()}")
@@ -790,8 +797,8 @@ class ArchiveSheetRealDeckDeviceTest {
         val source: ArchiveSheetListProbe.Sheet,
         val snapshot: ArchiveSheetListProbe.Snapshot
     ) {
-        fun firstAlbum(): Int? = snapshot.visibleItems.sortedBy { it.index }.firstNotNullOfOrNull {
-            it.key.takeIf { key -> key.startsWith(albumPrefix) }?.removePrefix(albumPrefix)?.toIntOrNull()
+        fun firstAlbum(): Int? = snapshot.visibleItems.sortedBy { it.index }.firstNotNullOfOrNull { row ->
+            fixtureKeys.entries.singleOrNull { it.value == row.key }?.key
         }
 
         fun sameModal(other: NativeArchiveList): Boolean =
