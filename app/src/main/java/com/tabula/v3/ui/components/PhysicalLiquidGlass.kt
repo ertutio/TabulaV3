@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -675,10 +674,12 @@ private fun shouldUseFallbackHairline(requestedHeightPx: Float): Boolean {
 
 internal fun compactActionGlassConfig(darkSurface: Boolean): PhysicalLiquidGlassConfig =
     PhysicalLiquidGlassConfig.Button.copy(
-        cornerRadius = 12.dp,
+        cornerRadius = 18.dp,
+        surfaceAlpha = 0.09f,
+        secondarySpecularIntensity = 0.46f,
         tintColor = if (darkSurface) Color(0xFFA7B7D0) else Color(0xFF8796AA),
         borderColor = if (darkSurface) Color(0xFFDCE7FC) else Color(0xFF70819D),
-        borderAlpha = if (darkSurface) 0.30f else 0.20f,
+        borderAlpha = if (darkSurface) 0.52f else 0.34f,
         edgeGlowIntensity = if (darkSurface) 0.30f else 0.16f
     )
 
@@ -820,18 +821,18 @@ private fun PhysicalLiquidGlassBoxImpl(
 ) {
     val surfaceShader = remember { RuntimeShader(LIQUID_GLASS_SURFACE_SHADER) }
     
-    // 动画时间
-    val infiniteTransition = rememberInfiniteTransition(label = "liquidGlassMotion")
-    val time by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 100f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = (100000 / config.motionSpeed).toInt(), easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "time"
-    )
-    
+    val time = if (config.subtleMotionEnabled) {
+        rememberInfiniteTransition(label = "liquidGlassMotion").animateFloat(
+            initialValue = 0f,
+            targetValue = 100f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = (100000 / config.motionSpeed).toInt(), easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "time"
+        )
+    } else null
+
     // 滚动驱动的主反射条漂移（阻尼处理）
     val scrollDrift = if (config.scrollResponseEnabled) {
         val normalizedScroll = (scrollOffset / 500f).coerceIn(-1f, 1f)
@@ -907,7 +908,7 @@ private fun PhysicalLiquidGlassBoxImpl(
                 surfaceShader.setFloatUniform("uSpecularYBias", config.specularYBias)
                 surfaceShader.setFloatUniform("uEdgeGlowIntensity", config.edgeGlowIntensity)
                 surfaceShader.setFloatUniform("uEdgeGlowWidth", edgeGlowWidthPx)
-                surfaceShader.setFloatUniform("uTime", if (config.subtleMotionEnabled) time else 0f)
+                surfaceShader.setFloatUniform("uTime", time?.value ?: 0f)
                 surfaceShader.setFloatUniform("uMotionAmplitude", config.motionAmplitude)
                 surfaceShader.setFloatUniform("uMotionEnabled", if (config.subtleMotionEnabled) 1f else 0f)
                 // Dither

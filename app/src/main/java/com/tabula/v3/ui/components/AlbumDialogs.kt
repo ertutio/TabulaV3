@@ -1,5 +1,7 @@
 package com.tabula.v3.ui.components
 
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -30,6 +32,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -82,6 +85,7 @@ private fun validateAlbumName(
     }
     
     // 检查特殊字符
+    if (trimmedName == "." || trimmedName == ".." || trimmedName.any { it.isISOControl() }) return "请输入有效的图集名称"
     if (INVALID_ALBUM_NAME_CHARS.containsMatchIn(trimmedName)) {
         return "名称不能包含特殊字符 \\ / : * ? \" < > |"
     }
@@ -113,6 +117,7 @@ private fun validateAlbumName(
 fun AlbumEditDialog(
     isEdit: Boolean = false,
     initialName: String = "",
+    folderName: String = initialName,
     initialColor: Long? = null,
     initialTextColor: Long? = null,
     initialEmoji: String? = null,
@@ -127,7 +132,7 @@ fun AlbumEditDialog(
     var name by remember { mutableStateOf(initialName) }
     
     // 名称验证
-    val validationError = remember(name) {
+    val validationError = remember(name, existingAlbumNames, initialName, isEdit) {
         validateAlbumName(name, existingAlbumNames, isEdit, initialName)
     }
     val isNameValid = validationError == null && name.isNotBlank()
@@ -135,18 +140,22 @@ fun AlbumEditDialog(
     // 颜色
     val backgroundColor = if (isDarkTheme) Color(0xFF2C2C2E) else Color.White
     val textColor = if (isDarkTheme) Color.White else Color(0xFF1C1C1E)
-    val secondaryColor = if (isDarkTheme) Color(0xFF8E8E93) else Color(0xFF8E8E93)
+    val isLiquidGlassEnabled = regularEnabled()
+    val secondaryColor = when {
+        !isLiquidGlassEnabled -> Color(0xFF8E8E93)
+        isDarkTheme -> Color(0xFFD0DAE9)
+        else -> Color(0xFF43536A)
+    }
     val inputBgColor = if (isDarkTheme) Color(0xFF3A3A3C) else Color(0xFFF2F2F7)
-    val accentColor = Color(0xFF007AFF) // iOS 蓝
-    val errorColor = Color(0xFFFF3B30) // iOS 红
-
-    val focusRequester = remember { FocusRequester() }
-
-    LaunchedEffect(Unit) {
-        focusRequester.requestFocus()
+    val accentColor = if (isLiquidGlassEnabled) regularAccent() else Color(0xFF007AFF)
+    val errorColor = when {
+        !isLiquidGlassEnabled -> Color(0xFFFF3B30)
+        isDarkTheme -> Color(0xFFFFACAA)
+        else -> Color(0xFFAA2030)
     }
 
-    val isLiquidGlassEnabled = LocalLiquidGlassEnabled.current
+    val compact = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 500
+
     // 液态玻璃模式下使用更不透明的背景确保可读性
     val effectiveBgColor = if (isLiquidGlassEnabled) {
         backgroundColor.copy(alpha = 0.98f)
@@ -158,6 +167,10 @@ fun AlbumEditDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        // Attach to the same composition as the actual text field. A search
+        // sheet can still own the previous window while this dialog opens.
+        val focusRequester = remember { FocusRequester() }
+        LaunchedEffect(focusRequester) { focusRequester.requestFocus() }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -173,7 +186,9 @@ fun AlbumEditDialog(
                     )
                     .clip(RoundedCornerShape(24.dp))
                     .background(effectiveBgColor)
-                    .padding(24.dp),
+                    .then(if (isLiquidGlassEnabled) Modifier.regularPanel(null, 24.dp) else Modifier)
+                    .then(if (isLiquidGlassEnabled || compact) Modifier.verticalScroll(rememberScrollState()) else Modifier)
+                    .padding(if (compact) 8.dp else if (isLiquidGlassEnabled) 16.dp else 24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 // 标题栏
@@ -184,7 +199,7 @@ fun AlbumEditDialog(
                 ) {
                     IconButton(
                         onClick = onDismiss,
-                        modifier = Modifier.size(40.dp)
+                        modifier = if (isLiquidGlassEnabled) Modifier.size(48.dp) else Modifier.size(40.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
@@ -194,7 +209,9 @@ fun AlbumEditDialog(
                     }
 
                     Text(
-                        text = if (isEdit) "编辑图集" else "新建图集",
+                        text = if (isEdit) "修改显示名称" else "新建图集",
+                        modifier = if (isLiquidGlassEnabled || isEdit) Modifier.weight(1f) else Modifier,
+                        textAlign = TextAlign.Center,
                         color = textColor,
                         fontSize = 17.sp,
                         fontWeight = FontWeight.SemiBold
@@ -207,85 +224,25 @@ fun AlbumEditDialog(
                                 onConfirm(name.trim(), null, null)
                             }
                         },
-                        modifier = Modifier.size(40.dp),
+                        modifier = if (isLiquidGlassEnabled) Modifier.size(48.dp) else Modifier.size(40.dp),
                         enabled = isNameValid
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Check,
                             contentDescription = "确认",
-                            tint = if (isNameValid) accentColor else secondaryColor.copy(alpha = 0.5f)
+                            tint = when {
+                                isNameValid -> accentColor
+                                !isLiquidGlassEnabled -> secondaryColor.copy(alpha = 0.5f)
+                                isDarkTheme -> Color(0xFF8995A5)
+                                else -> Color(0xFF778395)
+                            }
                         )
                     }
                 }
 
-                Spacer(modifier = Modifier.height(24.dp))
-
-                // 标签样式预览 - 使用 Glassmorphism 效果
-                Text(
-                    text = "标签预览",
-                    color = secondaryColor,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 12.dp)
-                )
-                
-                // 模拟卡片底部的标签效果 - Glassmorphism 风格
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(
-                            Brush.linearGradient(
-                                colors = if (isDarkTheme) {
-                                    listOf(Color(0xFF2C2C2E), Color(0xFF1C1C1E))
-                                } else {
-                                    listOf(Color(0xFFE5E5EA), Color(0xFFF2F2F7))
-                                }
-                            )
-                        )
-                        .padding(20.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    // 玻璃效果标签预览（自动适配液态玻璃/毛玻璃）
-                    AdaptiveGlass(
-                        shape = RoundedCornerShape(14.dp),
-                        blurRadius = 24.dp,
-                        tint = if (isDarkTheme) {
-                            Color.Black.copy(alpha = 0.55f)
-                        } else {
-                            Color.White.copy(alpha = 0.65f)
-                        },
-                        borderBrush = androidx.compose.ui.graphics.Brush.verticalGradient(
-                            colors = listOf(
-                                if (isDarkTheme) Color.White.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.6f),
-                                if (isDarkTheme) Color.White.copy(alpha = 0.1f) else Color.White.copy(alpha = 0.3f)
-                            )
-                        ),
-                        borderWidth = 0.5.dp,
-                        highlightBrush = androidx.compose.ui.graphics.Brush.verticalGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = if (isDarkTheme) 0.08f else 0.2f),
-                                Color.White.copy(alpha = 0.02f)
-                            )
-                        ),
-                        noiseAlpha = 0f,
-                        backdropConfig = BackdropLiquidGlassConfig.Default.copy(cornerRadius = 14.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = name.ifBlank { "图集名称" },
-                            color = if (isDarkTheme) Color.White else Color.Black,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 0.2.sp,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
-                        )
-                    }
+                if (!compact && !isEdit) {
+                    AlbumTagPreview(name, secondaryColor, isDarkTheme)
                 }
-
-                Spacer(modifier = Modifier.height(24.dp))
 
                 // 名称输入
                 BasicTextField(
@@ -333,11 +290,18 @@ fun AlbumEditDialog(
                         fontWeight = FontWeight.Medium,
                         modifier = Modifier.padding(top = 4.dp)
                     )
-                } else {
+                } else if (isEdit) {
+                    Text("仅在 Tabula 中显示，系统文件夹不会改名", color = textColor, fontSize = 14.sp)
+                    if (folderName != initialName) {
+                        TextButton(onClick = { name = folderName }) {
+                            Text("恢复原名「$folderName」", color = accentColor)
+                        }
+                    }
+                } else if (!compact) {
                     Text(
                         text = "标签将使用统一的玻璃拟态风格显示",
-                        color = secondaryColor.copy(alpha = 0.7f),
-                        fontSize = 12.sp,
+                        color = if (isLiquidGlassEnabled) secondaryColor else secondaryColor.copy(alpha = 0.7f),
+                        fontSize = if (isLiquidGlassEnabled) 13.sp else 12.sp,
                         fontWeight = FontWeight.Normal,
                         modifier = Modifier.padding(top = 4.dp)
                     )
@@ -345,6 +309,78 @@ fun AlbumEditDialog(
             }
         }
     }
+}
+
+@Composable
+private fun AlbumTagPreview(name: String, secondaryColor: Color, isDarkTheme: Boolean) {
+    Spacer(modifier = Modifier.height(24.dp))
+
+    // 标签样式预览 - 使用 Glassmorphism 效果
+    Text(
+        text = "标签预览",
+        color = secondaryColor,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.Medium,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 12.dp)
+    )
+
+    // 模拟卡片底部的标签效果 - Glassmorphism 风格
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(
+                Brush.linearGradient(
+                    colors = if (isDarkTheme) {
+                        listOf(Color(0xFF2C2C2E), Color(0xFF1C1C1E))
+                    } else {
+                        listOf(Color(0xFFE5E5EA), Color(0xFFF2F2F7))
+                    }
+                )
+            )
+            .padding(20.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        // 玻璃效果标签预览（自动适配液态玻璃/毛玻璃）
+        AdaptiveGlass(
+            shape = RoundedCornerShape(14.dp),
+            blurRadius = 24.dp,
+            tint = if (isDarkTheme) {
+                Color.Black.copy(alpha = 0.55f)
+            } else {
+                Color.White.copy(alpha = 0.65f)
+            },
+            borderBrush = androidx.compose.ui.graphics.Brush.verticalGradient(
+                colors = listOf(
+                    if (isDarkTheme) Color.White.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.6f),
+                    if (isDarkTheme) Color.White.copy(alpha = 0.1f) else Color.White.copy(alpha = 0.3f)
+                )
+            ),
+            borderWidth = 0.5.dp,
+            highlightBrush = androidx.compose.ui.graphics.Brush.verticalGradient(
+                colors = listOf(
+                    Color.White.copy(alpha = if (isDarkTheme) 0.08f else 0.2f),
+                    Color.White.copy(alpha = 0.02f)
+                )
+            ),
+            noiseAlpha = 0f,
+            backdropConfig = BackdropLiquidGlassConfig.Default.copy(cornerRadius = 14.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = name.ifBlank { "图集名称" },
+                color = if (isDarkTheme) Color.White else Color.Black,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.2.sp,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+            )
+        }
+    }
+
+    Spacer(modifier = Modifier.height(24.dp))
 }
 
 /**

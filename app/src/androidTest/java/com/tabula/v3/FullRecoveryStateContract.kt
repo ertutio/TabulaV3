@@ -67,6 +67,9 @@ internal object FullRecoveryStateContract {
                 MediaStore.MediaColumns.DISPLAY_NAME,
                 MediaStore.MediaColumns.DATE_MODIFIED,
                 MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.DATE_ADDED,
+                MediaStore.MediaColumns.WIDTH,
+                MediaStore.MediaColumns.HEIGHT,
                 MediaStore.MediaColumns.RELATIVE_PATH,
                 MediaStore.MediaColumns.VOLUME_NAME
             ),
@@ -89,9 +92,10 @@ internal object FullRecoveryStateContract {
                 ),
                 displayName = displayName,
                 dateModified = dm * 1000,
-                size = 1L,
-                width = 64,
-                height = 64,
+                size = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)),
+                dateAdded = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_ADDED)) * 1000,
+                width = cursor.getInt(cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.WIDTH)),
+                height = cursor.getInt(cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.HEIGHT)),
                 bucketDisplayName = "FullRecoveryFixtures",
                 volumeName = volume,
                 relativePath = relativePath

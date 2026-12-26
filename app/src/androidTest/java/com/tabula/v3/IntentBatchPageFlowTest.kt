@@ -887,20 +887,24 @@ class IntentBatchPageFlowTest {
     }
 
     @Test
-    fun scanAllCanStopDuringLateRecognitionAndPreservesLiveSelection() =
+    fun scanAllCanStopDuringLateRecognitionAndPreservesLiveSelection() {
         verifyScanAllDuringLastRecognition(submit = false)
+    }
 
     @Test
-    fun scanAllSubmitFreezesSelectionAndUndoRestoresExactlyThoseItems() =
+    fun scanAllSubmitFreezesSelectionAndUndoRestoresExactlyThoseItems() {
         verifyScanAllDuringLastRecognition(submit = true)
+    }
 
     @Test
-    fun earlyFirstSegmentCanStopWithMixedCacheAndPreserveSelection() =
+    fun earlyFirstSegmentCanStopWithMixedCacheAndPreserveSelection() {
         verifyEarlyFirstSegment(submit = false)
+    }
 
     @Test
-    fun earlyFirstSegmentSubmitRechecksFrozenSelection() =
+    fun earlyFirstSegmentSubmitRechecksFrozenSelection() {
         verifyEarlyFirstSegment(submit = true)
+    }
 
     @Test
     fun earlyPublicationEvictsOldestAtCacheCapacity() {
@@ -1197,12 +1201,14 @@ class IntentBatchPageFlowTest {
     }
 
     @Test
-    fun scanCanContinueWhenFirstSegmentContainsOnlyProtectedPhotos() =
+    fun scanCanContinueWhenFirstSegmentContainsOnlyProtectedPhotos() {
         verifyContinueWithoutInitialCandidates("扫描下一段")
+    }
 
     @Test
-    fun scanAllCanContinueWithoutInitialCandidates() =
+    fun scanAllCanContinueWithoutInitialCandidates() {
         verifyContinueWithoutInitialCandidates("扫完剩余照片")
+    }
 
     private fun verifyContinueWithoutInitialCandidates(action: String) {
         val fixture = UUID.randomUUID().toString().take(8)
@@ -1240,12 +1246,14 @@ class IntentBatchPageFlowTest {
     }
 
     @Test
-    fun backgroundResumeDuringThirdSegmentPreservesPublishedResults() =
+    fun backgroundResumeDuringThirdSegmentPreservesPublishedResults() {
         verifyBackgroundDuringContinuation(automatic = false)
+    }
 
     @Test
-    fun scanAllBackgroundResumeRequiresExplicitContinue() =
+    fun scanAllBackgroundResumeRequiresExplicitContinue() {
         verifyBackgroundDuringContinuation(automatic = true)
+    }
 
     private fun verifyBackgroundDuringContinuation(automatic: Boolean) {
         val fixture = UUID.randomUUID().toString().take(8)

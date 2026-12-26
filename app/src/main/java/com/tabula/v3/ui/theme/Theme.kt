@@ -170,6 +170,18 @@ fun TabulaTheme(
         else -> LightColorScheme
     }
 
+    // The lab theme can be dark even while the system uses light chrome.
+    if (liquidGlassEnabled && Build.VERSION.SDK_INT >= 35) {
+        val view = androidx.compose.ui.platform.LocalView.current
+        androidx.compose.runtime.DisposableEffect(view, darkTheme) {
+            val bars = view.windowInsetsController
+            val mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+            val previous = bars?.systemBarsAppearance?.and(mask) ?: 0
+            bars?.setSystemBarsAppearance(if (darkTheme) 0 else mask, mask)
+            onDispose { bars?.setSystemBarsAppearance(previous, mask) }
+        }
+    }
+
     // 提供深色模式状态和液态玻璃状态给子组件
     CompositionLocalProvider(
         LocalIsDarkTheme provides darkTheme,

@@ -2,6 +2,8 @@ package com.tabula.v3.ui.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -108,19 +110,21 @@ fun TopBar(
     onAlbumCleanupClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     onShareClick: (() -> Unit)? = null,
-    shareEnabled: Boolean = false
+    shareEnabled: Boolean = false,
+    photo: android.graphics.Bitmap? = null
 ) {
     val context = LocalContext.current
     val isDarkTheme = LocalIsDarkTheme.current
     val textColor = if (isDarkTheme) Color.White else TabulaColors.CatBlack
     val buttonBgColor = if (isDarkTheme) TabulaColors.CatBlackLight else Color.White
     val buttonIconColor = if (isDarkTheme) Color.White else TabulaColors.CatBlack
+    val glass = LocalLiquidGlassEnabled.current
     val accentColor = Color(0xFF007AFF)
 
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 12.dp),
+            .padding(horizontal = 12.dp, vertical = if (glass) 9.dp else 12.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -186,15 +190,17 @@ fun TopBar(
             }
         }
 
-        Spacer(modifier = Modifier.width(4.dp))
+        Spacer(modifier = Modifier.width(if (glass) 1.dp else 4.dp))
 
         // 右侧图标按钮组
         Row(
+            modifier = if (glass) Modifier.regularPanel(photo, 20.dp).padding(3.dp) else Modifier,
             horizontalArrangement = Arrangement.End,
             verticalAlignment = Alignment.CenterVertically
         ) {
             if (onShareClick != null) {
                 ActionIconButton(
+                    homeTool = true,
                     icon = Icons.Outlined.Share,
                     contentDescription = "分享当前照片",
                     onClick = { HapticFeedback.lightTap(context); onShareClick() },
@@ -202,12 +208,13 @@ fun TopBar(
                     iconColor = buttonIconColor,
                     enabled = shareEnabled
                 )
-                Spacer(modifier = Modifier.width(4.dp))
+                Spacer(modifier = Modifier.width(if (glass) 1.dp else 4.dp))
             }
 
             // 图集选择按钮（仅在有回调时显示）
             if (onAlbumCleanupClick != null) {
                 ActionIconButton(
+                    homeTool = true,
                     icon = Icons.Rounded.PhotoLibrary,
                     contentDescription = "选择图集",
                     onClick = {
@@ -216,14 +223,21 @@ fun TopBar(
                     },
                     backgroundColor = if (isAlbumCleanupMode) accentColor.copy(alpha = 0.15f) else buttonBgColor,
                     iconColor = if (isAlbumCleanupMode) accentColor else buttonIconColor,
-                    forceNormalStyle = isAlbumCleanupMode  // 高亮时强制使用普通样式
+                    forceNormalStyle = isAlbumCleanupMode && !glass
                 )
                 
-                Spacer(modifier = Modifier.width(4.dp))
+                Spacer(modifier = Modifier.width(if (glass) 1.dp else 4.dp))
             }
             
+            if (glass && (onShareClick != null || onAlbumCleanupClick != null)) {
+                Box(
+                    Modifier.padding(horizontal = 3.dp).size(1.dp, 22.dp)
+                        .background(textColor.copy(alpha = .15f))
+                )
+            }
             // 回收站图标按钮
             ActionIconButton(
+                homeTool = true,
                 icon = Icons.Outlined.Delete,
                 contentDescription = "回收站",
                 onClick = {
@@ -241,10 +255,11 @@ fun TopBar(
                 }
             )
 
-            Spacer(modifier = Modifier.width(4.dp))
+            Spacer(modifier = Modifier.width(if (glass) 1.dp else 4.dp))
 
             // 设置图标按钮
             ActionIconButton(
+                homeTool = true,
                 icon = Icons.Outlined.Settings,
                 contentDescription = "设置",
                 onClick = {
@@ -266,6 +281,7 @@ fun TopBar(
 @Composable
 private fun AdaptiveTopBarText(text: String, baseFontSize: Float, color: Color, modifier: Modifier) {
     val fontScale = LocalDensity.current.fontScale
+    val minSize = if (LocalLiquidGlassEnabled.current) 14f / fontScale.coerceAtLeast(1f) else 14f
     BoxWithConstraints(modifier = modifier) {
         var fontSize by remember(text, baseFontSize, maxWidth, fontScale) { mutableFloatStateOf(baseFontSize) }
         Text(
@@ -275,7 +291,7 @@ private fun AdaptiveTopBarText(text: String, baseFontSize: Float, color: Color, 
             fontWeight = FontWeight.Bold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            onTextLayout = { if (it.didOverflowWidth && fontSize > 14f) fontSize -= 1f }
+            onTextLayout = { if (it.didOverflowWidth && fontSize > minSize) fontSize = (fontSize - 1f).coerceAtLeast(minSize) }
         )
     }
 }
@@ -308,8 +324,13 @@ fun ActionIconButton(
     iconColor: Color,
     modifier: Modifier = Modifier,
     forceNormalStyle: Boolean = false,  // 强制使用普通样式（用于高亮状态）
-    enabled: Boolean = true
+    enabled: Boolean = true,
+    homeTool: Boolean = false
 ) {
+    if (homeTool && LocalLiquidGlassEnabled.current && !forceNormalStyle) {
+        RegularTool(icon, contentDescription, iconColor, enabled, modifier, onClick)
+        return
+    }
     val isLiquidGlassEnabled = LocalLiquidGlassEnabled.current
     // 顶部按钮沿用同一个背景来源；没有宿主提供背景时这里为 null
     val backdropState = LocalLiquidGlassBackdrop.current
@@ -324,7 +345,12 @@ fun ActionIconButton(
     if (isLiquidGlassEnabled && !forceNormalStyle) {
         // The photo viewers place these controls over a dark scrim.
         val darkSurface = LocalIsDarkTheme.current || sampleBackdrop
-        val config = remember(darkSurface) { compactActionGlassConfig(darkSurface) }
+        val interaction = remember { MutableInteractionSource() }
+        val pressed by interaction.collectIsPressedAsState()
+        val config = remember(darkSurface, pressed) {
+            val clear = compactActionGlassConfig(darkSurface)
+            if (pressed) clear.copy(borderAlpha = .78f, surfaceAlpha = .22f) else clear
+        }
         val shape = RoundedCornerShape(config.cornerRadius)
         val fallbackFill = if (sampleBackdrop) {
             Modifier
@@ -342,7 +368,12 @@ fun ActionIconButton(
                 .alpha(if (enabled) 1f else 0.38f)
                 .clip(shape)
                 .then(fallbackFill)
-                .clickable(enabled = enabled, onClick = onClick),
+                .clickable(
+                    interactionSource = interaction,
+                    indication = androidx.compose.foundation.LocalIndication.current,
+                    enabled = enabled,
+                    onClick = onClick
+                ),
             shape = shape,
             config = config,
             // 采样层只影响玻璃下方的背景；高光/边缘/内阴影/噪点仍来自上面的 config

@@ -706,7 +706,7 @@ private fun AlbumManagementTutorialPage(
         
         TutorialFeatureItem(
             title = "编辑图集",
-            description = "长按图集可以编辑名称或删除",
+            description = "打开图集后，点右上角的更多，可修改 Tabula 中的显示名称。系统文件夹名称不变。",
             cardColor = cardColor,
             textColor = textColor,
             secondaryTextColor = secondaryTextColor
@@ -716,7 +716,7 @@ private fun AlbumManagementTutorialPage(
         
         TutorialFeatureItem(
             title = "切换视图",
-            description = "点击右上角可在卡片模式和图集模式之间切换",
+            description = "点底部的「卡片」或「图库」切换页面",
             cardColor = cardColor,
             textColor = textColor,
             secondaryTextColor = secondaryTextColor
@@ -1032,7 +1032,7 @@ private fun SettingsTutorialPage(
         
         TutorialFeatureItem(
             title = "进入设置",
-            description = "点击右上角的设置图标进入设置页面",
+            description = "点首页的设置图标。在「外观」中调整明暗。Android 15 及以上还可选择经典或液态玻璃风格。",
             cardColor = cardColor,
             textColor = textColor,
             secondaryTextColor = secondaryTextColor

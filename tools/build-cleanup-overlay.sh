@@ -64,5 +64,5 @@ for side in old new; do
   done
 done
 grep -F "versionCode='$code'" artifacts/old-app.txt
-grep -F "versionCode='26'" artifacts/new-app.txt
+grep -F "versionCode='27'" artifacts/new-app.txt
 sha256sum device-apks/*/*.apk | tee artifacts/SHA256SUMS

@@ -84,6 +84,23 @@ class PreloadingManagerTest {
     }
 
     @Test
+    fun previewDoesNotReplaceCroppedScreenshotWithAThinThumbnail() {
+        val tall = image(1).copy(width = 640, height = 8192)
+        val rotated = tall.copy(id = 2, orientation = 90)
+        val landscape = image(3).copy(width = 4096, height = 3072)
+        assertEquals(coil.size.Size(270, 4096), cardLoadSize(tall))
+        assertEquals(coil.size.Size(4096, 270), cardLoadSize(rotated))
+        assertEquals(coil.size.Size(720, 540), cardLoadSize(landscape))
+        assertEquals(coil.size.Size(270, 4096), cardLoadSize(tall.copy(height = Int.MAX_VALUE)))
+        manager.preloadAround(listOf(tall), 0, cardSize)
+        awaitEnqueued(1)
+        val request = fakeLoader.enqueued.single()
+        assertEquals(coil.size.Scale.FIT, request.scale)
+        assertEquals(coil.size.Precision.INEXACT, request.precision)
+        assertEquals(cardLoadSize(tall), runBlocking { request.sizeResolver.size() })
+    }
+
+    @Test
     fun requestKeyIncludesContentVersion() = runBlocking {
         manager.preloadAround(images(3), currentIndex = 1, cardSize = cardSize)
         awaitEnqueued(3)

@@ -1,9 +1,11 @@
 package com.tabula.v3
 
 import android.content.ContentValues
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.net.Uri
 import android.provider.MediaStore
 import android.util.Log
@@ -25,6 +27,7 @@ import com.tabula.v3.data.repository.RecommendationEngine
 import com.tabula.v3.data.repository.RecycleBinManager
 import com.tabula.v3.data.repository.mediaIdentityKey
 import com.tabula.v3.testsupport.BatchLogLine
+import com.tabula.v3.ui.components.CardLiveBadgeProbe
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -42,12 +45,11 @@ import java.util.UUID
  * 复现顺序（审计给的那条）：
  *
  * 1. 在旧批最后一张卡上**上滑**发起删除 → 进入撤销期（3s Snackbar）；
- * 2. 撤销期内点「再来一组」→ **强制断言新批已实际装载**；
- * 3. 等旧删除完成（Snackbar 超时）；
- * 4. 分别确认：① 那张照片**确实落入回收站**；② 新批的来源统计**没有增加**。
+ * 2. 撤销和持久写入期间「再来一组」不可用，最后一张也尚未计入回执；
+ * 3. 写入完成后才能打开下一批。新批回执只统计新批。
  *
- * 修复前的形态：`onRemove` 在提交那一刻才调 `capturedTicket()`，此时批次
- * 已经前进，旧批最后一张的删除被记到新批统计上（②会红）。
+ * 延迟回调确实跨批的独立场景由 BatchBoundaryWiringTest 中的
+ * delayedDeleteFromOldBatchDoesNotPolluteNewBatchButSameBatchCounts 覆盖。
  *
  * 断言全部落在生产流程结果上：回收站内容来自 `RecycleBinManager.loadRecycleBin`，
  * 批次来自生产代码自己打的 `currentBatch<-[batch-site-*]` 日志。
@@ -276,11 +278,11 @@ class DeckScreenPendingDeleteBoundaryTest {
         return true
     }
 
-    /** 等撤销提示出现，返回其文案（删除给"单张：将移入回收站"，归类给"已添加到"）。 */    private fun awaitUndoLabel(timeoutMs: Long = 6000): String? {
+    /** 等撤销提示出现，返回其文案（删除给"单张：将移入回收站"，归类给"待归档至"）。 */    private fun awaitUndoLabel(timeoutMs: Long = 6000): String? {
         val end = now() + timeoutMs
         while (now() < end) {
             if (find("撤销单张") != null || find("撤销") != null) {
-                return listOf("单张：将移入回收站", "已添加到").firstOrNull { find(it) != null } ?: "撤销"
+                return listOf("单张：将移入回收站", "待归档至").firstOrNull { find(it) != null } ?: "撤销"
             }
             sleep(120)
         }
@@ -348,103 +350,188 @@ class DeckScreenPendingDeleteBoundaryTest {
 
     // ==================== 用例 ====================
 
-    /**
-     * **修复前会失败**的主用例：旧批最后一张上滑删除 → 撤销期内换批 →
-     * 旧删除完成 → 已入回收站，但**不计入**新批来源统计。
-     *
-     * 判定落在生产侧真实结果上：
-     * - 回收站内容来自 `RecycleBinManager.loadRecycleBin`；
-     * - 记账决策来自 `PendingDeleteTestHook`（`MainActivity` 每次真实
-     *   决策都登记一条，含 ticket 批次与当前批次）。
-     */
+    /** 保留 CI 方法名，按完成页的等待契约核对真实写入、原件和两批独立回执。 */
     @Test
     fun pendingDeleteFromOldBatchLandsInRecycleBinButNotInNewBatchStats() {
-        // 每次跑都是一批全新夹具；batchSize=1 让"这批最后一张"就是唯一那张，
-        // 上滑删除它会直接把批次清空 → 进完成页，而待删除记录仍在撤销期内。
-        // 这样"旧批发起删除 → 撤销期内换批"用一次手势就成立，不必再靠横滑
-        // 翻批（横滑要么够不到阈值、要么踩到系统返回手势把应用切走）
-        // 只放一批的量：batchSize 的 setter 会 coerceIn(5, 50)，1 会被夹成 5，
-        // 所以"本批最后一张"要靠把这一批的 5 张**全部**上滑删掉来实现。
-        repeat(5) { insertPhoto("DCIM/Screenshots") }
-        // 必须在 startApp **之前**写：MainActivity 用
-        // `remember { mutableIntStateOf(preferences.batchSize) }` 在组合期读一次，
-        // 启动后再改偏好不会影响这一批的大小（run 45599279603 实测）。
+        check(ctx.packageName in setOf("com.tabula.v3.recyclebin.test", "com.tabula.v3.glass45.rc1"))
+        check(ins.context.packageName == "${ctx.packageName}.test" && shell("getprop ro.kernel.qemu").trim() == "1")
+        repeat(10) { insertPhoto("DCIM/Screenshots") }
         prefs.batchSize = 5
-        startApp()
+        val originals = inserted.associateBy {
+            "external_primary|${ContentUris.parseId(it)}"
+        }
+        val originalBytes = originals.mapValues { (_, uri) -> readFixtureBytes(uri) }
+        val start = boundary("pd-first-batch")
         PendingDeleteTestHook.reset()
+        ins.runOnMainSync { CardLiveBadgeProbe.enabled = true }
+        try {
+            startApp()
+            val old = batchKeys(awaitBatchLineAfter(start, timeoutMs = 20_000))
+            assertEquals("原批必须是五张合成照片", 5, old.size)
+            assertTrue(originals.keys.containsAll(old))
+            val oldKeys = linkedSetOf<String>()
+            val nextBoundary = boundary("pd-before-settlement")
+            repeat(4) {
+                val card = readyFixture(old - oldKeys)
+                swipeFixture(card.second, up = true)
+                assertEquals("单张：将移入回收站", awaitUndoLabel())
+                assertTrue(oldKeys.add(card.first))
+                waitFor("原批第 ${oldKeys.size} 张落盘") { recycleBinKeys() == oldKeys }
+                waitFor("本次撤销入口已关闭") { !visibleText("撤销单张") }
+            }
 
-        assertNotNull("前置：卡片页必须已渲染卡片", currentCardName())
+            val last = readyFixture(old - oldKeys)
+            PendingDeleteTestHook.armBeforeWrite(last.first)
+            swipeFixture(last.second, up = true)
+            waitFor("撤销期仍等待第 5 张", timeout = 2_600) {
+                listOf("撤销单张", "等待操作确认", "待确认 1 次", "已处理 4 张照片",
+                    "已移入回收站 4 次").all(::visibleText)
+            }
+            assertNextBatchUnavailable()
+            assertEquals(oldKeys, recycleBinKeys())
+            val beforeLast = PendingDeleteTestHook.drain()
+            assertEquals(oldKeys, beforeLast.map { it.imageKey }.toSet())
+            assertEquals(4, beforeLast.size)
+            waitFor("第 5 张到期并停在真实落盘之前") { PendingDeleteTestHook.isWriteParked(last.first) }
+            assertNextBatchUnavailable()
+            assertEquals(oldKeys, recycleBinKeys())
+            assertTrue(PendingDeleteTestHook.drain().isEmpty())
+            assertTrue(!visibleText("已处理 5 张照片") && !visibleText("已移入回收站 5 次"))
+            assertTrue("落盘前不得分配另一批",
+                deckLogLines().dropWhile { nextBoundary !in it }.none {
+                    batchKeys(it).let { keys -> keys.size == 5 && keys != old }
+                })
 
-        // ---- 步骤 1：把这一批逐张上滑删掉，最后一张会把批次送进完成页 ----
-        // 每次上滑都会把**上一张**的待删除记录提前提交（onRemove 里先
-        // commitPendingDelete），所以只有**最后一张**的记录活到撤销超时——
-        // 那正是本用例要观察的那条：它在换批之后才完成。
-        // 每张删之前记下它的身份，循环结束后 victimKey 就是最后那张。
-        var victimKey: String? = null
-        var deleted = 0
-        var guardSwipe = 0
-        while (guardSwipe++ < 10 && find("再来一组") == null) {
-            val name = currentCardName() ?: break
-            victimKey = keyOf(name)
-            if (!swipeUp()) break
-            assertEquals(
-                "上滑必须走删除路径（撤销提示应为『单张：将移入回收站』）",
-                "单张：将移入回收站", awaitUndoLabel()
-            )
-            deleted++
-            // 等这一张的退场动画，下一张才会成为"当前卡"
-            sleep(300)
+            PendingDeleteTestHook.releaseBeforeWrite()
+            waitFor("原批 5 张已记入，才可开启下一批") {
+                visibleText("再来一组") && visibleText("已处理 5 张照片") && visibleText("已移入回收站 5 次")
+            }
+            assertEquals(old, recycleBinKeys())
+            val lastDecision = PendingDeleteTestHook.drain().single()
+            assertEquals(last.first, lastDecision.imageKey)
+            assertTrue((beforeLast + lastDecision).all {
+                it.recorded && it.ticketBatch == it.currentBatch && it.ticketBatch == lastDecision.ticketBatch &&
+                    it.ticketSession == it.currentSession && it.ticketSession == lastDecision.ticketSession
+            })
+
+            val boundary = boundary("pd-next-batch")
+            tap("再来一组")
+            val new = batchKeys(awaitBatchLineAfter(boundary, timeoutMs = 25_000))
+            assertEquals("下一批正好是其余五张", originals.keys - old, new)
+            val firstNew = readyFixture(new)
+            swipeFixture(firstNew.second, up = true)
+            assertEquals("单张：将移入回收站", awaitUndoLabel())
+            tap("撤销单张", timeout = 1_500)
+            readyFixture(setOf(firstNew.first))
+            assertEquals(old, recycleBinKeys())
+            assertTrue("撤销不触发待删除持久记账", PendingDeleteTestHook.drain().isEmpty())
+
+            val reviewed = linkedSetOf<String>()
+            repeat(5) {
+                val card = readyFixture(new - reviewed)
+                assertTrue(reviewed.add(card.first))
+                swipeFixture(card.second, up = false)
+            }
+            waitFor("新批实看完五张而且回执中无原批删除") {
+                visibleText("已处理 5 张照片") && visibleText("已移入回收站 0 次") &&
+                    visibleText("已归档 0 次") && visibleText("再来一组")
+            }
+            assertEquals(new, reviewed)
+            assertEquals(old, recycleBinKeys())
+            assertTrue(PendingDeleteTestHook.drain().isEmpty())
+            assertTrue(runBlocking { RecycleBinManager.getInstance(ctx).pendingDeletionUris().isEmpty() })
+            originalBytes.forEach { (key, bytes) ->
+                assertTrue("原件 $key 的字节须保留", bytes.contentEquals(readFixtureBytes(originals.getValue(key))))
+            }
+        } finally {
+            PendingDeleteTestHook.releaseBeforeWrite()
+            PendingDeleteTestHook.reset()
+            ins.runOnMainSync {
+                CardLiveBadgeProbe.enabled = false
+                CardLiveBadgeProbe.active = null
+            }
         }
-        assertTrue("前置：至少要删掉一张", deleted >= 1)
-        assertNotNull("前置：最后一张的身份要能解析", victimKey)
-
-        // ---- 步骤 2：撤销期内换批，强制断言新批已实际装载 ----
-        val doneEnd = now() + 12000
-        while (now() < doneEnd && find("再来一组") == null) sleep(150)
-        assertTrue(
-            "删掉本批最后一张后应进入完成页（卡片=${currentCardName()}，" +
-                "前台包=${ins.uiAutomation.rootInActiveWindow?.packageName}）",
-            find("再来一组") != null
-        )
-
-        val b = boundary("pd-next-batch")
-        tap("再来一组")
-        val newBatchLine = awaitBatchLineAfter(b, timeoutMs = 25000)
-        assertNotNull("换批必须实际发生（否则本用例证明不了跨批记账）", newBatchLine)
-        assertTrue("新批不能为空", BatchLogLine.parseUris(newBatchLine!!).isNotEmpty())
-
-        // ---- 步骤 3：等旧删除完成 ----
-        val waitEnd = now() + 25000
-        var landed = false
-        while (now() < waitEnd) {
-            if (victimKey in recycleBinKeys()) { landed = true; break }
-            sleep(250)
-        }
-
-        // ---- 步骤 4a：那张照片确实落入回收站（入站语义不受影响） ----
-        assertTrue(
-            "旧动作到期后仍应正常写入回收站（期望 $victimKey，实际 ${recycleBinKeys()}）",
-            landed
-        )
-
-        // ---- 步骤 4b：生产侧那次记账决策必须判为"不计入" ----
-        val end2 = now() + 15000
-        var decision: PendingDeleteTestHook.Decision? = null
-        while (now() < end2) {
-            decision = PendingDeleteTestHook.drain().firstOrNull { it.imageKey == victimKey }
-            if (decision != null) break
-            sleep(200)
-        }
-        assertNotNull("生产侧必须对这张照片做出过记账决策", decision)
-        assertTrue(
-            "跨批完成时凭证批次(${decision!!.ticketBatch})应早于当前批次(${decision.currentBatch})",
-            decision.ticketBatch < decision.currentBatch
-        )
-        assertFalse(
-            "旧批发起、换批后才完成的删除不得计入新批来源统计",
-            decision.recorded
-        )
     }
+
+    private fun batchKeys(line: String?): Set<String> = line?.let(BatchLogLine::parseUris).orEmpty()
+        .mapTo(linkedSetOf()) { uri ->
+            val parsed = Uri.parse(uri)
+            "${parsed.pathSegments.first()}|${ContentUris.parseId(parsed)}"
+        }
+
+    private fun waitFor(description: String, timeout: Long = 15_000, ready: () -> Boolean) {
+        val until = now() + timeout
+        while (now() < until) {
+            if (ready()) return
+            sleep(90)
+        }
+        error("$description: UI=${screenTexts()}")
+    }
+
+    private fun visibleNode(text: String): AccessibilityNodeInfo? {
+        fun exact(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+            if (node == null || node.packageName?.toString() != ctx.packageName) return null
+            if (node.isVisibleToUser &&
+                (node.text?.toString() == text || node.contentDescription?.toString() == text)
+            ) return node
+            for (i in 0 until node.childCount) exact(node.getChild(i))?.let { return it }
+            return null
+        }
+        return exact(ins.uiAutomation.rootInActiveWindow)
+    }
+
+    private fun visibleText(text: String): Boolean = visibleNode(text) != null
+
+    private fun assertNextBatchUnavailable() {
+        assertFalse("撤销期及写入在途，下一批不可用", visibleText("再来一组"))
+        visibleNode("等待操作确认")?.let {
+            val disabled = generateSequence(it) { node -> node.parent }.firstOrNull { node -> !node.isEnabled }
+            assertNotNull("等待按钮必须禁用", disabled)
+            val bounds = Rect().also(it::getBoundsInScreen)
+            if (!bounds.isEmpty) shell("input tap ${bounds.centerX()} ${bounds.centerY()}")
+            assertFalse("点击等待区不能开启下一批", visibleText("再来一组"))
+        }
+    }
+
+    private fun readyFixture(allowed: Set<String>): Pair<String, Rect> {
+        var last: String? = null
+        var card: Pair<String, Rect>? = null
+        waitFor("等待可操作卡片 $allowed") {
+            ins.runOnMainSync {
+                val host = activity?.takeIf { it.hasWindowFocus() } ?: return@runOnMainSync
+                val row = CardLiveBadgeProbe.active?.invoke() ?: return@runOnMainSync
+                val uri = Uri.parse(row.photoUri)
+                val key = "${uri.pathSegments.first()}|${ContentUris.parseId(uri)}"
+                last = "$key settled=${row.settled} decoded=${row.photoDecoded}"
+                val rect = row.imageWindow ?: return@runOnMainSync
+                if (key !in allowed || !row.settled || !row.photoDecoded) return@runOnMainSync
+                val screen = IntArray(2)
+                val window = IntArray(2)
+                host.window.decorView.getLocationOnScreen(screen)
+                host.window.decorView.getLocationInWindow(window)
+                card = key to Rect(rect.left, rect.top, rect.right, rect.bottom).apply {
+                    offset(screen[0] - window[0], screen[1] - window[1])
+                }
+            }
+            card?.second?.isEmpty == false
+        }
+        return checkNotNull(card) { "最后一次卡片探针 $last" }
+    }
+
+    private fun swipeFixture(card: Rect, up: Boolean) {
+        val x = card.centerX()
+        val y = card.centerY()
+        if (up) {
+            val distance = (ctx.resources.displayMetrics.heightPixels * 0.30f).toInt()
+            shell("input swipe $x $y $x ${(y - distance).coerceAtLeast(32)} 450")
+        } else {
+            val reach = card.width() / 3
+            shell("input swipe ${x + reach} $y ${x - reach} $y 180")
+        }
+    }
+
+    private fun readFixtureBytes(uri: Uri): ByteArray =
+        checkNotNull(ctx.contentResolver.openInputStream(uri)).use { it.readBytes() }
 
     /** 同批删除正常记账（对照，防止上面那条变成"永远不记"）。 */
     @Test

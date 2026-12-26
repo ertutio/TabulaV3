@@ -34,8 +34,7 @@ internal object FullPartialFullUi {
      * 语义，至多 3 轮；全程真实 UI 路径，无固定 sleep，逐轮留证。
      */
     fun startMonth(monthName: String) {
-        PartialSelectionUi.tap("选择图集")
-        PartialSelectionUi.tap("月份")
+        openMonthTab()
         var selected = false
         for (attempt in 0 until 3) {
             if (tapMonthIfExposed(monthName, timeoutMs = 10000)) {
@@ -90,11 +89,21 @@ internal object FullPartialFullUi {
         PartialSelectionUi.waitFor(PartialSelectionUi.DECK_MARKER, timeoutMs = 15000)
     }
 
+    // 4.5 全局整理可能恢复旧批次。只有显式确认换批才会从当前授权范围重新取图。
+    fun requestFreshGlobalBatch() {
+        exitCleanupViaSheet()
+        openCleanupSheetForGlobal()
+        PartialSelectionUi.clickNode(waitForExact("换一批"), "replace-current")
+        waitForExact("换一批照片？")
+        tapAndAwaitDismissal("开始新一批", "replace-confirm")
+        PartialSelectionUi.waitFor(PartialSelectionUi.DECK_MARKER, timeoutMs = 15000)
+    }
+
     /** 打开真实 sheet 并核对标题及全局项；输入被丢弃时重新定位后有限重试。 */
     private fun openCleanupSheetForGlobal() {
         repeat(3) { attempt ->
             val root = ins.uiAutomation.rootInActiveWindow
-            val header = findExact(root, "选择图集进行整理")
+            val header = findExact(root, "选择图集进行整理") ?: findExact(root, "已续接上次整理")
             val global = findExact(root, "全局")
             if (header != null && global != null) {
                 Log.i(TAG, "cleanup sheet ready before attempt $attempt")
@@ -114,7 +123,7 @@ internal object FullPartialFullUi {
             val deadline = SystemClock.uptimeMillis() + 3000
             while (SystemClock.uptimeMillis() < deadline) {
                 val current = ins.uiAutomation.rootInActiveWindow
-                if (findExact(current, "选择图集进行整理") != null && findExact(current, "全局") != null) {
+                if ((findExact(current, "选择图集进行整理") != null || findExact(current, "已续接上次整理") != null) && findExact(current, "全局") != null) {
                     Log.i(TAG, "cleanup sheet ready after attempt $attempt")
                     return
                 }
@@ -236,8 +245,33 @@ internal object FullPartialFullUi {
             PartialSelectionUi.saveScreenshot("cleanup-sheet-reopen-not-closed")
             error("cleanup sheet did not close on reopen attempt")
         }
-        PartialSelectionUi.tap("选择图集")
-        PartialSelectionUi.tap("月份")
+        openMonthTab()
+    }
+
+    // 上拉动画刚开始时，月份的临时坐标可能落在系统导航区。只对已落稳的应用节点发动作。
+    private fun openMonthTab() {
+        PartialSelectionUi.clickNode(waitForExact("选择图集"), "open-month-sheet")
+        var previous: Rect? = null
+        val deadline = SystemClock.uptimeMillis() + 10000
+        while (SystemClock.uptimeMillis() < deadline) {
+            val node = findExact(ins.uiAutomation.rootInActiveWindow, "月份")
+            val bounds = node?.let { Rect().also { rect -> it.getBoundsInScreen(rect) } }
+            if (node != null && node.packageName?.toString() == ctx.packageName &&
+                bounds != null && !bounds.isEmpty && previous == bounds) {
+                var target: AccessibilityNodeInfo? = node
+                while (target != null) {
+                    if (target.isClickable && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                        Log.i(TAG, "month action accepted bounds=$bounds")
+                        return
+                    }
+                    target = target.parent
+                }
+            }
+            previous = bounds
+            SystemClock.sleep(150)
+        }
+        PartialSelectionUi.dumpTree("month-tab-unsettled")
+        error("month tab did not settle or accept click")
     }
 
     /** 精确匹配等待（月份名等短标签避免 contains 误命中）。 */

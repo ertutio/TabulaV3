@@ -6,8 +6,14 @@ import java.util.UUID
 data class AlbumCopyTarget(
     val volumeName: String?,
     val relativePath: String?,
-    val ambiguous: Boolean = false
-)
+    val ambiguous: Boolean = false,
+    // Legacy metadata alone does not prove where an empty album lived.
+    val confirmLocation: Boolean = false,
+    val creationId: String? = null
+) {
+    // Physical folders with only soft-deleted pictures have zero visible photos too.
+    val metadataOnly: Boolean get() = creationId != null || confirmLocation
+}
 
 /**
  * 同步模式枚举
@@ -58,8 +64,12 @@ data class Album(
     val isSyncEnabled: Boolean = false,
     val syncMode: SyncMode = SyncMode.MOVE,  // 默认移动模式
     val isHidden: Boolean = false,  // 是否隐藏此图集
-    val copyTarget: AlbumCopyTarget? = null
+    val copyTarget: AlbumCopyTarget? = null,
+    // Display only. Both id and name keep the system bucket key.
+    val label: String? = null
 ) {
+    val displayName: String get() = label ?: name
+
     companion object {
         /**
          * 预设的相册颜色选项（Material Design 3 风格）

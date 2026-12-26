@@ -66,20 +66,33 @@ internal suspend fun reconcileRecycleBinDeletion(
     manager: RecycleBinManager,
     resolveVolume: suspend (Uri) -> String? = { null },
     verify: suspend (List<Uri>) -> DeletionVerification
-): DeletionVerification {
-    val pending = manager.pendingDeletionUris()
-    if (pending.isEmpty()) return DeletionVerification(emptySet(), emptySet(), emptySet())
-    // 升级兼容：聚合 URI 无法唯一确认身份（跨卷同 ID 记录共享同一 URI）时
-    // 归入 unknown——保留记录并保留 journal，停止本次对账提交。
+): DeletionVerification = manager.withPendingOwnership { pending, busy ->
+    if (pending.isEmpty()) {
+        return@withPendingOwnership DeletionVerification(emptySet(), emptySet(), busy)
+    }
     val records = manager.loadRecycleBin()
     val (confirmed, unconfirmed) = partitionByConfirmedIdentity(pending, records, resolveVolume)
     val state = verify(confirmed)
-    // unconfirmed 不在 covered 内：由 journal 保留公式自动留存（记录不动、
-    // journal 保留），下次对账重新核验；unknown 仅上报已核验部分。
+    // Ambiguous and currently owned records stay in the journal. A waiting
+    // restore must not report either as available, even if the row still exists.
     manager.finishDeletion(state.deleted, state.unknown, covered = confirmed.toSet())
-    return DeletionVerification(
-        state.deleted, state.existing, state.unknown + unconfirmed.toSet()
-    )
+    DeletionVerification(state.deleted, state.existing, state.unknown + unconfirmed + busy)
+}
+
+/** Compare the persisted version. Older receipts lack DATE_ADDED and may use
+ * the aggregate URI. The provider must still identify one unambiguous row. */
+internal fun matchesRecycleSelection(
+    selected: List<ImageFile>,
+    visible: Map<String, ImageFile>
+): Boolean = selected.isNotEmpty() && selected.size == visible.size && selected.all { receipt ->
+    val row = visible[receipt.mediaIdentityKey()] ?: return@all false
+    val knownVolume = receipt.volumeName
+    row.volumeName != null && (knownVolume == null || knownVolume == row.volumeName) &&
+        (receipt.uri == row.uri || isAggregateMediaUri(receipt.uri)) &&
+        (receipt.dateAdded == 0L || receipt.dateAdded == row.dateAdded) &&
+        (receipt.relativePath == null || receipt.relativePath == row.relativePath) &&
+        receipt.copy(uri = row.uri, volumeName = row.volumeName, relativePath = row.relativePath,
+            deletedAt = 0L, dateAdded = row.dateAdded) == row
 }
 
 /** Shared by the recycle-bin UI and recovery regression tests. */
@@ -91,8 +104,12 @@ internal suspend fun deleteRecycleBinSelection(
     verify: suspend (List<Uri>) -> DeletionVerification,
     resolveVolume: suspend (Uri) -> String? = { null },
     onRecovered: suspend (DeletionVerification) -> Unit = {},
+    selectedRecords: List<ImageFile>? = null,
+    verifySelection: suspend (List<ImageFile>) -> Boolean = { true },
     onDeleted: suspend (Set<Uri>) -> Unit = {}
 ): BatchDeleteSummary<Uri> {
+    // Capture the selection before recovery and hold it across prompts and splits.
+    val snapshot = selectedRecords ?: manager.loadRecycleBin()
     val recovered = reconcileRecycleBinDeletion(manager, resolveVolume, verify)
     onRecovered(recovered)
     // A pending UNKNOWN has an unresolved earlier request. Only reconciliation may
@@ -100,7 +117,8 @@ internal suspend fun deleteRecycleBinSelection(
     val summary = deleteInBatches(
         items = uris.filterNot { it in recovered.deleted || it in recovered.unknown },
         deleteBatch = { batch ->
-            deleteRecycleBinBatch(batch, manager, request, permission, verify, resolveVolume)
+            deleteRecycleBinBatch(batch, manager, request, permission, verify, resolveVolume,
+                snapshot, verifySelection)
         },
         onDeleted = onDeleted
     )
@@ -114,12 +132,15 @@ internal suspend fun deleteRecycleBinBatch(
     request: suspend (List<Uri>) -> FileOperationManager.DeleteResult,
     permission: suspend (FileOperationManager.DeleteResult.NeedsPermission) -> Boolean,
     verify: suspend (List<Uri>) -> DeletionVerification,
-    resolveVolume: suspend (Uri) -> String? = { null }
+    resolveVolume: suspend (Uri) -> String? = { null },
+    selectedRecords: List<ImageFile>? = null,
+    verifySelection: suspend (List<ImageFile>) -> Boolean = { true }
 ): BatchDeleteResult<Uri> {
     // 升级兼容：聚合 URI 身份无法唯一确认（跨卷同 ID 记录共享同一 URI）时
     // 保留全部记录并停止操作——不写日志、不发删除请求。
+    val live = manager.loadRecycleBin()
     val (confirmedUris, unconfirmedUris) =
-        partitionByConfirmedIdentity(uris, manager.loadRecycleBin(), resolveVolume)
+        partitionByConfirmedIdentity(uris, live, resolveVolume)
     if (unconfirmedUris.isNotEmpty()) {
         // canSplit=true：deleteInBatches 拆分隔离后，已确认项照常删除，未确认项
         // 单独成批再次失败并留在 remaining——避免一条无法确认的死记录永久阻断
@@ -129,29 +150,37 @@ internal suspend fun deleteRecycleBinBatch(
             canSplit = true
         )
     }
-    manager.beginDeletion(confirmedUris)
-    val state = when (val result = request(confirmedUris)) {
-        is FileOperationManager.DeleteResult.Error -> {
-            manager.finishDeletion(emptySet(), covered = confirmedUris.toSet())
-            return result.asBatchFailure()
-        }
-        is FileOperationManager.DeleteResult.Success ->
-            DeletionVerification(result.deleted, confirmedUris.toSet() - result.deleted, emptySet())
-        is FileOperationManager.DeleteResult.NeedsPermission -> {
-            if (!permission(result)) {
+    val requested = confirmedUris.toSet()
+    val selected = (selectedRecords ?: live).filter { it.uri in requested }
+    val changed = BatchDeleteResult.Failed("照片或回收记录已变化，已停止删除，请重新核对")
+    if (requested.isEmpty() || selected.mapTo(mutableSetOf()) { it.uri } != requested ||
+        selected.size != requested.size || !verifySelection(selected)
+    ) return changed
+    return manager.withPendingOwnership(selected) { owned, _ ->
+        if (owned.isEmpty()) return@withPendingOwnership changed
+        val state = when (val result = request(confirmedUris)) {
+            is FileOperationManager.DeleteResult.Error -> {
                 manager.finishDeletion(emptySet(), covered = confirmedUris.toSet())
-                return BatchDeleteResult.Cancelled
+                return@withPendingOwnership result.asBatchFailure()
             }
-            verify(result.pendingUris)
+            is FileOperationManager.DeleteResult.Success ->
+                DeletionVerification(result.deleted, confirmedUris.toSet() - result.deleted, emptySet())
+            is FileOperationManager.DeleteResult.NeedsPermission -> {
+                if (!permission(result)) {
+                    manager.finishDeletion(emptySet(), covered = confirmedUris.toSet())
+                    return@withPendingOwnership BatchDeleteResult.Cancelled
+                }
+                verify(result.pendingUris)
+            }
         }
+        try {
+            manager.finishDeletion(state.deleted, state.unknown, covered = confirmedUris.toSet())
+        } catch (e: RecycleBinPersistenceException) {
+            throw RecycleBinCommitException(state.deleted, e)
+        }
+        BatchDeleteResult.Completed(
+            state.deleted,
+            if (state.unknown.isEmpty()) null else "部分照片无法确认删除结果，请检查完整照片访问权限和存储卷后重试核对"
+        )
     }
-    try {
-        manager.finishDeletion(state.deleted, state.unknown, covered = confirmedUris.toSet())
-    } catch (e: RecycleBinPersistenceException) {
-        throw RecycleBinCommitException(state.deleted, e)
-    }
-    return BatchDeleteResult.Completed(
-        state.deleted,
-        if (state.unknown.isEmpty()) null else "部分照片无法确认删除结果，请检查完整照片访问权限和存储卷后重试核对"
-    )
 }

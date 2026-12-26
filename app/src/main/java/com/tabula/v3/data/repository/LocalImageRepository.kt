@@ -11,6 +11,7 @@ import com.tabula.v3.data.model.Album
 import com.tabula.v3.data.model.ImageFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * 本地图片仓库
@@ -341,9 +342,9 @@ class LocalImageRepository(private val context: Context) {
                 val key = BucketGroupKey(volumeName ?: "", relativePath ?: "")
                 val group = bucketMap[key]
                 if (group != null) {
-                    group.ids.add(imageId)
+                    group.count++
                 } else {
-                    bucketMap[key] = BucketGroupData(mutableListOf(imageId), relativePath, bucketName)
+                    bucketMap[key] = BucketGroupData(imageId, relativePath, bucketName)
                 }
             }
         }
@@ -351,8 +352,8 @@ class LocalImageRepository(private val context: Context) {
         bucketMap.map { (key, group) ->
             SystemBucket(
                 name = group.displayName,
-                imageCount = group.ids.size,
-                coverImageId = group.ids.firstOrNull(), // 最新的一张作为封面
+                imageCount = group.count,
+                coverImageId = group.firstId, // 最新的一张作为封面
                 relativePath = group.relativePath?.trimEnd('/'), // 移除末尾斜杠
                 volumeName = key.volumeName.ifEmpty { null }
             )
@@ -546,6 +547,8 @@ class LocalImageRepository(private val context: Context) {
         val imagesExcludingTabula = mutableListOf<ImageFile>()
         // bucket 身份 = (卷, 相对路径)；显示名随组携带（T03）
         val bucketMap = linkedMapOf<BucketGroupKey, BucketGroupData>()
+        // The provider defines each collection URI. Only the decimal item ID varies within it.
+        val collectionPrefixes = HashMap<String?, String>()
 
         val projectionWithPath = arrayOf(
             MediaStore.Images.Media._ID,
@@ -561,13 +564,14 @@ class LocalImageRepository(private val context: Context) {
             MediaStore.MediaColumns.VOLUME_NAME
         )
 
-        contentResolver.query(
+        val result = contentResolver.query(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
             projectionWithPath,
             null,
             null,
             sortOrder.toSqlString()
-        )?.use { cursor ->
+        ) ?: throw java.io.IOException("MediaStore did not return a cursor")
+        result.use { cursor ->
             val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
             val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
             val dateColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
@@ -581,6 +585,7 @@ class LocalImageRepository(private val context: Context) {
             val volumeColumn = cursor.getColumnIndex(MediaStore.MediaColumns.VOLUME_NAME)
 
             while (cursor.moveToNext()) {
+                if (allImages.size % 128 == 0) ensureActive()
                 val id = cursor.getLong(idColumn)
                 val bucketDisplayName = cursor.getString(bucketColumn)
                 val relativePath = if (relativePathColumn >= 0) {
@@ -589,7 +594,12 @@ class LocalImageRepository(private val context: Context) {
                 val volumeName = if (volumeColumn >= 0) {
                     cursor.getString(volumeColumn)?.takeIf { it.isNotBlank() }
                 } else null
-                val uri = imageItemUri(volumeName, id)
+                val prefix = collectionPrefixes.getOrPut(volumeName) {
+                    val collection = if (volumeName == null) MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                    else MediaStore.Images.Media.getContentUri(volumeName)
+                    "$collection/"
+                }
+                val uri = Uri.parse(prefix + id)
 
                 val imageFile = ImageFile(
                     id = id,
@@ -618,9 +628,9 @@ class LocalImageRepository(private val context: Context) {
                     val key = BucketGroupKey(volumeName ?: "", relativePath)
                     val group = bucketMap[key]
                     if (group != null) {
-                        group.ids.add(id)
+                        group.count++
                     } else {
-                        bucketMap[key] = BucketGroupData(mutableListOf(id), relativePath, bucketDisplayName)
+                        bucketMap[key] = BucketGroupData(id, relativePath, bucketDisplayName)
                     }
                 }
             }
@@ -629,8 +639,8 @@ class LocalImageRepository(private val context: Context) {
         val systemBuckets = bucketMap.map { (key, group) ->
             SystemBucket(
                 name = group.displayName,
-                imageCount = group.ids.size,
-                coverImageId = group.ids.firstOrNull(),
+                imageCount = group.count,
+                coverImageId = group.firstId,
                 relativePath = group.relativePath?.trimEnd('/')?.ifEmpty { null },
                 volumeName = key.volumeName.ifEmpty { null }
             )
@@ -672,9 +682,16 @@ fun projectSnapshot(
     // C1-T03-SNAPSHOT-CROSSVOLUME-DELETE：软删除按 (卷, 数值 ID) 消费身份——
     // 不同卷的同数值 ID 是不同照片。兼容规则：任一侧卷未知（T03 前旧数据）
     // 退化为纯 ID 匹配；两侧卷已知则必须同卷才命中。
-    val allImages = snapshot.allImages.filterNot { image -> softDeleted.any { it.matchesSameMediaIdentity(image) } }
-    val imagesExcludingTabula =
-        snapshot.imagesExcludingTabula.filterNot { image -> softDeleted.any { it.matchesSameMediaIdentity(image) } }
+    // Index this projection only. Unknown volumes match an ID on either side.
+    val byVolume = HashMap<String?, MutableSet<Long>>()
+    for (row in softDeleted) byVolume.getOrPut(row.volumeName) { HashSet() }.add(row.id)
+    val legacy = byVolume[null].orEmpty()
+    fun isRemoved(image: ImageFile): Boolean = when (image.volumeName) {
+        null -> byVolume.values.any { image.id in it }
+        else -> image.id in legacy || byVolume[image.volumeName]?.contains(image.id) == true
+    }
+    val allImages = snapshot.allImages.filterNot(::isRemoved)
+    val imagesExcludingTabula = snapshot.imagesExcludingTabula.filterNot(::isRemoved)
     // 按真实身份 (卷, 路径) 重算 count/cover，避免同名桶互相污染；无身份信息的旧数据退化为显示名键。
     val covers = LinkedHashMap<BucketGroupKey, Long>()
     val counts = HashMap<BucketGroupKey, Int>()
@@ -782,11 +799,13 @@ internal fun resolveImagesByIdentitySelection(
     // VOLUME_NAME 列存在），卷未知退化键仅见于跨列表同源旧数据。
     images.filter { it.mediaIdentityKey() in selectedIdentityKeys }
 
-internal class BucketGroupData(
-    val ids: MutableList<Long>,
+private class BucketGroupData(
+    val firstId: Long,
     val relativePath: String?,
     val displayName: String
-)
+) {
+    var count = 1
+}
 
 /**
  * T03：Album 层消费者簇仍以显示名为身份（本函数显式合并，行为与旧版一致）。

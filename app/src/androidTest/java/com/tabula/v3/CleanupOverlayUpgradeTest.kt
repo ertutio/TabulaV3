@@ -54,9 +54,10 @@ class CleanupOverlayUpgradeTest {
     private val source = setOf("external_primary|dcim/tabulaoverlay")
     private val go = "assist-opencode-go"
     private val direct = "assist"
-    private val from420 = InstrumentationRegistry.getArguments().getString("from420") == "true"
+    private val from430 = InstrumentationRegistry.getArguments().getString("from430") == "true"
+    private val from420 = from430 || InstrumentationRegistry.getArguments().getString("from420") == "true"
     private val from410 = from420 || InstrumentationRegistry.getArguments().getString("from410") == "true"
-    private val seedCode = if (from420) 25 else if (from410) 24 else 23
+    private val seedCode = if (from430) 26 else if (from420) 25 else if (from410) 24 else 23
     private val shares = ShareRelayStore.getInstance(context)
     private fun shared(image: ImageFile) = listOf(
         RelayMark(cleanupIdentityKey(image), image.uri.toString(), image.displayName, 123L, RelayMarkState.CONFIRMED),
@@ -90,7 +91,7 @@ class CleanupOverlayUpgradeTest {
     @Before
     fun isolatedEmulatorOnly() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("cleanupOverlay") == "true")
-        check(BuildConfig.DEBUG && context.packageName == "com.tabula.v3.recyclebin.test")
+        check(BuildConfig.DEBUG && context.packageName in setOf("com.tabula.v3.recyclebin.test", "com.tabula.v3.freeze45"))
         check(PartialSelectionUi.shell("getprop ro.kernel.qemu").trim() == "1")
     }
 
@@ -154,6 +155,11 @@ class CleanupOverlayUpgradeTest {
     fun seed() = runBlocking {
         assertEquals(seedCode, BuildConfig.VERSION_CODE)
         check(fixtures().isEmpty() && bin.loadRecycleBin().isEmpty())
+        if (from430) {
+            preferences.hasCompletedOnboarding = true
+            preferences.hasAcknowledgedDisclaimer = true
+            preferences.liquidGlassLabEnabled = InstrumentationRegistry.getArguments().getString("enabled") == "true"
+        }
         insertPhotos()
         val photos = fixtures()
         assertEquals(52, photos.size)
@@ -236,7 +242,7 @@ class CleanupOverlayUpgradeTest {
 
     @Test
     fun resume() = runBlocking {
-        assertEquals(26, BuildConfig.VERSION_CODE)
+        assertEquals(27, BuildConfig.VERSION_CODE)
         val photos = fixtures()
         val saved = verifySaved(photos, upgraded = true)
         record("upgraded", saved)

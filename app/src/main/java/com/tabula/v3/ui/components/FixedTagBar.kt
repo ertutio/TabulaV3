@@ -101,7 +101,7 @@ fun FixedTagBar(
             // 第一行相册标签（索引 0, 1, 2... 到 midPoint-1）
             row1Albums.forEachIndexed { index, album ->
                 FixedTagChip(
-                    text = album.name,
+                    text = album.displayName,
                     onClick = { onAlbumClick(album) },
                     onPositioned = { coordinates ->
                         onTagPositionChanged?.invoke(index + 1, coordinates)
@@ -125,7 +125,7 @@ fun FixedTagBar(
                 row2Albums.forEachIndexed { index, album ->
                     val originalIndex = midPoint + index
                     FixedTagChip(
-                        text = album.name,
+                        text = album.displayName,
                         onClick = { onAlbumClick(album) },
                         onPositioned = { coordinates ->
                             onTagPositionChanged?.invoke(originalIndex + 1, coordinates)

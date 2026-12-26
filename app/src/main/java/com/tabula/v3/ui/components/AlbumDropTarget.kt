@@ -179,7 +179,7 @@ fun AlbumDropTarget(
                             val album = albums.getOrNull(albumIndex)
                             if (album != null) {
                                 DropTargetChip(
-                                    text = album.name,
+                                    text = album.displayName,
                                     isSelected = isSelected,
                                     backgroundColor = album.color,
                                     textColor = album.textColor,

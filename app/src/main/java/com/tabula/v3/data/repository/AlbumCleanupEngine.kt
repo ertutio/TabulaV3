@@ -1,17 +1,50 @@
 package com.tabula.v3.data.repository
 
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.util.Base64
 import com.tabula.v3.data.cache.ImageHashCache
 import com.tabula.v3.data.cache.toHashKey
 import com.tabula.v3.data.model.Album
 import com.tabula.v3.data.model.ImageFile
+import com.tabula.v3.data.model.mediaItemKeyFromUri
 import com.tabula.v3.data.preferences.AppPreferences
+import com.tabula.v3.data.preferences.CleanupAcknowledgementWriteException
+import com.tabula.v3.permission.MediaPermissionPolicy
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.security.MessageDigest
+
+// DATE_MODIFIED can move an existing photo into another month. Retain the original
+// order, but never let a different physical row or version inherit its position.
+internal fun ImageFile.sameCleanupMemberAs(other: ImageFile): Boolean {
+    val version = cleanupMemberVersion() ?: return false
+    return version == other.cleanupMemberVersion()
+}
+
+private fun ImageFile.cleanupMemberVersion(): String? {
+    val key = mediaItemKeyFromUri(uri) ?: return null
+    if (uri.scheme != "content" || key.volumeName != volumeName || key.id != id ||
+        key.volumeName.equals("internal", true) || ':' in key.volumeName || id <= 0 ||
+        size <= 0 || displayName.isBlank() || displayName == "unknown"
+    ) return null
+    // Unknown dateAdded/path values can only match other unknown values.
+    val path = relativePath.orEmpty()
+    return "${mediaIdentityKey()}|$dateAdded|$size|$width|$height|" +
+        "${path.length}:$path${displayName.length}:$displayName"
+}
+
+internal fun ImageFile.cleanupMemberProof(): String? {
+    val source = cleanupMemberVersion() ?: return null
+    return Base64.encodeToString(MessageDigest.getInstance("SHA-256").digest(source.toByteArray()), Base64.NO_WRAP)
+}
 
 /**
  * 图集清理批次
@@ -135,11 +168,11 @@ class AlbumCleanupEngine(
     private val similarGroupDetector = SimilarGroupDetector(context, hashCache)
     
     // 当前状态
+    private val sessionLock = Any()
     private var currentState: State = State.IDLE
     private var currentAlbumId: String? = null
+    private var targetGeneration = 0L
     
-    // 缓存的相似组（使用 Mutex 保护，避免并发问题）
-    private var cachedGroups: List<SimilarGroup>? = null
     private val cacheMutex = Mutex()
 
     /** 持久组身份与当前可操作行分离；已确认成员缺席不会改变原组 ID。 */
@@ -147,26 +180,46 @@ class AlbumCleanupEngine(
         val id: String,
         val images: List<ImageFile>,
         val memberKeys: List<String>,
-        val original: SimilarGroup?
+        val original: SimilarGroup?,
+        val held: Boolean = false
     )
-
-    private fun SimilarGroup.asCleanupGroup() =
-        CleanupGroup(id, images, images.map { it.mediaIdentityKey() }, this)
 
     /** 在软删除成功后调用；确认事实保留至该图集显式重置。 */
     fun recordUserRemovedImage(image: ImageFile) {
-        preferences.acknowledgeCleanupMember(image.mediaIdentityKey())
+        preferences.acknowledgeCleanupRows(listOf(image))
+    }
+
+    // A failed write can leave the in-memory set ahead of disk. Stop before
+    // using it to complete a group or discard a checkpoint, and let Deck retry.
+    private fun confirmRecycledRows(rows: List<ImageFile>) {
+        try {
+            preferences.acknowledgeCleanupRows(rows)
+        } catch (failure: CleanupAcknowledgementWriteException) {
+            throw RecycleBinPersistenceException(failure)
+        }
     }
     
     /**
      * 获取当前状态
      */
-    fun getState(): State = currentState
+    fun getState(): State = synchronized(sessionLock) { currentState }
     
     /**
      * 获取当前清理的图集ID
      */
-    fun getCurrentAlbumId(): String? = currentAlbumId
+    fun getCurrentAlbumId(): String? = synchronized(sessionLock) { currentAlbumId }
+
+    // Called with sessionLock held. Switching away fences a suspended analysis even if the
+    // user later returns to the same album or month before the original work completes.
+    private fun activateTarget(albumId: String, newAnalysis: Boolean = false): Long {
+        if (currentAlbumId != albumId || newAnalysis) {
+            targetGeneration++
+            currentAlbumId = albumId
+            currentState = if (newAnalysis) State.ANALYZING else State.IDLE
+            preferences.currentCleanupAlbumId = albumId
+        }
+        return targetGeneration
+    }
     
     /**
      * 分析图集
@@ -179,19 +232,27 @@ class AlbumCleanupEngine(
      */
     fun analyzeAlbum(
         album: Album,
-        images: List<ImageFile>
+        images: List<ImageFile>,
+        reset: Boolean = false,
+        canCommit: () -> Boolean = { true }
     ): Flow<Float> = flow {
-        currentState = State.ANALYZING
-        currentAlbumId = album.id
-        preferences.currentCleanupAlbumId = album.id
+        val generation = synchronized(sessionLock) { activateTarget(album.id, newAnalysis = true) }
         
         emit(0f)
         
         if (images.isEmpty()) {
             // 空图集，直接完成
             android.util.Log.d(TAG, "Album ${album.name} is empty, skipping analysis")
-            currentState = State.COMPLETED
-            preferences.saveAlbumAnalysisResult(album.id, 0, emptyList())
+            currentCoroutineContext().ensureActive()
+            synchronized(sessionLock) {
+                if (generation != targetGeneration) return@flow
+                if (!canCommit()) {
+                    currentState = State.IDLE
+                    return@flow
+                }
+                currentState = State.COMPLETED
+                preferences.saveCleanupDirectory(album.id, emptyMap(), emptyMap(), reset)
+            }
             emit(1f)
             return@flow
         }
@@ -209,7 +270,25 @@ class AlbumCleanupEngine(
         }
         emit(0.85f)
 
-        // 阶段3：收集孤立图片（不在任何相似组中的图片）
+        val allGroups = includeOrphans(similarGroups, images)
+        emit(0.9f)
+        val proofs = withContext(Dispatchers.Default) {
+            images.associate { it.mediaIdentityKey() to it.cleanupMemberProof().orEmpty() }
+        }
+        currentCoroutineContext().ensureActive()
+        synchronized(sessionLock) {
+            if (generation != targetGeneration) return@flow
+            if (!canCommit()) {
+                currentState = State.IDLE
+                return@flow
+            }
+            saveDirectory(album.id, allGroups, proofs, reset)
+            currentState = if (allGroups.isEmpty()) State.COMPLETED else State.READY
+        }
+        emit(1f)
+    }
+
+    private fun includeOrphans(similarGroups: List<SimilarGroup>, images: List<ImageFile>): List<SimilarGroup> {
         // 图集清理的核心理念：每张照片都要过一遍，相似的凑在一起显示。
         // C1/T03-HASHVOLUME：成员判定按完整媒体身份键——不同卷同数值 ID
         // 行不因纯 ID 匹配互相吞没。
@@ -227,32 +306,16 @@ class AlbumCleanupEngine(
         
         // 合并相似组和孤立组
         // 排序策略：相似组优先（按大小降序），孤立组按时间排序放后面
-        val allGroups = similarGroups + orphanGroups.sortedBy { it.startTime }
-        emit(0.9f)
-        
-        // 保存分析结果
-        val groupIds = allGroups.map { it.id }
-        preferences.saveAlbumAnalysisResult(album.id, allGroups.size, groupIds)
-        
-        // 保存每组照片数量和总照片数
-        val groupImageCounts = allGroups.associate { it.id to it.size }
-        preferences.saveGroupImageCounts(album.id, groupImageCounts)
-        val totalImages = allGroups.sumOf { it.size }
-        preferences.saveAlbumTotalImages(album.id, totalImages)
-        
+        return similarGroups + orphanGroups.sortedBy { it.startTime }
+    }
+
+    private fun saveDirectory(albumId: String, allGroups: List<SimilarGroup>, proofs: Map<String, String>, reset: Boolean = false) {
         // 【性能优化】持久化每个组的成员列表，避免重新检测相似组。
         // C1/T03-GROUPID：成员以完整媒体身份键（卷|ID）落盘，恢复按身份解析。
         val groupImageIds = allGroups.associate { group ->
             group.id to group.images.map { it.mediaIdentityKey() }
         }
-        preferences.saveGroupsImageIds(album.id, groupImageIds)
-        
-        cachedGroups = allGroups
-        
-        android.util.Log.d(TAG, "Analysis complete: ${similarGroups.size} similar groups + ${orphanGroups.size} orphan images = ${allGroups.size} total groups, $totalImages total images")
-        
-        currentState = if (allGroups.isEmpty()) State.COMPLETED else State.READY
-        emit(1f)
+        preferences.saveCleanupDirectory(albumId, groupImageIds, proofs, reset)
     }
     
     /**
@@ -311,20 +374,27 @@ class AlbumCleanupEngine(
      * @param allImages 图集内的所有图片
      * @param excludeGroupIds 需要排除的组ID（用于预加载时排除当前正在处理的组）
      * @param latestSnapshot 最新可访问全池；只用于恢复既有成员，不扩大回退检测范围
+     * @param canCommit 当前请求是否仍有权提交；在 IO 线程的会话锁内调用，不得阻塞。
      * @return 清理批次，如果没有更多组则返回 null
+     * @throws RecycleBinPersistenceException 回收站读取或专清确认写入失败，可重试。
      */
     suspend fun getNextBatch(
         albumId: String,
         allImages: List<ImageFile>,
         excludeGroupIds: List<String> = emptyList(),
-        latestSnapshot: List<ImageFile> = allImages
+        latestSnapshot: List<ImageFile> = allImages,
+        canCommit: () -> Boolean = { true }
     ): AlbumCleanupBatch? = withContext(Dispatchers.IO) {
-        // 切换图集时：更新 currentAlbumId 并清空过期的缓存
-        if (currentAlbumId != albumId) {
-            android.util.Log.d(TAG, "Album switched: $currentAlbumId -> $albumId, invalidating cached groups")
-            cachedGroups = null
-            currentAlbumId = albumId
-            preferences.currentCleanupAlbumId = albumId
+        val generation = synchronized(sessionLock) {
+            // A prefetch belongs to the active batch; it cannot switch cleanup targets.
+            if (excludeGroupIds.isNotEmpty() && currentAlbumId != albumId) return@withContext null
+            coroutineContext.ensureActive()
+            if (!canCommit()) return@withContext null
+            activateTarget(albumId)
+        }
+        fun current(): Boolean {
+            coroutineContext.ensureActive()
+            return generation == targetGeneration && canCommit()
         }
         
         // 回收记录证明用户已处理；权限快照缺席不证明。保留软删成员身份以恢复
@@ -332,43 +402,49 @@ class AlbumCleanupEngine(
         val recycledRows = RecycleBinManager.getInstance(context).loadRecycleBin()
         val recoveryRows = (recycledRows + latestSnapshot).associateBy { it.mediaIdentityKey() }.values.toList()
         // 每次从完整持久目录恢复，不能将 PARTIAL 子集作为后续 FULL 的缓存基准。
-        val groups = cacheMutex.withLock {
-            val restored = restoreGroupsFromPrefs(albumId, recoveryRows)
-            restored ?: (cachedGroups ?: similarGroupDetector.detectSimilarGroups(allImages)
-                .also { cachedGroups = it }).map { it.asCleanupGroup() }
-        }
+        val groups = resolveGroups(albumId, allImages, recoveryRows, ::current) ?: return@withContext null
         
         // 获取已永久处理的组ID（图集清理模式使用永久标记）
         // C1/T03-GROUPID：先迁移旧口径永久标记（唯一映射→新身份 ID，
         // 歧义/失配原样保留），再读取标记集合。
-        migrateLegacyProcessedGroupIds(albumId, groups.mapNotNull { it.original })
-        // 兼容已有回收记录；确认持久化后即使清空回收站也可恢复同一个原组。
-        preferences.acknowledgeCleanupMembers(recycledRows.map { it.mediaIdentityKey() }.toSet())
+        synchronized(sessionLock) {
+            if (!current()) return@withContext null
+            migrateLegacyProcessedGroupIds(albumId, groups.mapNotNull { it.original })
+            // 确认持久化后即使清空回收站也可恢复同一个原组。
+            if (!current()) return@withContext null
+            confirmRecycledRows(recycledRows)
+        }
         val acknowledgedKeys = preferences.getAlbumAcknowledgedCleanupMembers(albumId)
         val fullyRecycledGroupIds = groups.filter { group ->
-            group.memberKeys.isNotEmpty() && group.memberKeys.all { it in acknowledgedKeys }
+            !group.held && group.memberKeys.isNotEmpty() && group.memberKeys.all { it in acknowledgedKeys }
         }.map { it.id }
         if (fullyRecycledGroupIds.isNotEmpty()) {
-            preferences.markAlbumGroupsPermanentlyProcessed(albumId, fullyRecycledGroupIds)
+            synchronized(sessionLock) {
+                if (!current()) return@withContext null
+                preferences.markAlbumGroupsPermanentlyProcessed(albumId, fullyRecycledGroupIds)
+            }
         }
         val permanentlyProcessedIds = preferences.getAlbumPermanentlyProcessedGroups(albumId)
 
         // 过滤出未处理的组（同时排除指定的组ID）
         val allExcludeIds = permanentlyProcessedIds + excludeGroupIds.toSet()
-        val availableGroups = groups.filter { it.id !in allExcludeIds }
+        val availableGroups = groups.filter { !it.held && it.id !in allExcludeIds }
 
         if (availableGroups.isEmpty()) {
             // 空集合也可能由权限持有或预取排除造成；只按完整目录确认完成。
             val directoryIds = preferences.getAlbumGroupIds(albumId)
                 .ifEmpty { groups.map { it.id }.toSet() }
-            if (directoryIds.all { it in permanentlyProcessedIds }) {
-                currentState = State.COMPLETED
-                preferences.markAlbumCleanupCompleted(albumId)
+            if (groups.none { it.held } && directoryIds.isNotEmpty() && directoryIds.all { it in permanentlyProcessedIds }) {
+                synchronized(sessionLock) {
+                    if (!current()) return@withContext null
+                    currentState = State.COMPLETED
+                    preferences.markAlbumCleanupCompleted(albumId)
+                }
             }
             return@withContext null
         }
 
-        // C4/T07 P2：批次行按调用方传入的最新快照校验——cachedGroups 的行对象
+        // C4/T07 P2：批次行按调用方传入的最新快照校验——旧目录的行对象
         // 来自分析/恢复时刻，后续取批与重新预取会把外部删除的行、外部编辑的
         // 陈旧对象带进新批次。完整媒体身份口径：存活行替换为快照最新
         // ImageFile；整组当前不可操作的组**持有**（跳过交付、不标记完成）——
@@ -391,8 +467,6 @@ class AlbumCleanupEngine(
             // 不重分析——返回 null 表示"当前无可交付"，未处理意图保留
             return@withContext null
         }
-
-        currentState = State.CLEANING
 
         // 构建批次（小组合并逻辑）
         val batchImages = mutableListOf<ImageFile>()
@@ -423,6 +497,10 @@ class AlbumCleanupEngine(
             }
         }
         
+        synchronized(sessionLock) {
+            if (!current()) return@withContext null
+            currentState = State.CLEANING
+        }
         android.util.Log.d(TAG, "Created batch: ${batchImages.size} images, ${batchGroupIds.size} groups")
         
         AlbumCleanupBatch(
@@ -438,18 +516,7 @@ class AlbumCleanupEngine(
      * @param groupId 组ID
      */
     fun markGroupProcessed(groupId: String) {
-        // 图集清理模式使用永久标记
-        currentAlbumId?.let { albumId ->
-            preferences.markAlbumGroupPermanentlyProcessed(albumId, groupId)
-            android.util.Log.d(TAG, "Permanently marked group $groupId as processed for album $albumId")
-            
-            // 检查是否所有组都已处理
-            if (preferences.getAlbumRemainingGroups(albumId) == 0) {
-                currentState = State.COMPLETED
-                preferences.markAlbumCleanupCompleted(albumId)
-                android.util.Log.d(TAG, "Album $albumId cleanup completed")
-            }
-        }
+        markGroupsProcessed(listOf(groupId))
     }
     
     /**
@@ -458,14 +525,16 @@ class AlbumCleanupEngine(
      * @param groupIds 组ID列表
      */
     fun markGroupsProcessed(groupIds: List<String>) {
-        // 使用批量永久标记提高效率
-        currentAlbumId?.let { albumId ->
+        getCurrentAlbumId()?.let { markGroupsProcessed(it, groupIds) }
+    }
+
+    fun markGroupsProcessed(albumId: String, groupIds: List<String>) {
+        if (groupIds.isEmpty()) return
+        synchronized(sessionLock) {
             preferences.markAlbumGroupsPermanentlyProcessed(albumId, groupIds)
             android.util.Log.d(TAG, "Permanently marked ${groupIds.size} groups as processed for album $albumId")
-            
-            // 检查是否所有组都已处理
-            if (preferences.getAlbumRemainingGroups(albumId) == 0) {
-                currentState = State.COMPLETED
+            if (preferences.isAlbumCleanupCompleted(albumId)) {
+                if (currentAlbumId == albumId) currentState = State.COMPLETED
                 preferences.markAlbumCleanupCompleted(albumId)
                 android.util.Log.d(TAG, "Album $albumId cleanup completed")
             }
@@ -474,15 +543,14 @@ class AlbumCleanupEngine(
     
     /**
      * 退出图集清理模式
-     * 
-     * 注意：不再清空 cachedGroups，因为有持久化数据可以恢复
      */
     fun exitCleanupMode() {
-        currentState = State.IDLE
-        currentAlbumId = null
-        // 【性能优化】不清空 cachedGroups，下次可以从持久化数据恢复
-        // cachedGroups = null
-        preferences.currentCleanupAlbumId = null
+        synchronized(sessionLock) {
+            targetGeneration++
+            currentState = State.IDLE
+            currentAlbumId = null
+            preferences.currentCleanupAlbumId = null
+        }
     }
     
     /**
@@ -601,38 +669,126 @@ class AlbumCleanupEngine(
         }
     }
 
-    private fun restoreGroupsFromPrefs(albumId: String, allImages: List<ImageFile>): List<CleanupGroup>? {
-        // 检查是否有持久化数据
-        if (!preferences.hasPersistedGroupData(albumId)) {
-            return null
+    private suspend fun resolveGroups(
+        albumId: String,
+        targetRows: List<ImageFile>,
+        recoveryRows: List<ImageFile>,
+        // Includes the session generation and, for resume, the original checkpoint.
+        // Only invoke while holding sessionLock.
+        current: () -> Boolean
+    ): List<CleanupGroup>? = cacheMutex.withLock {
+        val known = preferences.cleanupMemberProofs(albumId)
+        // Avoid hashing an entire gallery under the owner lock for a small target.
+        val proofs = recoveryRows.asSequence().filter { it.mediaIdentityKey() in known }
+            .associate { it.mediaIdentityKey() to it.cleanupMemberProof() }
+        currentCoroutineContext().ensureActive()
+        val directory = synchronized(sessionLock) {
+            if (!current()) return@withLock null
+            val existing = preferences.getAlbumGroupIds(albumId)
+            val restored = restoreGroupsFromPrefs(albumId, recoveryRows, known, proofs, current)
+            if (!current()) return@withLock null
+            if (restored != null) {
+                // An absent member list invalidates the directory, not the user's progress.
+                val held = if (restored.isEmpty()) existing else
+                    restored.filter { it.held }.mapTo(mutableSetOf()) { it.id }
+                preferences.setHeldCleanupGroups(albumId, held)
+                return@withLock restored.takeIf { it.isNotEmpty() }
+            }
+            if (targetRows.isEmpty() || !canRedetect(albumId, existing, targetRows, recoveryRows)) {
+                if (!current()) return@withLock null
+                preferences.setHeldCleanupGroups(albumId, existing)
+                return@withLock null
+            }
+            existing
         }
+        val groups = includeOrphans(similarGroupDetector.detectSimilarGroups(targetRows), targetRows)
+        val versions = targetRows.associate { it.mediaIdentityKey() to (it.cleanupMemberProof() ?: return@withLock null) }
+        currentCoroutineContext().ensureActive()
+        synchronized(sessionLock) {
+            if (!current() || preferences.getAlbumGroupIds(albumId) != directory ||
+                !canRedetect(albumId, directory, targetRows, recoveryRows)
+            ) return@withLock null
+            // Without a durable modern catalog, completion of a re-detected group would
+            // be counted against the old aliases and disappear on the next load.
+            if (!current()) return@withLock null
+            saveDirectory(albumId, groups, versions)
+            preferences.setHeldCleanupGroups(albumId, emptySet())
+        }
+        groups.map { group -> CleanupGroup(group.id, group.images, group.images.map { it.mediaIdentityKey() }, null) }
+    }
 
+    private fun partialAccess(): Boolean = MediaPermissionPolicy.mediaAccessLevel(Build.VERSION.SDK_INT) {
+        context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
+    } == MediaPermissionPolicy.MediaAccessLevel.PARTIAL
+
+    // Only called for an uninitialized target or an all-legacy catalog with a visible
+    // cross-volume collision. Never guess which volume owns an actionable checkpoint.
+    private fun canRedetect(
+        albumId: String, directory: Set<String>, targetRows: List<ImageFile>, recoveryRows: List<ImageFile>
+    ): Boolean {
+        if (partialAccess() || preferences.cleanupMemberProofs(albumId).isNotEmpty() ||
+            preferences.getAlbumPermanentlyProcessedGroups(albumId).isNotEmpty() ||
+            preferences.getAlbumAcknowledgedCleanupMembers(albumId).isNotEmpty()
+        ) return false
+        val saved = getCheckpoint(albumId)?.first
+        if (directory.isEmpty()) return saved == null && preferences.getAlbumTotalGroups(albumId) < 0
+        // Historic collisions can repeat one ambiguous alias in a checkpoint, an
+        // invalid position which has no unique group to resume. Never reuse its index.
+        if (saved != null && (saved.size <= 1 || saved.toSet() != directory || directory.size != 1)) return false
+        val byId = recoveryRows.groupBy { it.id }
+        val targets = targetRows.associateBy { it.mediaIdentityKey() }
+        return directory.all { alias ->
+            preferences.getGroupImageIds(albumId, alias).orEmpty().all { bare ->
+                val candidates = byId[bare.toLongOrNull()] ?: return false
+                candidates.all { targets[it.mediaIdentityKey()] == it }
+            }
+        }
+    }
+
+    private fun restoreGroupsFromPrefs(
+        albumId: String, allImages: List<ImageFile>,
+        known: Map<String, String>, proofs: Map<String, String?>, current: () -> Boolean
+    ): List<CleanupGroup>? {
         val groupIds = preferences.getAlbumGroupIds(albumId)
-        if (groupIds.isEmpty()) {
-            return emptyList()
+        val total = preferences.getAlbumTotalGroups(albumId)
+        if (groupIds.isEmpty() && total < 0) return null
+        if (groupIds.size != total || groupIds.isEmpty()) return emptyList()
+        val members = groupIds.associateWith { groupId ->
+            val keys = preferences.getGroupImageIds(albumId, groupId)
+            val count = preferences.getGroupImageCount(albumId, groupId)
+            if (keys.isNullOrEmpty() || count > 0 && keys.size != count) return emptyList()
+            keys
         }
 
-        // C1/T03-GROUPID：恢复按完整媒体身份解析——新格式成员键精确匹配；
-        // 旧格式裸数字 ID 在当前库中唯一时按该行解析（读时迁移），命中多行
-        // （跨卷同数值 ID）时不得猜选另一卷，返回 null 触发重新检测（重算边界）。
+        // Verify modern member keys exactly. Legacy timestamps cannot disambiguate
+        // volumes, even if a later restricted snapshot exposes just one candidate.
         val imageMap = allImages.associateBy { it.mediaIdentityKey() }
         val imagesById = allImages.groupBy { it.id }
+        val legacyGroups = groupIds.filter(::isLegacyGroupId)
+        val collisions = legacyGroups.filterTo(mutableSetOf()) { groupId ->
+            members.getValue(groupId).any { key ->
+                key.toLongOrNull()?.let { imagesById[it].orEmpty().size > 1 } == true
+            }
+        }
+        if (!current()) return null
+        val ambiguous = preferences.rememberAmbiguousCleanupGroups(albumId, collisions)
+        val restricted = legacyGroups.isNotEmpty() && partialAccess()
+        // Retain full re-detection for genuinely ambiguous old layouts. Its results
+        // have no legacy aliases and cannot inherit an old index or permanent marker.
+        if (collisions.isNotEmpty() && legacyGroups.size == groupIds.size) return null
 
         val restoredGroups = mutableListOf<CleanupGroup>()
+        val upgrades = mutableMapOf<String, List<String>>()
+        val newProofs = mutableMapOf<String, String>()
 
         for (groupId in groupIds) {
-            val memberKeys = preferences.getGroupImageIds(albumId, groupId)
-            if (memberKeys.isNullOrEmpty()) {
-                // 如果有任何组的数据丢失，返回 null 触发重新检测
-                android.util.Log.w(TAG, "Missing image IDs for group $groupId, will re-detect")
-                return null
-            }
+            val memberKeys = members.getValue(groupId)
 
             // 成员目录是完整组，快照只是本次可见行。缺席时持有整组，不能
             // 将子集重建成另一个组 ID，也不能丢掉目录后触发局部重新检测。
             val groupImages = mutableListOf<ImageFile>()
             val resolvedKeys = mutableListOf<String>()
-            var hasMissingMember = false
+            val legacy = isLegacyGroupId(groupId)
             for (key in memberKeys) {
                 val exact = imageMap[key]
                 if (exact != null) {
@@ -641,32 +797,18 @@ class AlbumCleanupEngine(
                     continue
                 }
                 if (key.toLongOrNull() == null) {
-                    hasMissingMember = true
                     resolvedKeys.add(key)
                     continue
                 }
                 // 旧格式裸 ID：唯一才解析；跨卷歧义不得猜测。
-                val candidates = imagesById[key.toLongOrNull()]
-                when {
-                    candidates == null -> {
-                        hasMissingMember = true
-                        resolvedKeys.add(key)
-                    }
-                    candidates.size == 1 -> {
-                        groupImages.add(candidates.single())
-                        resolvedKeys.add(candidates.single().mediaIdentityKey())
-                    }
-                    else -> {
-                        android.util.Log.w(
-                            TAG,
-                            "Ambiguous legacy member $key matches ${candidates.size} rows across volumes; re-detect"
-                        )
-                        return null
-                    }
-                }
+                val unique = imagesById[key.toLongOrNull()]?.singleOrNull()
+                if (unique != null) groupImages.add(unique)
+                resolvedKeys.add(unique?.mediaIdentityKey() ?: key)
             }
 
-            val original = if (!hasMissingMember && groupImages.isNotEmpty()) {
+            val complete = groupImages.size == memberKeys.size
+            val bare = memberKeys.any { it.toLongOrNull() != null }
+            val original = if (complete && legacy) {
                 SimilarGroup(
                     // 保留持久成员顺序：外部编辑不应移动旧断点指向的身份。
                     images = groupImages,
@@ -674,21 +816,44 @@ class AlbumCleanupEngine(
                     endTime = groupImages.maxOf { it.dateModified }
                 )
             } else null
-            // 已是新组 ID、成员值仍是旧裸 ID 时，也只在全员唯一解析后升级。
-            // 成功删除回调随后才能按完整卷身份确认，不能把裸 ID 当作确认键。
-            if (original != null && !isLegacyGroupId(groupId) && memberKeys != resolvedKeys) {
-                preferences.saveGroupsImageIds(albumId, mapOf(groupId to resolvedKeys))
+            // A unique numeric ID in a restricted snapshot does not prove its volume.
+            // Modern groups bind the full member set. A raw legacy alias only supports
+            // the original primary-volume layout and the original first ID and time.
+            var held = when {
+                legacy -> original == null || groupId in ambiguous ||
+                    groupId != "${original.startTime}_${original.images.first().id}" ||
+                    (bare && (restricted || groupImages.any { it.volumeName != "external_primary" }))
+                bare -> !complete || similarGroupId(groupImages) != groupId
+                else -> false
+            }
+            val additions = mutableMapOf<String, String>()
+            for (row in groupImages) {
+                val key = row.mediaIdentityKey()
+                if (key in known) {
+                    if (proofs[key] != known[key]) held = true
+                } else {
+                    val proof = row.cleanupMemberProof()
+                    if (proof == null) held = true else additions[key] = proof
+                }
+            }
+            if (!held) {
+                newProofs.putAll(additions)
+                if (bare && !legacy) upgrades[groupId] = resolvedKeys
             }
             restoredGroups.add(
                 CleanupGroup(
-                    id = if (isLegacyGroupId(groupId) && original != null) original.id else groupId,
+                    id = if (!held && original != null) original.id else groupId,
                     images = groupImages,
                     memberKeys = resolvedKeys,
-                    original = original
+                    original = original.takeUnless { held },
+                    held = held
                 )
             )
         }
 
+        if (!current()) return null
+        preferences.addCleanupMemberProofs(albumId, newProofs)
+        if (upgrades.isNotEmpty()) preferences.saveGroupsImageIds(albumId, upgrades)
         // 有效目录但没有完整可见组是持有，不是“没有持久数据”。
         // 按组大小降序排列（与原始检测结果一致）
         return restoredGroups.sortedByDescending { it.memberKeys.size }
@@ -703,7 +868,11 @@ class AlbumCleanupEngine(
      * @param currentIndex 当前在批次中的索引位置
      */
     fun saveCheckpoint(groupIds: List<String>, currentIndex: Int) {
-        currentAlbumId?.let { albumId ->
+        getCurrentAlbumId()?.let { saveCheckpoint(it, groupIds, currentIndex) }
+    }
+
+    fun saveCheckpoint(albumId: String, groupIds: List<String>, currentIndex: Int) {
+        synchronized(sessionLock) {
             preferences.saveAlbumCleanupCheckpoint(albumId, groupIds, currentIndex)
             android.util.Log.d(TAG, "Saved checkpoint for album $albumId: index=$currentIndex, groups=${groupIds.size}")
         }
@@ -725,8 +894,10 @@ class AlbumCleanupEngine(
      * @param albumId 图集ID
      */
     fun clearCheckpoint(albumId: String) {
-        preferences.clearAlbumCleanupCheckpoint(albumId)
-        android.util.Log.d(TAG, "Cleared checkpoint for album $albumId")
+        synchronized(sessionLock) {
+            preferences.clearAlbumCleanupCheckpoint(albumId)
+            android.util.Log.d(TAG, "Cleared checkpoint for album $albumId")
+        }
     }
     
     /**
@@ -737,31 +908,56 @@ class AlbumCleanupEngine(
      * @param albumId 图集ID
      * @param allImages 图集内的所有图片
      * @param latestSnapshot 最新可访问全池；跨月编辑不改变持久成员身份
+     * @param canCommit 当前请求是否仍有权提交；在 IO 线程的会话锁内调用，不得阻塞。
      * @return 恢复的批次和起始索引，如果无法恢复返回 null
+     * @throws RecycleBinPersistenceException 回收站读取或专清确认写入失败，可重试。
      */
     suspend fun getCheckpointBatch(
         albumId: String,
         allImages: List<ImageFile>,
-        latestSnapshot: List<ImageFile> = allImages
+        latestSnapshot: List<ImageFile> = allImages,
+        canCommit: () -> Boolean = { true }
     ): Pair<AlbumCleanupBatch, Int>? = withContext(Dispatchers.IO) {
-        val checkpoint = getCheckpoint(albumId) ?: return@withContext null
+        val (generation, checkpoint, savedAt) = synchronized(sessionLock) {
+            coroutineContext.ensureActive()
+            if (!canCommit()) return@withContext null
+            Triple(
+                targetGeneration,
+                getCheckpoint(albumId) ?: return@withContext null,
+                preferences.getAlbumCleanupCheckpointSavedAt(albumId)
+            )
+        }
         val (savedGroupIds, savedIndex) = checkpoint
+        fun checkpointIsCurrent(expected: Pair<List<String>, Int>?): Boolean {
+            coroutineContext.ensureActive()
+            // Reading an expired checkpoint also clears it. Test ownership first.
+            return generation == targetGeneration && canCommit() &&
+                preferences.getAlbumCleanupCheckpointSavedAt(albumId) == savedAt && getCheckpoint(albumId) == expected
+        }
         
         val recycledRows = RecycleBinManager.getInstance(context).loadRecycleBin()
         val recoveryRows = (recycledRows + latestSnapshot).associateBy { it.mediaIdentityKey() }.values.toList()
-        val groups = cacheMutex.withLock {
-            restoreGroupsFromPrefs(albumId, recoveryRows)
-                ?: (cachedGroups ?: similarGroupDetector.detectSimilarGroups(allImages)
-                    .also { cachedGroups = it }).map { it.asCleanupGroup() }
-        }
+        val groups = resolveGroups(albumId, allImages, recoveryRows) {
+            checkpointIsCurrent(checkpoint)
+        } ?: return@withContext null
         
         if (groups.isEmpty()) return@withContext null
 
         // C1/T03-GROUPID：与 getNextBatch 同口径——先迁移旧口径持久化身份
         // （唯一映射→新身份 ID，歧义原样保留），升级窗口内断点记录的旧 ID
         // 才不会漏掉已迁移的标记与组目录。
-        migrateLegacyProcessedGroupIds(albumId, groups.mapNotNull { it.original })
-        preferences.acknowledgeCleanupMembers(recycledRows.map { it.mediaIdentityKey() }.toSet())
+        val migratedCheckpoint = synchronized(sessionLock) {
+            if (!checkpointIsCurrent(checkpoint)) return@withContext null
+            migrateLegacyProcessedGroupIds(albumId, groups.mapNotNull { it.original })
+            coroutineContext.ensureActive()
+            if (!canCommit()) return@withContext null
+            confirmRecycledRows(recycledRows)
+            getCheckpoint(albumId)
+        }
+
+        fun clearRestoredCheckpoint() = synchronized(sessionLock) {
+            if (checkpointIsCurrent(migratedCheckpoint)) clearCheckpoint(albumId)
+        }
         val acknowledgedKeys = preferences.getAlbumAcknowledgedCleanupMembers(albumId)
         val checkpointSnapshotByKey = latestSnapshot.associateBy { it.mediaIdentityKey() }
         // 获取已永久处理的组ID
@@ -780,7 +976,7 @@ class AlbumCleanupEngine(
         }
         if (hasAmbiguousSavedId) {
             android.util.Log.w(TAG, "Ambiguous legacy checkpoint ids for $albumId; abandoning resume for safe re-detection")
-            clearCheckpoint(albumId)
+            clearRestoredCheckpoint()
             return@withContext null
         }
         val groupMap = groups.associateBy { it.id } +
@@ -791,6 +987,7 @@ class AlbumCleanupEngine(
 
         for (groupId in savedGroupIds) {
             val group = groupMap[groupId]
+            if (group?.held == true) return@withContext null
             val effectiveId = group?.id ?: groupId
             if (group != null && effectiveId !in permanentlyProcessedIds) {
                 if (group.memberKeys.any { it !in checkpointSnapshotByKey && it !in acknowledgedKeys }) {
@@ -800,7 +997,7 @@ class AlbumCleanupEngine(
                 if (group.memberKeys.any { it in acknowledgedKeys }) {
                     // 明确删除已缩短可操作成员，旧索引无法判断保存与删除先后。
                     // 安全从该原组剩余行重开，不能盲目平移而漏掉尚未浏览的成员。
-                    clearCheckpoint(albumId)
+                    clearRestoredCheckpoint()
                     return@withContext null
                 }
                 batchBoundaries.add(batchImages.size)
@@ -811,7 +1008,7 @@ class AlbumCleanupEngine(
 
         // 检查保存的组是否仍有未处理项（如果全部已处理，说明断点无效）
         if (batchImages.isEmpty()) {
-            clearCheckpoint(albumId)
+            clearRestoredCheckpoint()
             return@withContext null
         }
 
@@ -827,21 +1024,20 @@ class AlbumCleanupEngine(
                 "Checkpoint batch composition changed for $albumId " +
                     "(${savedGroupIds.size} -> ${batchGroupIds.size} groups); abandoning stale index"
             )
-            clearCheckpoint(albumId)
+            clearRestoredCheckpoint()
             return@withContext null
         }
         // 成员集不变但断点保存后分析重跑过（重进入口必先 analyzeAlbum，
         // analyzed_ 晚于断点保存时刻）时，组内按 DATE_MODIFIED 的排序可能
         // 已移动——位置同样不可确认：放弃并安全重开。正常续接（保存后未
         // 重分析）不受影响。
-        val checkpointSavedAt = preferences.getAlbumCleanupCheckpointSavedAt(albumId)
         val analyzedAt = preferences.getAlbumAnalyzedAt(albumId)
-        if (savedIndex > 0 && checkpointSavedAt > 0L && analyzedAt > checkpointSavedAt) {
+        if (savedIndex > 0 && savedAt > 0L && analyzedAt > savedAt) {
             android.util.Log.w(
                 TAG,
                 "Album re-analyzed after checkpoint save for $albumId; abandoning stale index"
             )
-            clearCheckpoint(albumId)
+            clearRestoredCheckpoint()
             return@withContext null
         }
 
@@ -858,8 +1054,11 @@ class AlbumCleanupEngine(
         // 确保索引在有效范围内
         val validIndex = savedIndex.coerceIn(0, syncedBatchImages.size - 1)
 
-        currentState = State.CLEANING
-        currentAlbumId = albumId
+        synchronized(sessionLock) {
+            if (!checkpointIsCurrent(migratedCheckpoint)) return@withContext null
+            activateTarget(albumId)
+            currentState = State.CLEANING
+        }
 
         android.util.Log.d(TAG, "Restored checkpoint batch: ${syncedBatchImages.size} images, starting at index $validIndex")
 
@@ -878,10 +1077,12 @@ class AlbumCleanupEngine(
      * @param albumId 图集ID
      */
     fun resetAlbumState(albumId: String) {
-        preferences.resetAlbumCleanupState(albumId)
-        if (currentAlbumId == albumId) {
-            cachedGroups = null
-            currentState = State.IDLE
+        synchronized(sessionLock) {
+            preferences.resetAlbumCleanupState(albumId)
+            if (currentAlbumId == albumId) {
+                targetGeneration++
+                currentState = State.IDLE
+            }
         }
     }
     
@@ -896,9 +1097,10 @@ class AlbumCleanupEngine(
         val processedGroups = preferences.getAlbumProcessedGroups(album.id)
         val isCompleted = preferences.isAlbumCleanupCompleted(album.id)
         
+        val activeState = synchronized(sessionLock) { currentState.takeIf { currentAlbumId == album.id } }
         val state = when {
             isCompleted -> State.COMPLETED
-            currentAlbumId == album.id -> currentState
+            activeState != null -> activeState
             totalGroups < 0 -> State.IDLE  // 未分析
             totalGroups == 0 -> State.COMPLETED  // 无相似组
             else -> State.READY
