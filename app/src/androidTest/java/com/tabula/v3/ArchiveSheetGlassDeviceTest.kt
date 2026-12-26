@@ -88,7 +88,12 @@ class ArchiveSheetGlassDeviceTest {
                 }
             }
         }
-        rule.onNodeWithTag("archive_sheet_expand").performClick()
+        val expand = rule.onNodeWithTag("archive_sheet_expand")
+        if (Build.VERSION.SDK_INT >= 35) {
+            expand.assertIsDisplayed().performClick()
+        } else {
+            expand.assertDoesNotExist()
+        }
         rule.waitForIdle()
         rule.onNodeWithTag("archive_album_list").performSemanticsAction(SemanticsActions.ScrollToIndex) { it(1) }
         for (album in recent) {
