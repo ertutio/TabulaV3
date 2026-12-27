@@ -109,7 +109,6 @@ class PreloadingManager(
         }
     }
 
-    // cardSize 为兼容调用方保留；沿用固定 720px 上限，身份键记录实际解码尺寸。
     private fun loadSize(image: ImageFile): Size = cardLoadSize(image)
 
     private fun requestIdentity(image: ImageFile): String = "${cardMemoryCacheKey(image)}|${loadSize(image)}|hardware=false"
@@ -123,6 +122,8 @@ class PreloadingManager(
             val request = ImageRequest.Builder(context)
                 .data(image.uri)
                 .size(loadSize(image))
+                .scale(coil.size.Scale.FIT)
+                .precision(coil.size.Precision.INEXACT)
                 .memoryCacheKey(cardMemoryCacheKey(image))
                 .diskCacheKey(cardMemoryCacheKey(image))
                 .memoryCachePolicy(coil.request.CachePolicy.ENABLED)
@@ -283,14 +284,19 @@ class PreloadingManager(
 fun cardMemoryCacheKey(image: ImageFile): String = "card_${image.uri}_${image.dateModified}"
 
 /**
- * T06b：卡片显示/预加载共用解码规格（固定 720px 上限，按纵横比适配）。
- * "card_" 键下的条目统一由此规格生产——cardMemoryCacheKey 为显式键，命中不校验
- * 尺寸，不同站点往同一键写不同规格位图会互相挤占/错配。
+ * ImageCard and prefetch share a cache key. Both must request the same crop detail.
+ * Keep the ordinary 720 px preview. A very long screenshot needs enough pixels
+ * across its short edge for the visible crop, with a bound on the long edge.
+ * FIT bounds the decode even if provider dimensions are stale. Crop is applied
+ * by the painter, never by changing the cached image.
  */
-internal fun cardLoadSize(image: ImageFile): Size = if (!image.hasDimensionInfo) {
-    Size(540, 720)
-} else if (image.aspectRatio < 1f) {
-    Size((720 * image.aspectRatio).toInt().coerceAtLeast(270), 720)
-} else {
-    Size(720, (720 / image.aspectRatio).toInt().coerceAtLeast(270))
+internal fun cardLoadSize(image: ImageFile): Size {
+    if (!image.hasDimensionInfo) return Size(720, 720)
+    val ratio = image.aspectRatio
+    return when {
+        ratio < 270f / 720f -> Size(270, 4096)
+        ratio > 720f / 270f -> Size(4096, 270)
+        ratio < 1f -> Size(kotlin.math.ceil(720 * ratio).toInt(), 720)
+        else -> Size(720, kotlin.math.ceil(720 / ratio).toInt())
+    }
 }

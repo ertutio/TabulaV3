@@ -116,6 +116,12 @@ import com.tabula.v3.data.preferences.TagSelectionMode
 import com.tabula.v3.data.preferences.ThemeMode
 import com.tabula.v3.data.preferences.TopBarDisplayMode
 import com.tabula.v3.ui.components.GlassBottomSheet
+import com.tabula.v3.ui.components.RegularTool
+import com.tabula.v3.ui.components.regularAccent
+import com.tabula.v3.ui.components.regularEnabled
+import com.tabula.v3.ui.components.regularRow
+import com.tabula.v3.ui.components.regularPanel
+import androidx.compose.foundation.border
 import com.tabula.v3.ui.components.GlassDivider
 import com.tabula.v3.ui.components.LocalLiquidGlassEnabled
 import com.tabula.v3.ui.components.SettingsPageLayout
@@ -136,6 +142,8 @@ fun SettingsScreen(
     trashCount: Int,
     albumCount: Int = 0,
     onThemeChange: (ThemeMode) -> Unit,
+    liquidGlassLabEnabled: Boolean = false,
+    onLiquidGlassLabEnabledChange: (Boolean) -> Unit = {},
     onBatchSizeChange: (Int) -> Unit,
     onTopBarModeChange: (TopBarDisplayMode) -> Unit,
     showHdrBadges: Boolean,
@@ -174,6 +182,7 @@ fun SettingsScreen(
     relayPendingCount: Int = 0,  // 待核对记录数
     scrollState: ScrollState? = null,  // 保持导航返回时的位置
     onBackupRestored: () -> Unit = {},
+    historyRevision: Int = 0,
     onHistoryRestore: (List<com.tabula.v3.data.model.ImageFile>) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -207,7 +216,10 @@ fun SettingsScreen(
                     .padding(horizontal = 16.dp, vertical = 12.dp)
             ) {
                 // 返回按钮
-                IconButton(
+                if (regularEnabled()) {
+                    RegularTool(Icons.AutoMirrored.Outlined.ArrowBack, "返回", textColor, true,
+                        Modifier.align(Alignment.CenterStart).regularPanel(null, 18.dp), onNavigateBack)
+                } else IconButton(
                     onClick = onNavigateBack,
                     modifier = Modifier.align(Alignment.CenterStart)
                 ) {
@@ -259,7 +271,7 @@ fun SettingsScreen(
                             ThemeMode.SYSTEM -> "跟随系统"
                             ThemeMode.LIGHT -> "浅色"
                             ThemeMode.DARK -> "深色"
-                            ThemeMode.LIQUID_GLASS -> "跟随系统" // 已移至实验室，显示降级后的值
+                            ThemeMode.LIQUID_GLASS -> "跟随系统" // 独立于明暗主题，显示降级后的值
                         },
                         textColor = textColor,
                         secondaryTextColor = secondaryTextColor,
@@ -271,6 +283,15 @@ fun SettingsScreen(
                     
                     Divider(isDarkTheme)
                     
+                    if (Build.VERSION.SDK_INT >= 35) {
+                        InterfaceStyleChoice(
+                            glass = liquidGlassLabEnabled,
+                            ink = textColor,
+                            onChoice = onLiquidGlassLabEnabledChange
+                        )
+                        Divider(isDarkTheme)
+                    }
+
                     SettingsItem(
                         icon = Icons.Outlined.TextFormat,
                         iconTint = Color(0xFFFF9F0A), // Orange
@@ -293,7 +314,7 @@ fun SettingsScreen(
 
             SectionHeader("整理", textColor)
             var historyOpen by remember { mutableStateOf(false) }
-            if (historyOpen) OrganizerHistoryDialog({ historyOpen = false }, onHistoryRestore)
+            if (historyOpen) OrganizerHistoryDialog({ historyOpen = false }, onHistoryRestore, historyRevision)
             SettingsItem(Icons.Outlined.CleaningServices, Color(0xFF00897B), "整理历史",
                 "撤销与回收站检查", textColor, secondaryTextColor) { historyOpen = true }
             OrganizerBackupSection(onBackupRestored)
@@ -618,7 +639,7 @@ fun SettingsScreen(
                     onThemeChange(mode)
                     showThemeSheet = false
                 }
-                // 液态玻璃已移至实验室
+                // 液态玻璃独立于明暗主题
             }
         }
 
@@ -1133,8 +1154,6 @@ private fun CardStyleOptionItem(
 fun LabScreen(
     fluidCloudEnabled: Boolean,
     onFluidCloudEnabledChange: (Boolean) -> Unit,
-    liquidGlassLabEnabled: Boolean = false,
-    onLiquidGlassLabEnabledChange: (Boolean) -> Unit = {},
     // 标签收纳设置
     tagSelectionMode: TagSelectionMode = TagSelectionMode.SWIPE_AUTO,
     tagSwitchSpeed: Float = 1.0f,
@@ -1151,8 +1170,6 @@ fun LabScreen(
     // 小组件引导对话框状态
     var showWidgetGuideSheet by remember { mutableStateOf(false) }
     
-    // 检测是否为 Android 15+ (API 35+)
-    val isAndroid15OrAbove = Build.VERSION.SDK_INT >= 35
     
     val (backgroundColor, cardColor, textColor, secondaryTextColor) = settingsColors()
     val scrollState = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) }
@@ -1172,43 +1189,6 @@ fun LabScreen(
         )
 
         Spacer(modifier = Modifier.height(16.dp))
-
-        // ========== 液态玻璃主题 (Android 15+) ==========
-        SectionHeader("液态玻璃", textColor)
-        SettingsGroup(cardColor) {
-            SettingsSwitchItem(
-                icon = Icons.Outlined.DarkMode,
-                iconTint = Color(0xFF667EEA), // 靛蓝紫
-                title = "液态玻璃主题",
-                textColor = textColor,
-                checked = isAndroid15OrAbove && liquidGlassLabEnabled,
-                onCheckedChange = { enabled ->
-                    HapticFeedback.lightTap(context)
-                    onLiquidGlassLabEnabledChange(enabled)
-                },
-                enabled = isAndroid15OrAbove
-            )
-
-            // 液态玻璃说明
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .padding(bottom = 12.dp)
-            ) {
-                Text(
-                    text = if (isAndroid15OrAbove) {
-                        "实验性效果，默认关闭，可随时切换。"
-                    } else {
-                        "液态玻璃需要 Android 15 或更高版本，当前使用普通样式。"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = secondaryTextColor.settingsDescriptionColor()
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(28.dp))
 
         SectionHeader("模拟流体云", textColor)
         SettingsGroup(cardColor) {
@@ -1933,7 +1913,10 @@ private fun Color.settingsDescriptionColor(): Color =
 private fun SettingsSubpageHeader(title: String, textColor: Color, onNavigateBack: () -> Unit) {
     val context = LocalContext.current
     Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
-        IconButton(
+        if (regularEnabled()) {
+            RegularTool(Icons.AutoMirrored.Outlined.ArrowBack, "返回", textColor, true,
+                Modifier.align(Alignment.CenterStart).regularPanel(null, 18.dp), { HapticFeedback.lightTap(context); onNavigateBack() })
+        } else IconButton(
             onClick = {
                 HapticFeedback.lightTap(context)
                 onNavigateBack()
@@ -1951,7 +1934,9 @@ private fun SettingsSubpageHeader(title: String, textColor: Color, onNavigateBac
             text = title,
             style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold, fontSize = 20.sp),
             color = textColor,
-            modifier = Modifier.align(Alignment.Center)
+            modifier = Modifier.align(Alignment.Center).then(
+                if (regularEnabled()) Modifier.padding(horizontal = 52.dp) else Modifier
+            )
         )
     }
 }
@@ -1980,35 +1965,20 @@ fun SettingsGroup(
     backgroundColor: Color,
     content: @Composable () -> Unit
 ) {
-    val isLiquidGlass = LocalLiquidGlassEnabled.current
-    
-    if (isLiquidGlass) {
-        // 液态玻璃模式下使用 Backdrop 液态玻璃效果
-        com.tabula.v3.ui.components.BackdropLiquidGlassSettings(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp)
-        ) {
-            Column {
-                content()
-            }
-        }
-    } else {
-        // 普通模式
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .background(backgroundColor)
-        ) {
-            content()
-        }
+    // Text groups sit on a stable reading surface. Reserve glass for overlays.
+    val surface = if (LocalLiquidGlassEnabled.current) MaterialTheme.colorScheme.surface else backgroundColor
+    Column(
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(surface)
+            .then(if (regularEnabled()) Modifier.border(1.dp, regularAccent().copy(.14f), RoundedCornerShape(16.dp)) else Modifier)
+    ) {
+        content()
     }
 }
 
 @Composable
 private fun SettingsRowIcon(icon: ImageVector, tint: Color, description: String? = null) {
     val glassEnabled = LocalLiquidGlassEnabled.current
-    val frame = if (glassEnabled) Modifier else Modifier.background(
+    val frame = if (regularEnabled()) Modifier.background(tint.copy(.12f), RoundedCornerShape(11.dp)) else if (glassEnabled) Modifier else Modifier.background(
         tint.copy(alpha = 0.15f),
         RoundedCornerShape(8.dp)
     )
@@ -2038,7 +2008,7 @@ fun SettingsItem(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .regularRow(onClick)
             .padding(horizontal = 16.dp, vertical = 16.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -2872,13 +2842,14 @@ fun OptionItem(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .regularRow(onClick, isSelected)
             .padding(horizontal = 24.dp, vertical = 16.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             text = text,
+            modifier = if (regularEnabled()) Modifier.weight(1f) else Modifier,
             style = MaterialTheme.typography.bodyLarge,
             color = textColor
         )
@@ -2886,7 +2857,7 @@ fun OptionItem(
             Icon(
                 imageVector = Icons.Outlined.Check,
                 contentDescription = null,
-                tint = accentColor,
+                tint = if (regularEnabled()) regularAccent() else accentColor,
                 modifier = Modifier.size(20.dp)
             )
         }
@@ -2914,7 +2885,7 @@ fun OptionItem(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .regularRow(onClick, isSelected)
             .padding(horizontal = 24.dp, vertical = 14.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
@@ -2936,7 +2907,7 @@ fun OptionItem(
             Icon(
                 imageVector = Icons.Outlined.Check,
                 contentDescription = null,
-                tint = accentColor,
+                tint = if (regularEnabled()) regularAccent() else accentColor,
                 modifier = Modifier.size(20.dp)
             )
         }

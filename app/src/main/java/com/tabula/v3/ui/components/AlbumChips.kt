@@ -147,7 +147,7 @@ private fun AlbumChip(
         contentAlignment = Alignment.Center
     ) {
         Text(
-            text = album.name,
+            text = album.displayName,
             color = contentColor,
             fontSize = 14.sp,
             fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,

@@ -118,7 +118,7 @@ fun LiquidGlassBackdropSpec.forCompactControl(): LiquidGlassBackdropSpec =
 /**
  * 顶部操作按钮是否应启用背景采样。
  *
- * 三个条件缺一不可：液态玻璃实验室开关打开（生产入口的 Android 15+ 判定
+ * 三个条件缺一不可：已选液态玻璃风格（生产入口的 Android 15+ 判定
  * 由调用方保证）、系统达到采样门槛、调用方确实提供了背景来源。
  * 任何一个不满足就沿用原有材质。
  */

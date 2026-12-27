@@ -57,8 +57,8 @@ import kotlinx.coroutines.delay
 internal const val STAGED_CLEANUP_THUMBNAIL_CROSSFADE_MS = 100
 private val trayEdgeHeight = 12.dp
 private val trayEdgeSpec = LiquidGlassBackdropSpec(
-    refractionHeightDp = 4.dp,
-    refractionAmountDp = 2.dp,
+    refractionHeightDp = 5.dp,
+    refractionAmountDp = 3.dp,
     dispersion = 0.05f,
     blurRadiusDp = 5.dp
 )
@@ -283,7 +283,7 @@ private fun DrawScope.drawThumbnailCrop(slice: GlassThumbnailSlice, hostOrigin: 
 
 @Composable
 private fun StagedCleanupTrayEdge(backdrop: LiquidGlassBackdropState, modifier: Modifier) {
-    val shape = remember { RoundedCornerShape(4.dp) }
+    val shape = remember { RoundedCornerShape(6.dp) }
     val density = LocalDensity.current
     val sampling = rememberLiquidGlassBackdropSampling(backdrop, trayEdgeSpec) ?: return
     val padding = sampling.paddingPx(density.density)

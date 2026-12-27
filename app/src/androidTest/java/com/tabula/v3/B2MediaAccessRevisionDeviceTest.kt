@@ -734,7 +734,24 @@ class B2MediaAccessRevisionDeviceTest {
         Log.i(TAG, "recycle visual before narrowing: both granted URI bitmaps decoded and production dHash matched")
         ui.clickNode(ui.waitFor("回收站"), "recycle-visual-open-bin")
         ui.waitFor("1 项待处理")
-        val bounds = Rect().apply { ui.waitFor(B1_NAME).getBoundsInScreen(this) }
+        // The deck stays composed below the route. Wait for the bin's own
+        // clickable cell to stop moving before dispatching a real long press.
+        var bounds = Rect()
+        var settledSince = 0L
+        ui.await("bin source cell settled", condition = {
+            val node = ui.find(ui.ins.uiAutomation.rootInActiveWindow, B1_NAME)
+            val cell = node?.parent
+            val frame = Rect().apply { cell?.getBoundsInScreen(this) }
+            val now = android.os.SystemClock.uptimeMillis()
+            if (cell?.isClickable != true || !cell.isVisibleToUser || frame.isEmpty ||
+                node.contentDescription?.toString() != B1_NAME || frame != bounds
+            ) {
+                bounds = frame
+                settledSince = now
+                false
+            } else now - settledSince >= 350L
+        })
+        Log.i(TAG, "recycle visual stable press at " + bounds.toShortString())
         ui.shell("input swipe ${bounds.centerX()} ${bounds.centerY()} ${bounds.centerX()} ${bounds.centerY()} 1200")
         ui.waitFor("已选 1 项")
         ui.tap("可能是其他版本")

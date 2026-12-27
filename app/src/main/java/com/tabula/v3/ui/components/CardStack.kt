@@ -31,6 +31,10 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -170,7 +174,7 @@ fun SwipeableCardStack(
     enableDownSwipeClassify: Boolean = true,
     // 下滑触发弹层回调（LIST_POPUP 模式使用）
     // 当 enableDownSwipeClassify = false 但此回调非空时，下滑会触发此回调
-    onDownSwipeTrigger: (() -> Unit)? = null,
+    onDownSwipeTrigger: ((String) -> Unit)? = null,
     // 下滑归类相关参数
     albums: List<Album> = emptyList(),
     onClassifyToAlbum: ((ImageFile, Album) -> Unit)? = null,
@@ -189,12 +193,13 @@ fun SwipeableCardStack(
     // 滑动起点回调（用于快捷按钮的拇指侧检测）
     onSwipeStart: ((xRatio: Float, yRatio: Float) -> Unit)? = null,
     // 固定标签点击模式：外部触发 Genie 动画的目标索引（非 null 时触发）
-    fixedTagTriggerIndex: Int? = null,
+    fixedTag: FixedTagRequest? = null,
     // 固定标签 Genie 动画完成回调
-    onFixedTagAnimationComplete: (() -> Unit)? = null,
+    onFixedTagFinished: ((FixedTagRequest) -> Unit)? = null,
     genieController: GenieAnimationController,
     shareState: CardShareState? = null,
-    archivePhotoState: ArchiveDeckPhotoState? = null
+    archivePhotoState: ArchiveDeckPhotoState? = null,
+    canChangeIndex: () -> Boolean = { true }
 ) {
     DisposableEffect(shareState) { onDispose { shareState?.clear() } }
     if (images.isEmpty()) {
@@ -207,6 +212,7 @@ fun SwipeableCardStack(
         DrawModeCardStack(
             images = images,
             currentIndex = currentIndex,
+            canChangeIndex = canChangeIndex,
             onIndexChange = onIndexChange,
             onRemove = onRemove,
             onCardClick = onCardClick,
@@ -228,8 +234,8 @@ fun SwipeableCardStack(
             tagSwitchSpeed = tagSwitchSpeed,
             trashButtonBounds = trashButtonBounds,
             onSwipeStart = onSwipeStart,
-            fixedTagTriggerIndex = fixedTagTriggerIndex,
-            onFixedTagAnimationComplete = onFixedTagAnimationComplete,
+            fixedTag = fixedTag,
+            onFixedTagFinished = onFixedTagFinished,
             genieController = genieController,
             shareState = shareState,
             archivePhotoState = archivePhotoState
@@ -368,6 +374,7 @@ fun SwipeableCardStack(
     // ========== 过渡动画状态 ==========
     var isTransitioning by remember { mutableStateOf(false) }
     var pendingIndexChange by remember { mutableIntStateOf(0) }
+    var listTarget by remember { mutableStateOf<IncomingCard?>(null) }
 
     // ========== 卡片位置记录（用于容器变换）==========
     var topCardBounds by remember { mutableStateOf(Rect.Zero) }
@@ -601,6 +608,11 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
         }
         isTransitioning = true
         pendingIndexChange = direction
+        // Bind before the delay. A recomposition after the index change would
+        // otherwise compute the neighbour of the new card instead.
+        val destination = currentIndex + direction
+        val target = images.getOrNull(destination)?.let { IncomingCard(images, destination, it) }
+        listTarget = target
 
         try {
             // 检查是否滑到最后一张
@@ -636,7 +648,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                 kotlinx.coroutines.delay(100)
 
                 // 通知进入完成页面
-                onIndexChange(currentIndex + 1)
+                if (canChangeIndex()) onIndexChange(currentIndex + 1)
 
                 // 重置状态
                 dragOffsetX.snapTo(0f)
@@ -664,8 +676,9 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                     else -> currentIndex
                 }
 
-                if (newIndex != currentIndex) {
+                if (newIndex != currentIndex && canChangeIndex()) {
                     onIndexChange(newIndex)
+                    target?.committed = true
                 }
 
                 dragOffsetX.snapTo(0f)
@@ -676,6 +689,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
         } finally {
             // 确保无论如何都重置状态，避免动画锁死
             isTransitioning = false
+            listTarget = null
             lockedDirection = SwipeDirection.NONE
             breathScale = 0f
         }
@@ -859,7 +873,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
      * 
      * @param targetIndex 目标标签索引
      */
-    suspend fun executeGenieAnimation(targetIndex: Int) {
+    suspend fun executeGenieAnimation(targetIndex: Int, request: FixedTagRequest? = null) {
         try {
             val currentImg = currentImage
             if (currentImg == null) {
@@ -869,7 +883,8 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
             
             // 获取目标相册（索引0是新建按钮，索引1+是相册）
             val isCreateNew = targetIndex == 0
-            val targetAlbum = if (!isCreateNew && targetIndex > 0 && targetIndex <= albums.size) {
+            if (request != null && currentImg != request.image) return
+            val targetAlbum = request?.album ?: if (!isCreateNew && targetIndex > 0 && targetIndex <= albums.size) {
                 albums[targetIndex - 1]
             } else null
             // 触发震动反馈
@@ -906,8 +921,8 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
             
             // 使用预加载的 Bitmap（在进入归类模式时已开始加载）
             // 如果预加载还没完成，等待一小段时间；如果仍未完成则回退到快速加载
-            var bitmap = preloadedBitmap
-            if (bitmap == null && isPreloading) {
+            var bitmap = if (request == null) preloadedBitmap else null
+            if (request == null && bitmap == null && isPreloading) {
                 // 等待预加载完成（最多 100ms）
                 val startWait = SystemClock.uptimeMillis()
                 while (bitmap == null && isPreloading && SystemClock.uptimeMillis() - startWait < 100) {
@@ -923,7 +938,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                 val bitmapWidth = (topCardBounds.width * scale).toInt().coerceAtLeast(50)
                 val bitmapHeight = (topCardBounds.height * scale).toInt().coerceAtLeast(50)
                 
-                bitmap = withContext(Dispatchers.IO) {
+                bitmap = if (BuildConfig.DEBUG && request != null && FixedTagRequest.forceFallbackForTest) null else withContext(Dispatchers.IO) {
                     createGenieBitmapFast(context, currentImg.uri, bitmapWidth, bitmapHeight)
                 }
             }
@@ -958,7 +973,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                     onComplete = {
                         // 执行归类回调
                         if (!isCreateNew && targetAlbum != null) {
-                            onClassifyToAlbum?.invoke(currentImg, targetAlbum)
+                            dispatchClassification(request, currentImg, targetAlbum, onClassifyToAlbum)
                         } else {
                             onCreateNewAlbum?.invoke(currentImg)
                         }
@@ -969,26 +984,28 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                 val finalOffsetX = targetCenterX - topCardBounds.center.x
                 val finalOffsetY = targetCenterY - topCardBounds.center.y
                 
-                scope.launch { dragOffsetX.animateTo(finalOffsetX, tween(genieAnimDuration)) }
-                scope.launch { dragOffsetY.animateTo(finalOffsetY, tween(genieAnimDuration)) }
-                scope.launch { dragScale.animateTo(0.05f, tween(genieAnimDuration)) }
-                scope.launch { dragAlpha.animateTo(0f, tween(genieAnimDuration)) }
-                
-                kotlinx.coroutines.delay(genieAnimDuration.toLong())
+                coroutineScope {
+                    launch { dragOffsetX.animateTo(finalOffsetX, tween(genieAnimDuration)) }
+                    launch { dragOffsetY.animateTo(finalOffsetY, tween(genieAnimDuration)) }
+                    launch { dragScale.animateTo(0.05f, tween(genieAnimDuration)) }
+                    launch { dragAlpha.animateTo(0f, tween(genieAnimDuration)) }
+                }
                 
                 if (!isCreateNew && targetAlbum != null) {
-                    onClassifyToAlbum?.invoke(currentImg, targetAlbum)
+                    dispatchClassification(request, currentImg, targetAlbum, onClassifyToAlbum)
                 } else {
                     onCreateNewAlbum?.invoke(currentImg)
                 }
             }
         } finally {
-            // 确保状态正确重置
-            dragOffsetX.snapTo(0f)
-            dragOffsetY.snapTo(0f)
-            dragRotation.snapTo(0f)
-            dragAlpha.snapTo(1f)
-            dragScale.snapTo(1f)
+            withContext(kotlinx.coroutines.NonCancellable) {
+                // 确保状态正确重置
+                dragOffsetX.snapTo(0f)
+                dragOffsetY.snapTo(0f)
+                dragRotation.snapTo(0f)
+                dragAlpha.snapTo(1f)
+                dragScale.snapTo(1f)
+            }
             lockedDirection = SwipeDirection.NONE
             breathScale = 0f
             isClassifyMode = false
@@ -1000,9 +1017,20 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
         }
     }
 
+    // pointerInput survives an unchanged front card. Bind the latest batch and
+    // permission check once per drag, never rebind an animation already in flight.
+    val latestHorizontal by rememberUpdatedState<suspend (Int) -> Unit> { direction ->
+        if (direction > 0 || hasPrev) {
+            if (enableSwipeHaptics && !swipeThresholdHapticTriggered) HapticFeedback.mediumTap(context)
+            executeShuffleAnimation(direction)
+        } else {
+            resetDragState()
+        }
+    }
+
     fun resolveSharePhoto(): ImageFile? {
         return if (isDragging || isClassifyMode || isTransitioning || genieController.isAnimating ||
-                fixedTagTriggerIndex != null || dragOffsetX.isRunning || dragOffsetY.isRunning ||
+                fixedTag != null || dragOffsetX.isRunning || dragOffsetY.isRunning ||
                 dragScale.isRunning || dragAlpha.isRunning) null else currentImage
     }
     val sharingAvailable = resolveSharePhoto() != null
@@ -1012,6 +1040,11 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 24.dp, vertical = 16.dp)
+            .incomingListSwipe(
+                listTarget, images, currentIndex, canChangeIndex,
+                if (sharingAvailable && images.getOrNull(currentIndex) == currentImage) currentImage else null,
+                actualCardAspectRatio, classifyThresholdPx, onDownSwipeTrigger
+            )
             .onGloballyPositioned { coordinates ->
                 containerBounds = coordinates.boundsInRoot()
             },
@@ -1097,7 +1130,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
 
         // ========== 顶层卡片 (Current) - 可交互 ==========
         if (currentImage != null) {
-            key(currentImage.id) {
+            key(cardMemoryCacheKey(currentImage)) {
                 val velocityTracker = remember { VelocityTracker() }
 
                 ImageCard(
@@ -1118,7 +1151,8 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                             scaleX = dragScale.value
                             scaleY = dragScale.value
                         }
-                        .pointerInput(currentIndex) {
+                        .pointerInput(currentIndex, fixedTag) {
+                            if (fixedTag != null) return@pointerInput
                             detectTapGestures(
                                 onTap = {
                                     // 只有没有发生拖动时才触发点击
@@ -1137,9 +1171,14 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                                 }
                             )
                         }
-                        .pointerInput(currentIndex, albums) {
+                        .pointerInput(currentIndex, albums, fixedTag) {
+                            if (fixedTag != null) return@pointerInput
+                            var openedSheet = false
+                            var horizontal = latestHorizontal
                             detectDragGestures(
                                 onDragStart = { startOffset ->
+                                    horizontal = latestHorizontal
+                                    openedSheet = false
                                     isDragging = true
                                     hasDragged = false
                                     accumulatedDragDistance = 0f  // 重置累计距离
@@ -1169,6 +1208,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                                 },
                                 onDrag = { change, dragAmount ->
                                     change.consume()
+                                    if (openedSheet) return@detectDragGestures
                                     velocityTracker.addPosition(change.uptimeMillis, change.position)
                                     
                                     // 累计拖动距离，超过阈值才标记为有效拖动
@@ -1253,16 +1293,19 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                                                         if (enableSwipeHaptics) {
                                                             HapticFeedback.mediumTap(context)
                                                         }
-                                                        // 触发弹层
-                                                        onDownSwipeTrigger.invoke()
-                                                        // 重置卡片位置（不重置 classifyThresholdHapticTriggered，避免持续触发振动）
-                                                        scope.launch {
-                                                            lockedDirection = SwipeDirection.NONE
-                                                            dragOffsetX.animateTo(0f, spring(stiffness = Spring.StiffnessMedium))
-                                                        }
-                                                        scope.launch {
-                                                            dragOffsetY.animateTo(0f, spring(stiffness = Spring.StiffnessMedium))
-                                                        }
+                                                        // The modal owns the remaining gesture. Publish only the
+                                                        // original card at rest, without waiting for a second spring.
+                                                        openedSheet = true
+                                                        // A modal may cancel the pointer scope before drag end.
+                                                        hasDragged = false
+                                                        preloadingManager.resume()
+                                                        com.tabula.v3.data.repository.ImageFeatureDetector.setFastMode(false)
+                                                        lockedDirection = SwipeDirection.NONE
+                                                        dragOffsetX.snapTo(0f)
+                                                        dragOffsetY.snapTo(0f)
+                                                        dragRotation.snapTo(0f)
+                                                        isDragging = false
+                                                        onDownSwipeTrigger.invoke(cardMemoryCacheKey(currentImage))
                                                     }
                                                     return@launch
                                                 }
@@ -1434,6 +1477,8 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                                     preloadingManager.resume()
                                     com.tabula.v3.data.repository.ImageFeatureDetector.setFastMode(false)
 
+                                    if (openedSheet) return@detectDragGestures
+                                    val swipe = horizontal
                                     scope.launch {
                                         when (lockedDirection) {
                                             SwipeDirection.UP -> {
@@ -1465,14 +1510,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                                                     
                                                     // 向前滑(direction > 0)始终允许，即使超出边界（进入完成页）
                                                     // 向后滑(direction < 0)需要有上一张
-                                                    if (direction > 0 || (direction < 0 && hasPrev)) {
-                                                        if (enableSwipeHaptics && !swipeThresholdHapticTriggered) {
-                                                            HapticFeedback.mediumTap(context)
-                                                        }
-                                                        executeShuffleAnimation(direction)
-                                                    } else {
-                                                        resetDragState()
-                                                    }
+                                                    swipe(direction)
                                                 } else {
                                                     resetDragState()
                                                 }
@@ -1489,14 +1527,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                                                 if ((absVelocityX > velocityThreshold || absOffsetX > swipeThresholdPx) &&
                                                     absVelocityX > absVelocityY && absOffsetX > absOffsetY) {
                                                     val direction = if (dragOffsetX.value > 0) -1 else 1
-                                                    if (direction > 0 || (direction < 0 && hasPrev)) {
-                                                        if (enableSwipeHaptics && !swipeThresholdHapticTriggered) {
-                                                            HapticFeedback.mediumTap(context)
-                                                        }
-                                                        executeShuffleAnimation(direction)
-                                                    } else {
-                                                        resetDragState()
-                                                    }
+                                                    swipe(direction)
                                                 } else {
                                                     resetDragState()
                                                 }
@@ -1533,22 +1564,14 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
         }
         
         // ========== 固定标签点击模式：外部触发 Genie 动画 ==========
-        LaunchedEffect(fixedTagTriggerIndex) {
-            if (fixedTagTriggerIndex != null && !genieController.isAnimating) {
-                // 预加载 bitmap（如果还没有）
-                if (preloadedBitmap == null) {
-                    preloadBitmapForGenie()
-                    // 等待预加载完成（最多100ms）
-                    var waitTime = 0
-                    while (isPreloading && waitTime < 100) {
-                        kotlinx.coroutines.delay(10)
-                        waitTime += 10
-                    }
-                }
-                // 执行 Genie 动画
-                executeGenieAnimation(fixedTagTriggerIndex)
-                // 通知外部动画完成
-                onFixedTagAnimationComplete?.invoke()
+        LaunchedEffect(fixedTag) {
+            val request = fixedTag ?: return@LaunchedEffect
+            try {
+                if (lockedDirection != SwipeDirection.NONE || genieController.isAnimating || isDragging || isTransitioning) return@LaunchedEffect
+                executeGenieAnimation(request.index, request)
+            } finally {
+                request.finish()
+                onFixedTagFinished?.invoke(request)
             }
         }
         
@@ -1574,6 +1597,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
 private fun DrawModeCardStack(
     images: List<ImageFile>,
     currentIndex: Int,
+    canChangeIndex: () -> Boolean,
     onIndexChange: (Int) -> Unit,
     onRemove: (ImageFile) -> Unit,
     onCardClick: ((ImageFile, SourceRect) -> Unit)? = null,
@@ -1584,7 +1608,7 @@ private fun DrawModeCardStack(
     cardAspectRatio: Float = 3f / 4f,
     isAdaptiveCardStyle: Boolean = false,
     enableDownSwipeClassify: Boolean = true,
-    onDownSwipeTrigger: (() -> Unit)? = null,
+    onDownSwipeTrigger: ((String) -> Unit)? = null,
     albums: List<Album> = emptyList(),
     onClassifyToAlbum: ((ImageFile, Album) -> Unit)? = null,
     onCreateNewAlbum: ((ImageFile) -> Unit)? = null,
@@ -1595,8 +1619,8 @@ private fun DrawModeCardStack(
     tagSwitchSpeed: Float = 1.0f,
     trashButtonBounds: Rect = Rect.Zero,
     onSwipeStart: ((xRatio: Float, yRatio: Float) -> Unit)? = null,
-    fixedTagTriggerIndex: Int? = null,
-    onFixedTagAnimationComplete: (() -> Unit)? = null,
+    fixedTag: FixedTagRequest? = null,
+    onFixedTagFinished: ((FixedTagRequest) -> Unit)? = null,
     genieController: GenieAnimationController,
     shareState: CardShareState? = null,
     archivePhotoState: ArchiveDeckPhotoState? = null
@@ -1896,6 +1920,7 @@ private fun DrawModeCardStack(
     // 保存动画期间需要显示的"旧卡片"
     var exitingCenterCard by remember { mutableStateOf<ImageFile?>(null) }
     var transitionLeftCard by remember { mutableStateOf<ImageFile?>(null) }
+    var listTarget by remember { mutableStateOf<IncomingCard?>(null) }
     
     /**
      * 执行发牌动画（中卡向右飞出，左卡补位到中间）
@@ -1922,6 +1947,7 @@ private fun DrawModeCardStack(
             incomingCenterOffsetX.snapTo(leftCardOffsetX.value)
             incomingCenterScale.snapTo(leftCardScale.value)
             incomingCenterAlpha.snapTo(leftCardAlpha.value)
+            if (drawState.currentIndex != currentIndex || !canChangeIndex()) return
             
             // 3. 设置过渡标志（必须在状态更新前！避免闪烁）
             isDrawTransitioning = true
@@ -1944,6 +1970,7 @@ private fun DrawModeCardStack(
             val newState = drawCardReducer(drawState, DrawCardAction.Draw, images)
             drawState = newState
             onIndexChange(newState.currentIndex)
+            listTarget = leftCard?.let { IncomingCard(images, newState.currentIndex, it, committed = true) }
             
             // 动画参数 - 更快更流畅
             val animDuration = drawAnimDuration
@@ -1965,6 +1992,7 @@ private fun DrawModeCardStack(
         } finally {
             // 确保状态正确重置
             isDrawTransitioning = false
+            listTarget = null
             exitingCenterCard = null
             transitionLeftCard = null
             
@@ -2020,14 +2048,15 @@ private fun DrawModeCardStack(
             returningCardAlpha.snapTo(1f)
             leftCardAlpha.snapTo(1f)  // 新左卡保持不透明
             rightCardAlpha.snapTo(1f)  // 新右卡保持不透明
+            if (drawState.currentIndex != currentIndex || !canChangeIndex()) return
             
             // 3. 设置过渡标志（必须在状态更新前！避免闪烁）
             isRecallTransitioning = true
             
             // 4. 预加载返回牌的特征（避免 badge 闪烁）
-            if (recallReturningCard != null) {
+            recallReturningCard?.let { returning ->
                 scope.launch(Dispatchers.IO) {
-                    preloadImageFeatures(context, recallReturningCard!!, showHdrBadges, showMotionBadges)
+                    preloadImageFeatures(context, returning, showHdrBadges, showMotionBadges)
                 }
             }
             
@@ -2035,6 +2064,12 @@ private fun DrawModeCardStack(
             val newState = drawCardReducer(drawState, DrawCardAction.Recall, images)
             drawState = newState
             onIndexChange(newState.currentIndex)
+            // A re-ordered deck can leave the dealt stack pointing somewhere
+            // other than the reducer's previous index. Never guess in that case.
+            listTarget = recallReturningCard?.takeIf { photo ->
+                returningCardData != null && returningCardData.originalIndex == newState.currentIndex &&
+                    returningCardData.cardId == photo.id && returningCardData.cardVolumeName == photo.volumeName
+            }?.let { IncomingCard(images, newState.currentIndex, it, committed = true) }
             
             // 动画参数 - 更快更流畅
             val animDuration = recallAnimDuration
@@ -2060,6 +2095,7 @@ private fun DrawModeCardStack(
         } finally {
             // 确保状态正确重置
             isRecallTransitioning = false
+            listTarget = null
             recallTransitionCenter = null
             recallTransitionLeft = null
             recallTransitionRight = null
@@ -2107,7 +2143,9 @@ private fun DrawModeCardStack(
             kotlinx.coroutines.delay(100)
             
             // 通知进入总结页面
-            onIndexChange(drawState.currentIndex + 1)
+            if (drawState.currentIndex == currentIndex && canChangeIndex()) {
+                onIndexChange(currentIndex + 1)
+            }
         } finally {
             // 确保状态正确重置
             centerDragOffsetX.snapTo(0f)
@@ -2402,7 +2440,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
      * 
      * 使用 try-finally 确保状态正确重置
      */
-    suspend fun executeGenieAnimation(targetIndex: Int) {
+    suspend fun executeGenieAnimation(targetIndex: Int, request: FixedTagRequest? = null) {
         try {
             val currentImg = centerCard
             if (currentImg == null) {
@@ -2411,7 +2449,8 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
             }
             
             val isCreateNew = targetIndex == 0
-            val targetAlbum = if (!isCreateNew && targetIndex > 0 && targetIndex <= albums.size) {
+            if (request != null && currentImg != request.image) return
+            val targetAlbum = request?.album ?: if (!isCreateNew && targetIndex > 0 && targetIndex <= albums.size) {
                 albums[targetIndex - 1]
             } else null
             if (enableSwipeHaptics) {
@@ -2443,8 +2482,8 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
             val targetCenterX = target.x
             val targetCenterY = target.y
             
-            var bitmap = preloadedBitmap
-            if (bitmap == null && isPreloading) {
+            var bitmap = if (request == null) preloadedBitmap else null
+            if (request == null && bitmap == null && isPreloading) {
                 val startWait = SystemClock.uptimeMillis()
                 while (bitmap == null && isPreloading && SystemClock.uptimeMillis() - startWait < 100) {
                     kotlinx.coroutines.delay(10)
@@ -2458,7 +2497,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                 val bitmapWidth = (centerCardBounds.width * scale).toInt().coerceAtLeast(50)
                 val bitmapHeight = (centerCardBounds.height * scale).toInt().coerceAtLeast(50)
                 
-                bitmap = withContext(Dispatchers.IO) {
+                bitmap = if (BuildConfig.DEBUG && request != null && FixedTagRequest.forceFallbackForTest) null else withContext(Dispatchers.IO) {
                     createGenieBitmapFast(context, currentImg.uri, bitmapWidth, bitmapHeight)
                 }
             }
@@ -2488,7 +2527,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                     durationMs = genieAnimDuration,
                     onComplete = {
                         if (!isCreateNew && targetAlbum != null) {
-                            onClassifyToAlbum?.invoke(currentImg, targetAlbum)
+                            dispatchClassification(request, currentImg, targetAlbum, onClassifyToAlbum)
                         } else {
                             onCreateNewAlbum?.invoke(currentImg)
                         }
@@ -2498,26 +2537,28 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                 val finalOffsetX = targetCenterX - centerCardBounds.center.x
                 val finalOffsetY = targetCenterY - centerCardBounds.center.y
                 
-                scope.launch { centerDragOffsetX.animateTo(finalOffsetX, tween(genieAnimDuration)) }
-                scope.launch { centerDragOffsetY.animateTo(finalOffsetY, tween(genieAnimDuration)) }
-                scope.launch { centerDragScale.animateTo(0.05f, tween(genieAnimDuration)) }
-                scope.launch { centerDragAlpha.animateTo(0f, tween(genieAnimDuration)) }
-                
-                kotlinx.coroutines.delay(genieAnimDuration.toLong())
+                coroutineScope {
+                    launch { centerDragOffsetX.animateTo(finalOffsetX, tween(genieAnimDuration)) }
+                    launch { centerDragOffsetY.animateTo(finalOffsetY, tween(genieAnimDuration)) }
+                    launch { centerDragScale.animateTo(0.05f, tween(genieAnimDuration)) }
+                    launch { centerDragAlpha.animateTo(0f, tween(genieAnimDuration)) }
+                }
                 
                 if (!isCreateNew && targetAlbum != null) {
-                    onClassifyToAlbum?.invoke(currentImg, targetAlbum)
+                    dispatchClassification(request, currentImg, targetAlbum, onClassifyToAlbum)
                 } else {
                     onCreateNewAlbum?.invoke(currentImg)
                 }
             }
         } finally {
-            // 确保状态正确重置
-            centerDragOffsetX.snapTo(0f)
-            centerDragOffsetY.snapTo(0f)
-            centerDragRotation.snapTo(0f)
-            centerDragAlpha.snapTo(1f)
-            centerDragScale.snapTo(1f)
+            withContext(kotlinx.coroutines.NonCancellable) {
+                // 确保状态正确重置
+                centerDragOffsetX.snapTo(0f)
+                centerDragOffsetY.snapTo(0f)
+                centerDragRotation.snapTo(0f)
+                centerDragAlpha.snapTo(1f)
+                centerDragScale.snapTo(1f)
+            }
             lockedDirection = SwipeDirection.NONE
             isClassifyMode = false
             selectedAlbumIndex = 0
@@ -2528,9 +2569,20 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
         }
     }
 
+    // The local dealt stack must only advance together with the owner's index.
+    val latestHorizontal by rememberUpdatedState<suspend (Boolean) -> Unit> { forward ->
+        when {
+            drawState.currentIndex != currentIndex || centerCard != images.getOrNull(currentIndex) -> resetDragState()
+            forward && drawState.canDraw(images.size) -> executeDrawAnimation()
+            forward -> executeLastCardAnimation()
+            drawState.canRecall() -> executeRecallAnimation()
+            else -> resetDragState()
+        }
+    }
+
     fun resolveSharePhoto(): ImageFile? {
         return if (isDragging || isClassifyMode || isDrawTransitioning || isRecallTransitioning ||
-                drawState.returningCard != null || genieController.isAnimating || fixedTagTriggerIndex != null ||
+                drawState.returningCard != null || genieController.isAnimating || fixedTag != null ||
                 centerDragOffsetX.isRunning || centerDragOffsetY.isRunning ||
                 centerDragScale.isRunning || centerDragAlpha.isRunning) null else centerCard
     }
@@ -2541,6 +2593,11 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 24.dp, vertical = 16.dp)
+            .incomingListSwipe(
+                listTarget, images, currentIndex, canChangeIndex,
+                if (sharingAvailable && images.getOrNull(currentIndex) == centerCard) centerCard else null,
+                actualCardAspectRatio, classifyThresholdPx, onDownSwipeTrigger
+            )
             .onGloballyPositioned { coordinates ->
                 containerBounds = coordinates.boundsInRoot()
             },
@@ -2795,7 +2852,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
         // 发牌过渡时：中卡由 exitingCenterCard 显示，这里不显示
         // 收牌过渡时：中卡由 recallTransitionCenter 控制，不显示此卡
         if (centerCard != null && !isDrawTransitioning && !isRecallTransitioning) {
-            key(centerCard.id) {
+            key(cardMemoryCacheKey(centerCard)) {
                 val velocityTracker = remember { VelocityTracker() }
 
                 ImageCard(
@@ -2816,7 +2873,8 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                             scaleX = centerDragScale.value
                             scaleY = centerDragScale.value
                         }
-                        .pointerInput(drawState.currentIndex) {
+                        .pointerInput(drawState.currentIndex, fixedTag) {
+                            if (fixedTag != null) return@pointerInput
                             detectTapGestures(
                                 onTap = {
                                     if (!hasDragged && onCardClick != null) {
@@ -2832,9 +2890,14 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                                 }
                             )
                         }
-                        .pointerInput(drawState.currentIndex, albums) {
+                        .pointerInput(drawState.currentIndex, albums, fixedTag) {
+                            if (fixedTag != null) return@pointerInput
+                            var openedSheet = false
+                            var horizontal = latestHorizontal
                             detectDragGestures(
                                 onDragStart = { startOffset ->
+                                    horizontal = latestHorizontal
+                                    openedSheet = false
                                     isDragging = true
                                     hasDragged = false
                                     accumulatedDragDistance = 0f  // 重置累计距离
@@ -2865,6 +2928,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                                 },
                                 onDrag = { change, dragAmount ->
                                     change.consume()
+                                    if (openedSheet) return@detectDragGestures
                                     velocityTracker.addPosition(change.uptimeMillis, change.position)
                                     
                                     // 累计拖动距离，超过阈值才标记为有效拖动
@@ -2936,16 +3000,19 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                                                         if (enableSwipeHaptics) {
                                                             HapticFeedback.mediumTap(context)
                                                         }
-                                                        // 触发弹层
-                                                        onDownSwipeTrigger.invoke()
-                                                        // 重置卡片位置（不重置 classifyThresholdHapticTriggered，避免持续触发振动）
-                                                        scope.launch {
-                                                            lockedDirection = SwipeDirection.NONE
-                                                            centerDragOffsetX.animateTo(0f, spring(stiffness = Spring.StiffnessMedium))
-                                                        }
-                                                        scope.launch {
-                                                            centerDragOffsetY.animateTo(0f, spring(stiffness = Spring.StiffnessMedium))
-                                                        }
+                                                        // The modal owns the remaining gesture. Publish only the
+                                                        // original card at rest, without waiting for a second spring.
+                                                        openedSheet = true
+                                                        // A modal may cancel the pointer scope before drag end.
+                                                        hasDragged = false
+                                                        preloadingManager.resume()
+                                                        com.tabula.v3.data.repository.ImageFeatureDetector.setFastMode(false)
+                                                        lockedDirection = SwipeDirection.NONE
+                                                        centerDragOffsetX.snapTo(0f)
+                                                        centerDragOffsetY.snapTo(0f)
+                                                        centerDragRotation.snapTo(0f)
+                                                        isDragging = false
+                                                        onDownSwipeTrigger.invoke(cardMemoryCacheKey(centerCard))
                                                     }
                                                     return@launch
                                                 }
@@ -3146,6 +3213,8 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                                     preloadingManager.resume()
                                     com.tabula.v3.data.repository.ImageFeatureDetector.setFastMode(false)
 
+                                    if (openedSheet) return@detectDragGestures
+                                    val swipe = horizontal
                                     scope.launch {
                                         when (lockedDirection) {
                                             SwipeDirection.UP -> {
@@ -3172,20 +3241,15 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                                                     // 右滑 → 发牌
                                                     val triggered = offsetX > swipeThresholdPx || velocityX > velocityThreshold
                                                     if (triggered) {
-                                                        if (drawState.canDraw(images.size)) {
-                                                            executeDrawAnimation()
-                                                        } else {
-                                                            // 最后一张卡片，进入总结页面
-                                                            executeLastCardAnimation()
-                                                        }
+                                                        swipe(true)
                                                     } else {
                                                         resetDragState()
                                                     }
                                                 } else {
                                                     // 左滑 → 收牌
                                                     val triggered = -offsetX > swipeThresholdPx || -velocityX > velocityThreshold
-                                                    if (triggered && drawState.canRecall()) {
-                                                        executeRecallAnimation()
+                                                    if (triggered) {
+                                                        swipe(false)
                                                     } else {
                                                         resetDragState()
                                                     }
@@ -3203,21 +3267,7 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
                                                     absVelocityX > absVelocityY && absOffsetX > absOffsetY) {
                                                     val offsetX = centerDragOffsetX.value
                                                     
-                                                    if (offsetX > 0) {
-                                                        // 右滑 → 发牌
-                                                        if (drawState.canDraw(images.size)) {
-                                                            executeDrawAnimation()
-                                                        } else {
-                                                            executeLastCardAnimation()
-                                                        }
-                                                    } else {
-                                                        // 左滑 → 收牌
-                                                        if (drawState.canRecall()) {
-                                                            executeRecallAnimation()
-                                                        } else {
-                                                            resetDragState()
-                                                        }
-                                                    }
+                                                    swipe(offsetX > 0)
                                                 } else {
                                                     resetDragState()
                                                 }
@@ -3254,22 +3304,14 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
         }
         
         // ========== 固定标签点击模式：外部触发 Genie 动画 ==========
-        LaunchedEffect(fixedTagTriggerIndex) {
-            if (fixedTagTriggerIndex != null && !genieController.isAnimating) {
-                // 预加载 bitmap（如果还没有）
-                if (preloadedBitmap == null) {
-                    preloadBitmapForGenie()
-                    // 等待预加载完成（最多100ms）
-                    var waitTime = 0
-                    while (isPreloading && waitTime < 100) {
-                        kotlinx.coroutines.delay(10)
-                        waitTime += 10
-                    }
-                }
-                // 执行 Genie 动画
-                executeGenieAnimation(fixedTagTriggerIndex)
-                // 通知外部动画完成
-                onFixedTagAnimationComplete?.invoke()
+        LaunchedEffect(fixedTag) {
+            val request = fixedTag ?: return@LaunchedEffect
+            try {
+                if (lockedDirection != SwipeDirection.NONE || genieController.isAnimating || isDragging || isDrawTransitioning || isRecallTransitioning) return@LaunchedEffect
+                executeGenieAnimation(request.index, request)
+            } finally {
+                request.finish()
+                onFixedTagFinished?.invoke(request)
             }
         }
         
@@ -3277,3 +3319,82 @@ bitmap = ownedScaledCopyOrNull(cachedBitmap, 250)
     }
 }
 
+
+
+// One instance per horizontal transition. SHUFFLE commits after a delay,
+// DRAW already committed before the incoming card starts moving.
+private class IncomingCard(
+    val batch: List<ImageFile>, val index: Int, val photo: ImageFile, var committed: Boolean = false
+)
+
+// A new DOWN can arrive while the incoming card has no gesture detector.
+// Observe only this stream. Never replay motion into a replacement card.
+@Composable
+private fun Modifier.incomingListSwipe(
+    target: IncomingCard?, images: List<ImageFile>, index: Int, canChangeIndex: () -> Boolean,
+    front: ImageFile?, aspect: Float, threshold: Float,
+    open: ((String) -> Unit)?
+): Modifier {
+    if (open == null) return this
+    val incoming by rememberUpdatedState(target?.takeIf { it.batch === images })
+    val settled by rememberUpdatedState(front)
+    val valid by rememberUpdatedState<(IncomingCard) -> Boolean> { expected ->
+        expected.committed && expected.batch === images && expected.index == index &&
+            expected.photo == front && canChangeIndex()
+    }
+    val show by rememberUpdatedState(open)
+    val ratio by rememberUpdatedState(aspect)
+    var pending by remember { mutableStateOf<IncomingCard?>(null) }
+    LaunchedEffect(pending) {
+        val expected = pending ?: return@LaunchedEffect
+        // An UP can precede the end of the animation. Wait at most one
+        // transition, never for bitmap decoding or for a different card.
+        val matched = kotlinx.coroutines.withTimeoutOrNull(500L) {
+            while (settled == null) {
+                if (incoming != null && incoming !== expected) return@withTimeoutOrNull false
+                androidx.compose.runtime.withFrameNanos { }
+            }
+            valid(expected)
+        }
+        if (pending === expected) {
+            pending = null
+            if (matched == true) show(cardMemoryCacheKey(expected.photo))
+        }
+    }
+    return pointerInput(threshold) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = true, pass = PointerEventPass.Initial)
+            pending = null
+            if (BuildConfig.DEBUG && ArchiveSheetListProbe.enabled) ArchiveSheetListProbe.stream += "down=${down.uptimeMillis} pos=${down.position} target=${incoming?.photo?.displayName} settled=${settled?.displayName} "
+            val expected = incoming ?: return@awaitEachGesture
+            if (currentEvent.changes.size != 1) return@awaitEachGesture
+            val width = minOf(size.width * .85f, size.height * ratio)
+            if (abs(down.position.x - size.width / 2f) > width / 2 ||
+                abs(down.position.y - size.height / 2f) > width / (2 * ratio)) return@awaitEachGesture
+            if (BuildConfig.DEBUG && ArchiveSheetListProbe.enabled) ArchiveSheetListProbe.incoming = expected.photo.displayName
+            var vertical = false
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                if (BuildConfig.DEBUG && ArchiveSheetListProbe.enabled) {
+                    val first = event.changes.firstOrNull()
+                    if (first != null && (event.changes.size > 1 || !first.pressed)) {
+                        ArchiveSheetListProbe.stream += "event=${first.uptimeMillis} type=${event.type} pointers=${event.changes.size} front=${settled?.displayName} "
+                    }
+                }
+                val point = event.changes.singleOrNull() ?: break
+                if (point.id != down.id || point.isConsumed) break
+                val delta = point.position - down.position
+                if (delta.getDistance() >= 15f) {
+                    if (delta.y <= abs(delta.x) * 1.73f) break
+                    vertical = true
+                }
+                if (vertical) point.consume()
+                if (!point.pressed) {
+                    if (BuildConfig.DEBUG && ArchiveSheetListProbe.enabled) ArchiveSheetListProbe.stream += "up=${point.uptimeMillis} dy=${delta.y} front=${settled?.displayName} "
+                    if (event.type == PointerEventType.Release && vertical && delta.y > threshold) pending = expected
+                    break
+                }
+            }
+        }
+    }
+}

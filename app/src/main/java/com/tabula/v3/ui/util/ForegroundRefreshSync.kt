@@ -3,6 +3,7 @@ package com.tabula.v3.ui.util
 import com.tabula.v3.data.model.ImageFile
 import com.tabula.v3.data.repository.AlbumCleanupBatch
 import com.tabula.v3.data.repository.mediaIdentityKey
+import com.tabula.v3.data.repository.sameCleanupMemberAs
 import com.tabula.v3.ui.components.MonthInfo
 import com.tabula.v3.ui.components.buildMonthInfos
 
@@ -77,13 +78,13 @@ internal fun syncCleanupBatchToSnapshot(
         val end = if (g + 1 < batch.groupBoundaries.size) batch.groupBoundaries[g + 1] else batch.images.size
         if ((start until end).any { i ->
                 val key = batch.images[i].mediaIdentityKey()
-                key in pendingKeys && key !in byKey
+                key in pendingKeys && byKey[key]?.sameCleanupMemberAs(batch.images[i]) != true
             }) continue
         syncedGroupIds.add(batch.groupIds[g])
         newBoundaries.add(syncedImages.size)
         for (i in start until end) {
             val refreshed = byKey[batch.images[i].mediaIdentityKey()]
-            if (refreshed != null) syncedImages.add(refreshed)
+            if (refreshed != null && refreshed.sameCleanupMemberAs(batch.images[i])) syncedImages.add(refreshed)
         }
     }
     if (syncedGroupIds == batch.groupIds && syncedImages == batch.images) return batch

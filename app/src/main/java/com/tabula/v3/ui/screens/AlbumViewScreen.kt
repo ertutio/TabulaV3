@@ -70,12 +70,14 @@ import androidx.compose.material3.TextButton
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.isActive
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -120,6 +122,29 @@ import com.tabula.v3.ui.util.coverImageRequest
 import com.tabula.v3.ui.util.ItemBounds
 import com.tabula.v3.ui.util.rememberStringDragSelectState
 
+private class AlbumDetailViewer(
+    var current: ImageFile,
+    val sourceRect: SourceRect,
+    val descending: Boolean
+)
+
+internal fun albumDetailRows(albumName: String?, snapshot: List<ImageFile>): List<ImageFile> =
+    if (albumName == null) emptyList() else snapshot.filter { it.bucketDisplayName == albumName }
+
+private fun sortAlbumDetailRows(rows: List<ImageFile>, descending: Boolean): List<ImageFile> =
+    if (descending) rows.sortedByDescending { it.dateModified } else rows.sortedBy { it.dateModified }
+
+internal fun rebaseAlbumDetailViewer(
+    rows: List<ImageFile>, current: ImageFile, sourceRect: SourceRect
+): SwipeableViewerState? {
+    val index = rows.indexOfFirst { row ->
+        row.mediaIdentityKey() == current.mediaIdentityKey() &&
+            (row.volumeName != null || row.uri == current.uri) &&
+            (row.dateAdded == 0L || current.dateAdded == 0L || row.dateAdded == current.dateAdded)
+    }
+    return if (index >= 0) SwipeableViewerState(rows, index, sourceRect) else null
+}
+
 /**
  * 相册视图屏幕
  *
@@ -135,10 +160,9 @@ import com.tabula.v3.ui.util.rememberStringDragSelectState
 fun AlbumViewScreen(
     albums: List<Album>,
     allImages: List<ImageFile>,
-    getImagesForAlbum: suspend (String) -> List<Long>,
-    getAlbumImages: (suspend (String) -> List<ImageFile>)? = null,
+    getAlbumImages: suspend (String) -> List<ImageFile>,
     onCreateAlbum: (name: String, color: Long?, emoji: String?) -> Unit,
-    onUpdateAlbum: (Album) -> Unit,
+    onSetDisplayName: (Album, String) -> Unit,
     onSetCover: ((albumName: String, image: ImageFile) -> Unit)? = null,
     onDeleteAlbum: (String) -> Unit,
     onHideAlbum: ((String) -> Unit)? = null,
@@ -155,7 +179,10 @@ fun AlbumViewScreen(
     motionSoundVolume: Int = 100,
     onMoveToAlbum: ((List<String>, String) -> Unit)? = null,
     onCopyToAlbum: ((List<String>, String) -> Unit)? = null,
-    onDeleteImages: ((List<String>) -> Unit)? = null
+    onDeleteImages: ((List<String>) -> Unit)? = null,
+    libraryReady: Boolean = true,
+    libraryIsCurrent: () -> Boolean = { true },
+    onRefreshAlbumLibrary: () -> Unit = {}
 ) {
     val isDarkTheme = LocalIsDarkTheme.current
     val context = LocalContext.current
@@ -170,64 +197,43 @@ fun AlbumViewScreen(
     }
 
     // 状态
-    var editingAlbum by remember { mutableStateOf<Album?>(null) }
-    var viewerState by remember { mutableStateOf<SwipeableViewerState?>(null) }
-    var albumImages by remember { mutableStateOf<List<ImageFile>>(emptyList()) }
+    var editingAlbum by remember(initialAlbumId) { mutableStateOf<Album?>(null) }
+    val albumName = currentAlbum?.name
+    var viewer by remember(initialAlbumId) { mutableStateOf<AlbumDetailViewer?>(null) }
+    var albumLoaded by remember(initialAlbumId, albumName) { mutableStateOf(false) }
     // T05：加载失败有明确状态；失败时保留旧列表，可重试。
-    var albumLoadError by remember { mutableStateOf(false) }
-    var albumLoadRevision by remember { mutableIntStateOf(0) }
-    
-    // 渐进式加载状态
-    var isLoadingMore by remember { mutableStateOf(false) }
-    var hasMoreImages by remember { mutableStateOf(true) }
-    
-    // 响应 allImages 变化：当图片被删除时，自动从 albumImages 中移除
-    // 这解决了在图集中删除图片后不能实时刷新的问题。
-    // O5③：同步按完整媒体身份键匹配——删除确认行后，另一卷的同数值 ID 行
-    // 不因纯 ID 匹配被连带剪掉（下一轮重载前保持可见）。
-    LaunchedEffect(allImages) {
-        if (albumImages.isNotEmpty()) {
-            // 获取当前 allImages 中存在的完整身份键集合
-            val validIdentityKeys = allImages.map { it.mediaIdentityKey() }.toSet()
-            // 过滤掉已不存在的图片
-            val filteredImages = albumImages.filter { it.mediaIdentityKey() in validIdentityKeys }
-            // 只有在确实有图片被删除时才更新状态，避免不必要的重组
-            if (filteredImages.size != albumImages.size) {
-                albumImages = filteredImages
-            }
+    var albumLoadError by remember(initialAlbumId, albumName) { mutableStateOf(false) }
+    var albumLoadRevision by remember(initialAlbumId, albumName) { mutableIntStateOf(0) }
+    val currentLibraryGuard by rememberUpdatedState(libraryIsCurrent)
+
+    // The targeted read retains the detail failure/retry path. The permission-scoped
+    // snapshot supplies every displayed row, including local recycle projections.
+    LaunchedEffect(currentAlbum?.id, albumName, albumLoadRevision, libraryReady) {
+        val id = currentAlbum?.id ?: return@LaunchedEffect
+        if (!libraryReady || !currentLibraryGuard() || (albumLoaded && !albumLoadError)) return@LaunchedEffect
+        albumLoadError = false
+        try {
+            getAlbumImages(id)
+            if (isActive && currentLibraryGuard()) albumLoaded = true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (isActive && currentLibraryGuard()) albumLoadError = true
         }
     }
-    
-    // 加载图片逻辑 - 优化版：渐进式加载 + Map 查找 + 协程取消检查
-    LaunchedEffect(currentAlbum?.id, albumLoadRevision) {
-        if (currentAlbum != null) {
-            // 重置加载状态
-            hasMoreImages = true
-            albumLoadError = false
-            try {
-                if (getAlbumImages != null) {
-                    // T05：详情直接消费仓库返回的完整 ImageFile——查询结果即最终结果，
-                    // 不再压平成 (id, uri) 映射后逐 URI 补读（旧实现的 N+1 来源）。
-                    val images = getAlbumImages(currentAlbum.id)
 
-                    // 协程取消检查：切相册或重建后旧结果不覆盖新页面
-                    if (!isActive) return@LaunchedEffect
-
-                    albumImages = images
-                } else {
-                    // 兼容旧的加载方式 - 也使用 Set 优化
-                    val imageIds = getImagesForAlbum(currentAlbum.id).toSet()
-                    albumImages = allImages.filter { it.id in imageIds }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                // 失败保留旧列表，置错误状态供 UI 提示与重试。
-                if (isActive) albumLoadError = true
-            }
-        } else {
-            albumImages = emptyList()
+    val rows = remember(albumName, allImages) { albumDetailRows(albumName, allImages) }
+    val albumImages = if (libraryReady && albumLoaded) rows else emptyList()
+    val activeViewer = viewer
+    val viewerState = remember(activeViewer, albumImages) {
+        activeViewer?.let {
+            val sorted = sortAlbumDetailRows(albumImages, it.descending)
+            rebaseAlbumDetailViewer(sorted, it.current, it.sourceRect)
         }
+    }
+    val viewerComposition = remember(viewerState) { Any() }
+    LaunchedEffect(currentAlbum?.id, libraryReady, activeViewer, viewerState) {
+        if (libraryReady && activeViewer != null && viewer === activeViewer && viewerState == null) viewer = null
     }
     
     // 如果没有指定相册，直接退出
@@ -239,7 +245,7 @@ fun AlbumViewScreen(
 
     // 返回拦截
     BackHandler(enabled = viewerState != null) {
-        viewerState = null
+        viewer = null
     }
 
     // UI
@@ -256,19 +262,27 @@ fun AlbumViewScreen(
                 textColor = textColor,
                 secondaryTextColor = secondaryTextColor,
                 loadError = albumLoadError,
-                onLoadRetry = { albumLoadRevision++ },
+                onLoadRetry = {
+                    albumLoadRevision++
+                    onRefreshAlbumLibrary()
+                },
                 isDarkTheme = isDarkTheme,
                 showHdrBadges = showHdrBadges,
                 showMotionBadges = showMotionBadges,
-                onImageClick = { image, sourceRect, sortedList ->
-                    val index = sortedList.indexOf(image).coerceAtLeast(0)
-                    viewerState = SwipeableViewerState(
-                        images = sortedList,
-                        initialIndex = index,
-                        sourceRect = sourceRect
-                    )
+                onImageClick = { image, sourceRect, descending ->
+                    if (currentLibraryGuard()) viewer = AlbumDetailViewer(image, sourceRect, descending)
                 },
-                onEditClick = { editingAlbum = currentAlbum },
+                onEditClick = {
+                    val destination = currentAlbum.copyTarget
+                    when {
+                        !libraryReady || !currentLibraryGuard() || destination == null ||
+                            destination.metadataOnly && destination.creationId == null ->
+                            android.widget.Toast.makeText(context, "无法确认相册位置，请刷新图库", android.widget.Toast.LENGTH_SHORT).show()
+                        destination.ambiguous ->
+                            android.widget.Toast.makeText(context, "多个位置有同名相册，请先在系统相册中区分", android.widget.Toast.LENGTH_LONG).show()
+                        else -> editingAlbum = currentAlbum
+                    }
+                },
                 onUnpin = onUnpin,
                 // 根据相册是否隐藏，显示隐藏或取消隐藏选项
                 onHideClick = if (!currentAlbum.isHidden) onHideAlbum?.let { callback -> 
@@ -300,15 +314,20 @@ fun AlbumViewScreen(
         }
         
         // 查看器 - 支持左右滑动切换图片
-        viewerState?.let { state ->
-            SwipeableViewerOverlay(
-                viewerState = state,
-                onDismiss = { viewerState = null },
-                showHdr = showHdrBadges,
-                showMotionPhoto = showMotionBadges,
-                playMotionSound = playMotionSound,
-                motionSoundVolume = motionSoundVolume
-            )
+        if (activeViewer != null && viewerState != null) {
+            key(viewerComposition) {
+                SwipeableViewerOverlay(
+                    viewerState = viewerState,
+                    onDismiss = { if (viewer === activeViewer) viewer = null },
+                    showHdr = showHdrBadges,
+                    showMotionPhoto = showMotionBadges,
+                    playMotionSound = playMotionSound,
+                    motionSoundVolume = motionSoundVolume,
+                    onCurrentImageChanged = { image ->
+                        if (viewer === activeViewer) activeViewer.current = image
+                    }
+                )
+            }
         }
     }
     
@@ -316,12 +335,15 @@ fun AlbumViewScreen(
     editingAlbum?.let { album ->
         AlbumEditDialog(
             isEdit = true,
-            initialName = album.name,
-            initialColor = album.color,
-            initialEmoji = album.emoji,
-            existingAlbumNames = albums.map { it.name },
-            onConfirm = { name, color, emoji ->
-                onUpdateAlbum(album.copy(name = name, color = color, emoji = emoji))
+            initialName = album.displayName,
+            folderName = album.name,
+            existingAlbumNames = albums.filter { it.id != album.id }.flatMap { listOf(it.name, it.displayName) },
+            onConfirm = { name, _, _ ->
+                if (libraryReady && currentLibraryGuard() && currentAlbum?.copyTarget == album.copyTarget) {
+                    onSetDisplayName(album, name)
+                } else {
+                    android.widget.Toast.makeText(context, "相册位置已变，请刷新后重试", android.widget.Toast.LENGTH_SHORT).show()
+                }
                 editingAlbum = null
             },
             onDismiss = { editingAlbum = null }
@@ -372,7 +394,7 @@ private fun AlbumContentView(
     isDarkTheme: Boolean,
     showHdrBadges: Boolean = false,
     showMotionBadges: Boolean = false,
-    onImageClick: (ImageFile, SourceRect, List<ImageFile>) -> Unit,
+    onImageClick: (ImageFile, SourceRect, Boolean) -> Unit,
     onEditClick: () -> Unit,
     onUnpin: (() -> Unit)? = null,
     onHideClick: (() -> Unit)? = null,
@@ -397,13 +419,7 @@ private fun AlbumContentView(
     val gridState = remember(sortDescending) { LazyGridState() }
     
     // 排序后的图片列表
-    val sortedImages = remember(images, sortDescending) {
-        if (sortDescending) {
-            images.sortedByDescending { it.dateModified }
-        } else {
-            images.sortedBy { it.dateModified }
-        }
-    }
+    val sortedImages = remember(images, sortDescending) { sortAlbumDetailRows(images, sortDescending) }
     
     // 多选模式状态。O5③：选择集按完整媒体身份键（卷|ID）——不同卷的同数值
     // ID 是不同照片，必须可独立选中/取消，批量删除只消费确认选中的行。
@@ -563,7 +579,7 @@ private fun AlbumContentView(
                                 Spacer(modifier = Modifier.width(8.dp))
                             }
                             Text(
-                                text = album.name,
+                                text = album.displayName,
                                 color = textColor,
                                 fontSize = 20.sp,
                                 fontWeight = FontWeight.Bold
@@ -921,7 +937,7 @@ private fun AlbumContentView(
                             showHdrBadge = showHdrBadges,
                             showMotionBadge = showMotionBadges,
                             onClick = { sourceRect ->
-                                onImageClick(image, sourceRect, sortedImages)
+                                onImageClick(image, sourceRect, sortDescending)
                             },
                             onSetCover = onSetCover?.let { callback ->
                                 { callback(image) }
@@ -1157,7 +1173,7 @@ private fun AlbumContentView(
                 },
                 text = {
                     Text(
-                        text = "隐藏「${album.name}」？\n\n隐藏后相册不会在列表中显示，但不会删除任何文件。你可以通过图库导航栏的眼睛图标重新显示隐藏的相册。",
+                        text = "隐藏「${album.displayName}」？\n\n隐藏后相册不会在列表中显示，但不会删除任何文件。你可以通过图库导航栏的眼睛图标重新显示隐藏的相册。",
                         color = if (isDarkTheme) Color(0xFFAEAEB2) else Color(0xFF3C3C43)
                     )
                 },
@@ -1201,7 +1217,7 @@ private fun AlbumContentView(
                 },
                 text = {
                     Text(
-                        text = "确定删除「${album.name}」？\n\n这将删除该相册的文件夹。此操作不可撤销。",
+                        text = "确定删除「${album.displayName}」？\n\n这将删除文件夹 ${album.systemAlbumPath ?: album.name}。此操作不可撤销。",
                         color = if (isDarkTheme) Color(0xFFAEAEB2) else Color(0xFF3C3C43)
                     )
                 },
@@ -1314,7 +1330,7 @@ private fun PhotoGridItem(
         // 缩略图缓存键：完整媒体身份 + 内容版本（C1/T03-THUMBKEY）。
         // 两网格与查看器共用 grid_ 命名空间（请求规格一致），查看器首开
         // 直接温命中网格缩略图。
-        val cacheKey = remember(image.id, image.dateModified) { gridThumbnailCacheKey("grid_", image) }
+        val cacheKey = remember(image) { gridThumbnailCacheKey("grid_", image) }
 
         // 占位符背景色 - 在图片加载前显示，避免空白闪烁
         val isDarkTheme = LocalIsDarkTheme.current
@@ -1625,7 +1641,7 @@ private fun AlbumPickerDialog(
                                                 size = coil.size.Size(144, 144),
                                                 crossfade = true, inexact = true
                                             ),
-                                            contentDescription = album.name,
+                                            contentDescription = album.displayName,
                                             imageLoader = imageLoader,
                                             contentScale = ContentScale.Crop,
                                             modifier = Modifier.fillMaxSize()
@@ -1643,7 +1659,7 @@ private fun AlbumPickerDialog(
                                 
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = album.name,
+                                        text = album.displayName,
                                         color = textColor,
                                         fontSize = 16.sp,
                                         fontWeight = FontWeight.Medium

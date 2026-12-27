@@ -2,7 +2,12 @@ package com.tabula.v3.data.repository
 
 import android.net.Uri
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -16,6 +21,367 @@ class RecycleBinDeletionTest {
         uri = Uri.parse("content://media/external_primary/images/media/$id"),
         volumeName = "external_primary"
     )
+
+    @Test fun activePermissionClaimSurvivesRecoveryAndApprovalDeletesOnlyOnce() = runBlocking {
+        assertPermissionClaimSurvivesRecovery(approved = true)
+    }
+
+    @Test fun activePermissionClaimSurvivesRecoveryAndDenialAllowsRestore() = runBlocking {
+        assertPermissionClaimSurvivesRecovery(approved = false)
+    }
+
+    private suspend fun assertPermissionClaimSurvivesRecovery(approved: Boolean) {
+        val records = MemoryRecycleBinStorage()
+        val journal = MemoryRecycleBinStorage()
+        val manager = RecycleBinManager(records, journal)
+        val (selected, legacy) = manager.addBatchToRecycleBin(listOf(volumePhoto(1), volumePhoto(2))).added
+        val requests = mutableListOf<List<Uri>>()
+        val completed = mutableListOf<Set<Uri>>()
+        var resultQueries = 0
+        val summary = deleteRecycleBinSelection(
+            uris = listOf(selected.uri),
+            manager = manager,
+            request = {
+                requests += it.toList()
+                permissionNeeded(it)
+            },
+            permission = {
+                // Simulate an independent old journal entry becoming available while
+                // a previously started refresh/restore reaches reconciliation.
+                val duringPermission = withTimeout(5_000) {
+                    manager.beginDeletion(listOf(legacy.uri))
+                    reconcileRecycleBinDeletion(manager) { pending ->
+                        assertEquals(listOf(legacy.uri), pending)
+                        DeletionVerification(setOf(legacy.uri), emptySet(), emptySet())
+                    }
+                }
+                assertEquals(setOf(legacy.uri), duringPermission.deleted)
+                assertEquals(setOf(selected.uri), duringPermission.unknown)
+                assertEquals(listOf(selected.uri), manager.pendingDeletionUris())
+                val restore = withTimeout(5_000) { manager.removeBatchRecords(listOf(selected), emptyList()) }
+                assertTrue(restore.restored.isEmpty())
+                assertEquals(0, restore.alreadyRestored)
+                assertEquals(listOf(selected), manager.loadRecycleBin())
+                approved
+            },
+            verify = {
+                resultQueries++
+                assertEquals(listOf(selected.uri), it)
+                DeletionVerification(setOf(selected.uri), emptySet(), emptySet())
+            },
+            selectedRecords = listOf(selected),
+            onDeleted = { completed += it }
+        )
+        assertEquals(listOf(listOf(selected.uri)), requests)
+        assertEquals(if (approved) 1 else 0, resultQueries)
+        assertEquals(!approved, summary.cancelled)
+        assertEquals(if (approved) setOf(selected.uri) else emptySet<Uri>(), summary.deleted)
+        assertEquals(if (approved) emptySet<Uri>() else setOf(selected.uri), summary.remaining)
+        assertEquals(if (approved) listOf(setOf(selected.uri)) else emptyList<Set<Uri>>(), completed)
+        assertTrue(manager.pendingDeletionUris().isEmpty())
+        if (!approved) {
+            assertEquals(listOf(selected), manager.removeBatchRecords(listOf(selected), emptyList()).restored)
+        }
+        val reopened = RecycleBinManager(records, journal)
+        assertTrue(reopened.loadRecycleBin().isEmpty())
+        assertTrue(reopened.pendingDeletionUris().isEmpty())
+    }
+
+    @Test fun concurrentRecoveriesDoNotClaimTheSameJournalOrClearANewerRequest() = runBlocking {
+        val records = MemoryRecycleBinStorage()
+        val journal = MemoryRecycleBinStorage()
+        val manager = RecycleBinManager(records, journal)
+        val (old, independent, selected) = manager.addBatchToRecycleBin(
+            listOf(volumePhoto(1), volumePhoto(2), volumePhoto(3))
+        ).added
+        manager.beginDeletion(listOf(old.uri))
+        val firstQueryStarted = CompletableDeferred<Unit>()
+        val finishFirstQuery = CompletableDeferred<Unit>()
+        val first = async {
+            reconcileRecycleBinDeletion(manager) { pending ->
+                assertEquals(listOf(old.uri), pending)
+                firstQueryStarted.complete(Unit)
+                finishFirstQuery.await()
+                DeletionVerification(emptySet(), pending.toSet(), emptySet())
+            }
+        }
+        try {
+            withTimeout(5_000) { firstQueryStarted.await() }
+            val result = withTimeout(5_000) {
+                manager.beginDeletion(listOf(independent.uri))
+                deleteRecycleBinBatch(
+                    uris = listOf(selected.uri),
+                    manager = manager,
+                    request = { permissionNeeded(it) },
+                    permission = {
+                        val second = reconcileRecycleBinDeletion(manager) { pending ->
+                            assertEquals(listOf(independent.uri), pending)
+                            DeletionVerification(pending.toSet(), emptySet(), emptySet())
+                        }
+                        assertEquals(setOf(independent.uri), second.deleted)
+                        assertEquals(setOf(old.uri, selected.uri), second.unknown)
+                        finishFirstQuery.complete(Unit)
+                        assertEquals(setOf(old.uri), first.await().existing)
+                        assertEquals(listOf(selected.uri), manager.pendingDeletionUris())
+                        assertEquals(listOf(old, selected), manager.loadRecycleBin())
+                        false
+                    },
+                    verify = { error("Denied permission must not run a result query") },
+                    selectedRecords = listOf(selected)
+                )
+            }
+            assertEquals(BatchDeleteResult.Cancelled, result)
+            assertTrue(RecycleBinManager(records, journal).pendingDeletionUris().isEmpty())
+            assertEquals(listOf(old, selected), manager.loadRecycleBin())
+        } finally {
+            finishFirstQuery.complete(Unit)
+        }
+    }
+
+    @Test fun requestThrowOrCancellationReleasesClaimForRecoveryInTheSameManager() = runBlocking {
+        val failures = listOf(IllegalStateException("Injected request failure"), CancellationException("Request cancelled"))
+        for (failure in failures) {
+            val records = MemoryRecycleBinStorage()
+            val journal = MemoryRecycleBinStorage()
+            val manager = RecycleBinManager(records, journal)
+            val selected = manager.addBatchToRecycleBin(listOf(volumePhoto(1))).added.single()
+
+            try {
+                deleteRecycleBinBatch(
+                    uris = listOf(selected.uri),
+                    manager = manager,
+                    request = { throw failure },
+                    permission = { error("Request did not return a permission result") },
+                    verify = { error("Request did not return a deletion result") },
+                    selectedRecords = listOf(selected)
+                )
+                fail("Request failure must propagate")
+            } catch (caught: Exception) {
+                assertSame(failure, caught)
+            }
+
+            assertEquals(listOf(selected.uri), manager.pendingDeletionUris())
+            assertTrue(manager.removeBatchRecords(listOf(selected), emptyList()).restored.isEmpty())
+            val recovered = withTimeout(5_000) {
+                reconcileRecycleBinDeletion(manager) { pending ->
+                    assertEquals(listOf(selected.uri), pending)
+                    DeletionVerification(emptySet(), pending.toSet(), emptySet())
+                }
+            }
+            assertEquals(setOf(selected.uri), recovered.existing)
+            assertTrue(recovered.unknown.isEmpty())
+            assertTrue(RecycleBinManager(records, journal).pendingDeletionUris().isEmpty())
+            assertEquals(listOf(selected), manager.removeBatchRecords(listOf(selected), emptyList()).restored)
+        }
+    }
+
+    @Test fun cancellingRequestCoroutineReleasesClaimButKeepsItsJournal() = runBlocking {
+        val manager = RecycleBinManager(MemoryRecycleBinStorage(), MemoryRecycleBinStorage())
+        val selected = manager.addBatchToRecycleBin(listOf(volumePhoto(1))).added.single()
+        val requested = CompletableDeferred<Unit>()
+        val deleting = async {
+            deleteRecycleBinBatch(
+                uris = listOf(selected.uri),
+                manager = manager,
+                request = {
+                    requested.complete(Unit)
+                    awaitCancellation()
+                },
+                permission = { error("Cancelled request did not return a permission result") },
+                verify = { error("Cancelled request did not return a deletion result") },
+                selectedRecords = listOf(selected)
+            )
+        }
+        withTimeout(5_000) {
+            requested.await()
+            deleting.cancelAndJoin()
+        }
+        assertEquals(listOf(selected.uri), manager.pendingDeletionUris())
+        assertEquals(listOf(selected), manager.loadRecycleBin())
+        val recovered = withTimeout(5_000) {
+            reconcileRecycleBinDeletion(manager) { pending ->
+                assertEquals(listOf(selected.uri), pending)
+                DeletionVerification(emptySet(), pending.toSet(), emptySet())
+            }
+        }
+        assertEquals(setOf(selected.uri), recovered.existing)
+        assertTrue(recovered.unknown.isEmpty())
+        assertTrue(manager.pendingDeletionUris().isEmpty())
+        assertEquals(listOf(selected), manager.loadRecycleBin())
+    }
+
+    private fun permissionNeeded(uris: List<Uri>): FileOperationManager.DeleteResult.NeedsPermission {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val sender = android.app.PendingIntent.getBroadcast(context, 9,
+            android.content.Intent("active-bin-delete"), android.app.PendingIntent.FLAG_IMMUTABLE).intentSender
+        return FileOperationManager.DeleteResult.NeedsPermission(sender, uris)
+    }
+
+    @Test fun restoreDuringSelectionVerificationWinsBeforeDeletionClaim() = runBlocking {
+        val records = MemoryRecycleBinStorage()
+        val journal = MemoryRecycleBinStorage()
+        val manager = RecycleBinManager(records, journal)
+        val photo = volumePhoto(1)
+        val selected = manager.addBatchToRecycleBin(listOf(photo)).added.single()
+        var checks = 0
+
+        val summary = deleteRecycleBinSelection(
+            uris = listOf(selected.uri),
+            manager = manager,
+            request = { error("Restored receipt must never reach physical deletion") },
+            permission = { error("No permission prompt for a restored receipt") },
+            verify = { error("No deletion to reconcile") },
+            onDeleted = { error("No physical deletion to report") },
+            selectedRecords = listOf(selected),
+            verifySelection = { receipts ->
+                assertEquals(listOf(selected), receipts)
+                checks++
+                // Deterministic interleaving. A verification performed under the bin lock
+                // would prevent the restore from claiming this receipt.
+                val restore = withTimeout(5_000) {
+                    manager.removeBatchRecords(restorable = listOf(selected), missing = emptyList())
+                }
+                assertEquals(listOf(selected), restore.restored)
+                true
+            }
+        )
+
+        assertEquals(1, checks)
+        assertTrue(summary.deleted.isEmpty())
+        assertEquals(setOf(selected.uri), summary.remaining)
+        assertFalse(summary.cancelled)
+        val reopened = RecycleBinManager(records, journal)
+        assertTrue(reopened.loadRecycleBin().isEmpty())
+        assertTrue(reopened.pendingDeletionUris().isEmpty())
+    }
+
+    @Test fun staleSelectionCannotDeleteSameUriFromNewRecycleBatch() = runBlocking {
+        val records = MemoryRecycleBinStorage()
+        val journal = MemoryRecycleBinStorage()
+        val manager = RecycleBinManager(records, journal)
+        val photo = volumePhoto(1)
+        val oldReceipt = manager.addBatchToRecycleBin(listOf(photo)).added.single()
+        val restored = manager.removeBatchRecords(restorable = listOf(oldReceipt), missing = emptyList())
+        assertEquals(listOf(oldReceipt), restored.restored)
+        val newReceipt = manager.addBatchToRecycleBin(listOf(photo)).added.single()
+        assertEquals(oldReceipt.uri, newReceipt.uri)
+        assertTrue(newReceipt.deletedAt > oldReceipt.deletedAt)
+        val before = records.content
+
+        val summary = deleteRecycleBinSelection(
+            uris = listOf(oldReceipt.uri),
+            manager = manager,
+            request = { error("Old receipt must never delete a new recycle record") },
+            permission = { error("No permission prompt for a stale receipt") },
+            verify = { error("No deletion to reconcile") },
+            onDeleted = { error("No physical deletion to report") },
+            selectedRecords = listOf(oldReceipt),
+            verifySelection = { true }
+        )
+
+        assertTrue(summary.deleted.isEmpty())
+        assertEquals(setOf(oldReceipt.uri), summary.remaining)
+        assertFalse(summary.cancelled)
+        assertEquals(before, records.content)
+        val reopened = RecycleBinManager(records, journal)
+        assertEquals(listOf(newReceipt), reopened.loadRecycleBin())
+        assertTrue(reopened.pendingDeletionUris().isEmpty())
+    }
+
+    @Test fun deletionClaimBlocksRestoreUntilSystemPermissionIsDenied() = runBlocking {
+        val records = MemoryRecycleBinStorage()
+        val journal = MemoryRecycleBinStorage()
+        val manager = RecycleBinManager(records, journal)
+        val selected = manager.addBatchToRecycleBin(listOf(volumePhoto(1))).added.single()
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val sender = android.app.PendingIntent.getBroadcast(context, 8,
+            android.content.Intent("bin-deletion-claim"), android.app.PendingIntent.FLAG_IMMUTABLE).intentSender
+        var requests = 0
+        var permissionPrompts = 0
+        val summary = deleteRecycleBinSelection(
+            uris = listOf(selected.uri),
+            manager = manager,
+            request = { uris ->
+                requests++
+                assertEquals(listOf(selected.uri), uris)
+                // Reopen from persisted storage to prove the claim precedes the request.
+                assertEquals(uris, RecycleBinManager(records, journal).pendingDeletionUris())
+                val restore = withTimeout(5_000) {
+                    manager.removeBatchRecords(restorable = listOf(selected), missing = emptyList())
+                }
+                assertTrue(restore.restored.isEmpty())
+                assertEquals(0, restore.alreadyRestored)
+                assertEquals(listOf(selected), manager.loadRecycleBin())
+                FileOperationManager.DeleteResult.NeedsPermission(sender, uris)
+            },
+            permission = {
+                permissionPrompts++
+                assertEquals(listOf(selected.uri), manager.pendingDeletionUris())
+                false
+            },
+            verify = { error("Do not query the result of an unapproved request") },
+            onDeleted = { error("No physical deletion to report") },
+            selectedRecords = listOf(selected),
+            verifySelection = { true }
+        )
+
+        assertEquals(1, requests)
+        assertEquals(1, permissionPrompts)
+        assertTrue(summary.cancelled)
+        assertTrue(summary.deleted.isEmpty())
+        assertEquals(setOf(selected.uri), summary.remaining)
+        val reopened = RecycleBinManager(records, journal)
+        assertTrue(reopened.pendingDeletionUris().isEmpty())
+        assertEquals(listOf(selected), reopened.loadRecycleBin())
+        assertEquals(listOf(selected), reopened.removeBatchRecords(listOf(selected), emptyList()).restored)
+        assertTrue(reopened.loadRecycleBin().isEmpty())
+    }
+
+    @Test fun mediaVersionMismatchLeavesSelectedReceiptAndExistingJournalAccurate() = runBlocking {
+        val records = MemoryRecycleBinStorage()
+        val journal = MemoryRecycleBinStorage()
+        val manager = RecycleBinManager(records, journal)
+        val (selected, earlier) = manager.addBatchToRecycleBin(listOf(volumePhoto(1), volumePhoto(2))).added
+        manager.beginDeletion(listOf(earlier.uri))
+        val recordContents = records.content
+        var checks = 0
+        var recoveries = 0
+
+        val summary = deleteRecycleBinSelection(
+            uris = listOf(selected.uri),
+            manager = manager,
+            request = { error("An unverified media version must never reach physical deletion") },
+            permission = { error("No permission prompt for an unverified version") },
+            verify = { pending ->
+                assertEquals(listOf(earlier.uri), pending)
+                DeletionVerification(emptySet(), emptySet(), pending.toSet())
+            },
+            onRecovered = { result ->
+                recoveries++
+                assertEquals(setOf(earlier.uri), result.unknown)
+                assertTrue(result.deleted.isEmpty())
+            },
+            onDeleted = { error("No physical deletion to report") },
+            selectedRecords = listOf(selected),
+            verifySelection = { receipts ->
+                checks++
+                assertEquals(listOf(selected), receipts)
+                assertEquals(listOf(earlier.uri), manager.pendingDeletionUris())
+                false
+            }
+        )
+
+        assertEquals(1, checks)
+        assertEquals(1, recoveries)
+        assertTrue(summary.deleted.isEmpty())
+        assertEquals(setOf(selected.uri), summary.remaining)
+        assertFalse(summary.cancelled)
+        assertNotNull(summary.error)
+        assertEquals(recordContents, records.content)
+        val reopened = RecycleBinManager(records, journal)
+        assertEquals(listOf(selected, earlier), reopened.loadRecycleBin())
+        assertEquals(listOf(earlier.uri), reopened.pendingDeletionUris())
+    }
 
     private suspend fun mixedSelectionKeepsPendingUnknown(outcome: String) {
         val records = MemoryRecycleBinStorage()

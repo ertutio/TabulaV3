@@ -323,7 +323,7 @@ private fun AlbumGridItem(
         
         // 标题
         Text(
-            text = album.name,
+            text = album.displayName,
             color = textColor,
             fontSize = 16.sp,
             fontWeight = FontWeight.Medium,

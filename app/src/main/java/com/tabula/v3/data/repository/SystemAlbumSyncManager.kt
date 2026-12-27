@@ -22,6 +22,11 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
@@ -316,12 +321,19 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
      */
     suspend fun deleteBucket(relativePath: String): Boolean = withContext(Dispatchers.IO) {
         try {
-            val externalStorage = Environment.getExternalStorageDirectory()
-            val root = File(externalStorage, "${Environment.DIRECTORY_PICTURES}/$TABULA_ALBUMS_FOLDER")
-            deleteEmptyAlbumDirectory(root, File(externalStorage, relativePath))
+            val directory = emptyAlbumDirectory(relativePath)
+            deleteEmptyAlbumDirectory(directory.root, directory.album)
         } catch (e: Exception) {
             Log.e(TAG, "Error deleting bucket: $relativePath", e)
             false
+        }
+    }
+
+    internal fun emptyAlbumDirectory(relativePath: String): EmptyAlbumDirectory {
+        val storage = Environment.getExternalStorageDirectory()
+        val root = File(storage, "${Environment.DIRECTORY_PICTURES}/$TABULA_ALBUMS_FOLDER")
+        return EmptyAlbumDirectory(root, File(storage, relativePath)) {
+            Environment.getExternalStorageState(storage) == Environment.MEDIA_MOUNTED
         }
     }
 
@@ -390,13 +402,15 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
         imageUri: Uri,
         albumName: String,
         displayName: String? = null,
-        copyTarget: AlbumCopyTarget? = null
+        copyTarget: AlbumCopyTarget? = null,
+        confirmSelection: (suspend () -> Boolean)? = null
     ): CopyResult? {
         if (BuildConfig.DEBUG && debugForceArchiveCopyFailure) {
             Log.w(TAG, "debug: forced archive copy failure (T01-UIFEEDBACK probe)")
             return null
         }
-        return copyImageToSystemAlbum(imageUri, albumName, displayName, copyTarget).toCopyResultOrNull()
+        return copyImageToSystemAlbum(imageUri, albumName, displayName, copyTarget,
+            confirmSelection = confirmSelection).toCopyResultOrNull()
     }
 
     /**
@@ -423,11 +437,20 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
      * 任何失败（不可读、内容不一致、长度不符、异常）都按"未验证"处理；
      * 取消不吞——CancellationException 向上抛。
      */
-    suspend fun verifyCopyIntegrity(sourceUri: Uri, destinationUri: Uri): Boolean = withContext(Dispatchers.IO) {
+    suspend fun verifyCopyIntegrity(
+        sourceUri: Uri,
+        destinationUri: Uri,
+        archived: CopyEvidenceEntry? = null
+    ): Boolean = withContext(Dispatchers.IO) {
         try {
             if (!isIndependentExistingCopy(sourceUri, destinationUri)) return@withContext false
             val sourceDigest = readContentDigest(sourceUri, null) ?: return@withContext false
             if (sourceDigest.byteCount == 0L) return@withContext false
+            // Two equal replacement files are not proof of the original archive.
+            if (archived != null && (archived.destinationUri != destinationUri.toString() ||
+                    archived.byteCount != sourceDigest.byteCount ||
+                    !archived.sha256Hex.equals(sourceDigest.sha256.toSha256Hex(), ignoreCase = true))
+            ) return@withContext false
             val destinationDigest = readContentDigest(destinationUri, sourceDigest.byteCount)
                 ?: return@withContext false
             sameDigest(sourceDigest, destinationDigest)
@@ -470,12 +493,14 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
         albumName: String,
         displayName: String? = null,
         copyTarget: AlbumCopyTarget? = null,
-        allowAmbiguousReuse: Boolean = false
+        allowAmbiguousReuse: Boolean = false,
+        confirmSelection: (suspend () -> Boolean)? = null
     ): CopyOutcome = copyMutex.withLock {
         val ownedTarget = OwnedCopyTargetHolder()
         try {
             val result = withContext(Dispatchers.IO) {
                 currentCoroutineContext().ensureActive()
+                if (confirmSelection?.invoke() == false) return@withContext CopyOutcome.Failed
                 val target = copyTarget ?: lookupCopyTarget(albumName)
                 val volume = target.volumeName
                 val path = target.relativePath?.trimEnd('/')
@@ -489,7 +514,8 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
                     ?: "IMG_${System.currentTimeMillis()}.jpg"
 
                 // minSdk 31 >= Q: every copy goes through the verified MediaStore transaction.
-                copyImageUsingMediaStore(imageUri, volume, "$path/", fileName, ownedTarget, allowInsert = !target.ambiguous)
+                copyImageUsingMediaStore(imageUri, volume, "$path/", fileName, ownedTarget, allowInsert = !target.ambiguous,
+                    confirmSelection = confirmSelection)
             }
             // Keep ownership until withContext has delivered its result. Cancellation while
             // dispatching the result is handled by the outer catch below.
@@ -751,7 +777,8 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
         targetRelativePath: String,
         fileName: String,
         ownedTarget: OwnedCopyTargetHolder,
-        allowInsert: Boolean
+        allowInsert: Boolean,
+        confirmSelection: (suspend () -> Boolean)?
     ): CopyOutcome {
         var targetUri: Uri? = null
         var insertAttempted = false
@@ -789,6 +816,7 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
                     if (candidateDigest != null && sameDigest(candidateDigest, verifiedSourceDigest) &&
                         resolveCopyTargetKey(candidate.uri, targetVolume, targetRelativePath, 0) == candidate.key
                     ) {
+                        if (confirmSelection?.invoke() == false) return CopyOutcome.Failed
                         return CopyOutcome.Reused(
                             candidate.uri,
                             verifiedSourceDigest.byteCount,
@@ -815,6 +843,7 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
 
+            if (confirmSelection?.invoke() == false) return CopyOutcome.Failed
             insertAttempted = true
             targetUri = contentResolver.insert(collection, values)
             if (targetUri == null) {
@@ -865,6 +894,9 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
             }
 
             currentCoroutineContext().ensureActive()
+            // Digesting a large file may outlive the selected album. Throw here so
+            // only the proven, still-pending row is rolled back on failure.
+            if (confirmSelection?.invoke() == false) throw IOException("Archive selection changed before publishing")
             val publishValues = ContentValues().apply {
                 put(MediaStore.Images.Media.IS_PENDING, 0)
                 put(MediaStore.Images.Media.DATE_TAKEN, effectiveDateTaken)
@@ -957,12 +989,19 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
         return null
     }
 
-    private fun resolveMediaItemKey(uri: Uri): MediaItemKey? {
-        val projection = arrayOf(MediaStore.Images.Media._ID, MediaStore.MediaColumns.VOLUME_NAME)
+    internal fun resolveMediaItemKey(uri: Uri): MediaItemKey? {
+        val projection = arrayOf(MediaStore.Images.Media._ID, MediaStore.MediaColumns.VOLUME_NAME,
+            MediaStore.MediaColumns.IS_PENDING, MediaStore.MediaColumns.IS_TRASHED)
         for (queryUri in mediaStoreQueryUris(uri)) {
             try {
                 val key = contentResolver.query(queryUri, projection, null, null, null)?.use { cursor ->
-                    if (cursor.moveToFirst()) mediaStoreItemKey(cursor) else null
+                    if (!cursor.moveToFirst() || cursor.count != 1 ||
+                        nullableLong(cursor, MediaStore.MediaColumns.IS_PENDING) == 1L ||
+                        nullableLong(cursor, MediaStore.MediaColumns.IS_TRASHED) == 1L
+                    ) null else mediaStoreItemKey(cursor)?.takeIf {
+                        val expected = mediaItemKeyFromUri(uri)
+                        expected == null || expected == it
+                    }
                 }
                 if (key != null) return key
             } catch (e: CancellationException) {
@@ -1503,7 +1542,16 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
         try {
             val result = withContext(Dispatchers.IO) {
                 currentCoroutineContext().ensureActive()
-                val relativePath = getAlbumRelativePath(albumName)
+                // Creation is never an implicit alias for a same-name system folder.
+                require(albumName.isNotBlank() && albumName == albumName.trim() &&
+                    albumName != "." && albumName != ".." &&
+                    albumName.none { it in "\\/:*?\"<>|" || it.isISOControl() })
+                val existing = contentResolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI, arrayOf(MediaStore.Images.Media._ID),
+                    "${MediaStore.Images.Media.BUCKET_DISPLAY_NAME} = ?", arrayOf(albumName), null
+                )?.use { it.moveToFirst() }
+                if (existing != false) throw IOException("Cannot confirm a new album name")
+                val relativePath = "${Environment.DIRECTORY_PICTURES}/$TABULA_ALBUMS_FOLDER/$albumName"
                 // API 37 cannot delete the published dot-prefixed placeholder; use a normal name.
                 val values = ContentValues().apply {
                     put(MediaStore.Images.Media.DISPLAY_NAME, "tabula_placeholder_${System.currentTimeMillis()}.jpg")
@@ -1569,6 +1617,51 @@ class SystemAlbumSyncManager private constructor(private val context: Context) {
             }
         }
         return null
+    }
+}
+
+internal class EmptyAlbumDirectory(
+    val root: File,
+    val album: File,
+    private val fileKey: (Path) -> Any? = {
+        Files.readAttributes(it, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey()
+    },
+    private val mounted: () -> Boolean
+) {
+    data class ParentIdentity(val canonicalPath: Path, val fileKey: Any)
+
+    fun parentIdentity(): ParentIdentity? {
+        return try {
+            if (!mounted() || album.parentFile != root || album.name == "." || album.name == "..") return null
+            val path = root.toPath()
+            if (!Files.isDirectory(path, NOFOLLOW_LINKS)) return null
+            val canonical = path.toRealPath()
+            val key = fileKey(path) ?: return null
+            ParentIdentity(canonical, key)
+        } catch (_: IOException) {
+            null
+        } catch (_: SecurityException) {
+            null
+        }
+    }
+
+    fun isVerifiedAbsent(parent: ParentIdentity): Boolean {
+        if (parentIdentity() != parent) return false
+        return try {
+            // Opening the parent must succeed. Access denied or a missing mount is not absence.
+            Files.newDirectoryStream(root.toPath()).use {
+                try {
+                    Files.readAttributes(album.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+                    false
+                } catch (_: NoSuchFileException) {
+                    parentIdentity() == parent
+                }
+            }
+        } catch (_: IOException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
     }
 }
 

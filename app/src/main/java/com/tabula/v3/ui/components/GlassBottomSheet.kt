@@ -1,6 +1,9 @@
 package com.tabula.v3.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -56,24 +59,15 @@ fun GlassBottomSheet(
     config: GlassBottomSheetConfig = GlassBottomSheetConfig(),
     content: @Composable () -> Unit
 ) {
-    val isLiquidGlassEnabled = LocalLiquidGlassEnabled.current
+    val isLiquidGlassEnabled = regularEnabled()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     
-    // 液态玻璃模式下使用更不透明的背景，确保可读性
-    val effectiveContainerColor = if (isLiquidGlassEnabled) {
-        if (isDarkTheme) {
-            Color(0xFF1C1C1E).copy(alpha = config.glassBackgroundAlpha)
-        } else {
-            Color(0xFFF2F2F7).copy(alpha = config.glassBackgroundAlpha)
-        }
-    } else {
-        containerColor
-    }
-    
+    val surface = if (isDarkTheme) Color(0xFF1B2331) else Color(0xFFF5F8FF)
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = if (isLiquidGlassEnabled) Color.Transparent else containerColor,
+        containerColor = if (isLiquidGlassEnabled) surface.copy(alpha = config.glassBackgroundAlpha.coerceIn(.97f, 1f)) else containerColor,
         shape = RoundedCornerShape(topStart = config.cornerRadius.dp, topEnd = config.cornerRadius.dp),
         dragHandle = {
             // 自定义拖拽手柄
@@ -90,48 +84,15 @@ fun GlassBottomSheet(
         }
     ) {
         if (isLiquidGlassEnabled) {
-            // 液态玻璃模式：使用玻璃容器
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(topStart = config.cornerRadius.dp, topEnd = config.cornerRadius.dp))
+            Column(
+                Modifier.fillMaxWidth()
+                    .background(Brush.verticalGradient(listOf(regularAccent().copy(.08f), Color.Transparent)))
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 24.dp)
             ) {
-                // 不透明背景层（确保可读性）
-                Box(
-                    modifier = Modifier
-                        .matchParentSize()
-                        .background(effectiveContainerColor)
-                )
-                
-                // 玻璃效果层
-                PhysicalLiquidGlassBox(
-                    modifier = Modifier.fillMaxWidth(),
-                    config = PhysicalLiquidGlassConfig.iOSCleanGlass.copy(
-                        cornerRadius = config.cornerRadius.dp,
-                        surfaceAlpha = 0.12f,
-                        tintStrength = 0.08f,
-                        topRimLightAlpha = 0.35f,
-                        bottomInnerHighlightAlpha = 0f,
-                        topInnerDarkAlpha = 0f
-                    ),
-                    contentAlignment = Alignment.TopStart
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 32.dp)
-                    ) {
-                        Text(
-                            text = title,
-                            style = MaterialTheme.typography.titleMedium.copy(
-                                fontWeight = FontWeight.Bold
-                            ),
-                            color = textColor,
-                            modifier = Modifier.padding(horizontal = 24.dp, vertical = 16.dp)
-                        )
-                        content()
-                    }
-                }
+                Text(title, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = textColor, modifier = Modifier.padding(horizontal = 24.dp, vertical = 16.dp))
+                content()
             }
         } else {
             // 普通模式：标准样式

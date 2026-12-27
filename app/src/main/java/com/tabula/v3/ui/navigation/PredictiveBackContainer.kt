@@ -6,6 +6,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -16,6 +17,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.invisibleToUser
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.draw.drawWithContent
@@ -43,6 +52,7 @@ import kotlinx.coroutines.flow.Flow
  * @param backgroundContent 背景内容（返回后显示的页面）
  * @param foregroundContent 前景内容（当前页面）
  */
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun PredictiveBackContainer(
     currentScreen: AppScreen,
@@ -188,6 +198,20 @@ fun PredictiveBackContainer(
     // 如果需要在屏幕外开始（LaunchedEffect 还没执行），使用 1.0
     val effectiveEnterValue = if (needsOffScreenStart) 1f else enterValue
 
+    // Keep the returning page composed (including its scroll position) but
+    // never offer its actions to TalkBack or keyboard users behind this page.
+    // The route stays covered through a cancelled back gesture.
+    val covered = currentScreen != AppScreen.DECK
+    val focusManager = LocalFocusManager.current
+    val foreground = remember { FocusRequester() }
+    var backgroundHasFocus by remember { mutableStateOf(false) }
+    LaunchedEffect(covered, backgroundHasFocus) {
+        if (covered && backgroundHasFocus) {
+            focusManager.clearFocus(force = true)
+            foreground.requestFocus()
+        }
+    }
+
     // 根容器背景设为黑色（兜底）
     Box(
         modifier = Modifier
@@ -199,6 +223,14 @@ fun PredictiveBackContainer(
             modifier = Modifier
                 .fillMaxSize()
                 .zIndex(0f)
+                .then(if (covered) Modifier.clearAndSetSemantics { invisibleToUser() } else Modifier)
+                .onFocusChanged { backgroundHasFocus = it.hasFocus }
+                .focusProperties {
+                    // Cancelling entry also cancels Tab from an unfocused root.
+                    // Route it to this page's first available control instead.
+                    enter = { if (covered) foreground else FocusRequester.Default }
+                }
+                .focusGroup()
         ) {
             // 暂存清理列表只在凑一批返回动画期间可见，避免在 OCR 时同时加载两页缩略图。
             if (currentScreen != AppScreen.INTENT_BATCH || isAnimating) {
@@ -239,6 +271,8 @@ fun PredictiveBackContainer(
                 modifier = Modifier
                     .fillMaxSize()
                     .zIndex(1f)
+                    .focusRequester(foreground)
+                    .focusGroup()
                     .graphicsLayer {
                         this.translationX = translationX
                         

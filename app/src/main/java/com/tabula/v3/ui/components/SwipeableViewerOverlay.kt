@@ -33,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -65,6 +66,7 @@ import com.tabula.v3.data.repository.mediaIdentityKey
 import com.tabula.v3.di.CoilSetup
 import com.tabula.v3.ui.util.findActivity
 import com.tabula.v3.ui.util.gridThumbnailCacheKey
+import com.tabula.v3.ui.util.viewerHdRequest
 import com.tabula.v3.ui.util.rememberImageFeatures
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -107,7 +109,8 @@ fun SwipeableViewerOverlay(
     showHdr: Boolean = false,
     showMotionPhoto: Boolean = false,
     playMotionSound: Boolean = true,
-    motionSoundVolume: Int = 100
+    motionSoundVolume: Int = 100,
+    onCurrentImageChanged: ((ImageFile) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -159,6 +162,9 @@ fun SwipeableViewerOverlay(
         currentPageZoom = 1f
     }
     val currentImage = images.getOrNull(currentIndex)
+    if (onCurrentImageChanged != null && currentImage != null) {
+        SideEffect { onCurrentImageChanged(currentImage) }
+    }
 
     // 使用当前图片计算目标位置
     val imageAspectRatio = currentImage?.let { 
@@ -415,7 +421,7 @@ private fun SwipeableImagePage(
     
     // 缩略图缓存键（C1/T03-THUMBKEY）：与网格共用 grid_ 命名空间——身份 +
     // 内容版本，跨卷同 ID 不串图、编辑后重载；首开温命中网格缩略图。
-    val thumbnailCacheKey = remember(image.id, image.dateModified) {
+    val thumbnailCacheKey = remember(image) {
         gridThumbnailCacheKey("grid_", image)
     }
 
@@ -710,13 +716,7 @@ private fun SwipeableImagePage(
             // 否则 TextureView 会覆盖底层的 HDR 图片，导致 HDR 效果消失
             Box(modifier = Modifier.fillMaxSize()) {
                 AsyncImage(
-                    model = ImageRequest.Builder(context)
-                        .data(image.uri)
-                        .size(hdTargetSize)
-                        .precision(Precision.INEXACT)
-                        .crossfade(200)
-                        .bitmapConfig(Bitmap.Config.ARGB_8888)
-                        .build(),
+                    model = viewerHdRequest(context, image, hdTargetSize),
                     contentDescription = image.displayName,
                     imageLoader = imageLoader,
                     contentScale = ContentScale.Fit,

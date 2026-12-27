@@ -184,6 +184,8 @@ fun AlbumCleanupBottomSheet(
     selectedMonthId: String? = null,
     onSelectMonth: ((MonthInfo) -> Unit)? = null,
     onStartMonthCleanup: (() -> Unit)? = null,
+    resumed: Boolean = false,
+    onReplace: (() -> Unit)? = null,
     onResetAndStartMonthCleanup: ((MonthInfo) -> Unit)? = null  // 重置并重新开始月份清理（用于已完成的月份）
 ) {
     val isDarkTheme = LocalIsDarkTheme.current
@@ -275,15 +277,21 @@ fun AlbumCleanupBottomSheet(
                 .fillMaxWidth()
                 .padding(bottom = maxOf(navigationBarPadding, 16.dp))  // 沉浸式：内容底部留出导航栏安全距离，最小16dp
         ) {
-            // 标题
-            Text(
-                text = "选择图集进行整理",
-                style = MaterialTheme.typography.titleLarge.copy(
-                    fontWeight = FontWeight.Bold
-                ),
-                color = textColor,
-                modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp)
+            ) {
+                Text(
+                    text = if (resumed) "已续接上次整理" else "选择图集进行整理",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = textColor,
+                    modifier = Modifier.weight(1f).padding(vertical = 8.dp)
+                )
+                if (onReplace != null) {
+                    androidx.compose.material3.TextButton(onClick = onReplace) { Text("换一批") }
+                }
+            }
             
             Spacer(modifier = Modifier.height(4.dp))
             
@@ -513,7 +521,7 @@ fun AlbumCleanupBottomSheet(
     
     // 重新整理确认弹窗（支持图集和月份）
     if (showResetConfirmDialog && (pendingResetAlbum != null || pendingResetMonth != null)) {
-        val targetName = pendingResetAlbum?.name ?: pendingResetMonth?.displayName ?: ""
+        val targetName = pendingResetAlbum?.displayName ?: pendingResetMonth?.displayName ?: ""
         val isMonthReset = pendingResetMonth != null
         
         AlertDialog(
@@ -665,7 +673,7 @@ private fun AlbumCleanupItem(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = album.name.take(1),
+                        text = album.displayName.take(1),
                         color = albumColor,
                         fontWeight = FontWeight.Bold,
                         fontSize = 20.sp
@@ -681,7 +689,7 @@ private fun AlbumCleanupItem(
             modifier = Modifier.weight(1f)
         ) {
             Text(
-                text = album.name,
+                text = album.displayName,
                 color = textColor,
                 fontWeight = FontWeight.Medium,
                 fontSize = 16.sp,

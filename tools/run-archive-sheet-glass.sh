@@ -40,7 +40,7 @@ if [ "$ARCHIVE_MODE" = paired ]; then
   test "$(grep -c "^off round=" evidence/measurements/scrolls.txt)" -eq 3
   test "$(grep -c "^on round=" evidence/measurements/scrolls.txt)" -eq 3
   timeout 360s adb shell am instrument -w -r -e class com.tabula.v3.ArchiveSheetGlassDeviceTest "$runner" > evidence/component-instrumentation.txt 2>&1
-  grep -Fx 'OK (4 tests)' evidence/component-instrumentation.txt
+  grep -Fx 'OK (6 tests)' evidence/component-instrumentation.txt
 else
   test "$(grep -c "^off round=" evidence/measurements/scrolls.txt)" -eq 1
 fi

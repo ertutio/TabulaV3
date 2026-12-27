@@ -14,7 +14,7 @@ import java.util.concurrent.CountDownLatch
  * 目的：StaleScanLateReturnDeviceTest 需要"旧扫描已进入读取且读取已返回、
  * 结果在手上停在可控位"的确定性注入窗——生产 load（loadAllData 毫秒级）无
  * 自然注入点。本钩子在 loadAndApplyMediaSnapshot 的 withContext(Dispatchers.IO)
- * 块内部（albumManager.initialize 之后、Pair 投影返回之前）提供一个一次性
+ * 块内部（图集推导之后、提交图库和图集之前）提供一个一次性
  * 暂停点：武装后首个到达的扫描在此挂起，测试完成真实权限变化与新扫描提交后
  * 再释放，使"旧读取确实返回但提交被恢复期取消检查拦截"的竞态形态在真实生产
  * 链上成立。
@@ -46,6 +46,18 @@ import java.util.concurrent.CountDownLatch
  */
 object MediaLoadTestHook {
     private const val TAG = "MediaLoadTestHook"
+    private val failOnce = java.util.concurrent.atomic.AtomicBoolean()
+
+    /** Fail the next real load before opening MediaStore, without modifying files or permissions. */
+    internal fun failNextRead() {
+        if (BuildConfig.DEBUG) failOnce.set(true)
+    }
+
+    internal fun beforeRead() {
+        if (BuildConfig.DEBUG && failOnce.compareAndSet(true, false)) {
+            throw java.io.IOException("Injected library query failure")
+        }
+    }
 
     @Volatile private var gate: CountDownLatch? = null
     @Volatile private var gateArmed = false
@@ -80,6 +92,7 @@ object MediaLoadTestHook {
     /** 测试生命周期复位：释放旧等待者并清除尚未消费的武装态。 */
     fun reset() {
         if (!BuildConfig.DEBUG) return
+        failOnce.set(false)
         val previousGate = synchronized(this) {
             val previous = gate
             gate = null

@@ -915,7 +915,7 @@ private fun TagOrderItem(
                         .diskCacheKey(gridThumbnailCacheKey("tag_cover_", tagCoverImage))
                         .allowHardware(true)
                         .build(),
-                    contentDescription = album.name,
+                    contentDescription = album.displayName,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                 )
@@ -936,7 +936,7 @@ private fun TagOrderItem(
                 .alpha(itemAlpha)
         ) {
             Text(
-                text = album.name,
+                text = album.displayName,
                 style = MaterialTheme.typography.bodyLarge.copy(
                     fontWeight = FontWeight.Medium,
                     fontSize = 15.sp
@@ -1020,7 +1020,7 @@ private fun ExcludeAlbumItem(
                         .diskCacheKey(gridThumbnailCacheKey("exclude_cover_", excludeCoverImage))
                         .allowHardware(true)
                         .build(),
-                    contentDescription = album.name,
+                    contentDescription = album.displayName,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                 )
@@ -1034,7 +1034,7 @@ private fun ExcludeAlbumItem(
         // 图集信息
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = album.name,
+                text = album.displayName,
                 style = MaterialTheme.typography.bodyLarge.copy(
                     fontWeight = FontWeight.Medium,
                     fontSize = 15.sp

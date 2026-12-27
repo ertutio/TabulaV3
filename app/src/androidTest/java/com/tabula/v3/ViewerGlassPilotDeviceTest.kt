@@ -42,6 +42,7 @@ class ViewerGlassPilotDeviceTest : ViewerGlassDeviceFixture() {
         startDeck(glassEnabled = false, FixtureTone.BRIGHT)
         openCard()
 
+        assertNull(control("材质 · 基线"))
         assertNull("Disabled pilot must not add a close control", control("关闭"))
         waitForControlAction("分享当前照片")
         val audit = waitForAudit { it["reason"] == "DISABLED" }
@@ -93,7 +94,7 @@ class ViewerGlassPilotDeviceTest : ViewerGlassDeviceFixture() {
 abstract class ViewerGlassDeviceFixture {
     protected val ins = InstrumentationRegistry.getInstrumentation()
     protected val ctx = ins.targetContext
-    private val prefs = AppPreferences(ctx)
+    protected val prefs = AppPreferences(ctx)
     protected lateinit var activity: Activity
     private var restorePreferences: (() -> Unit)? = null
     private var restoreAlbumFilter: (() -> Unit)? = null
@@ -103,7 +104,7 @@ abstract class ViewerGlassDeviceFixture {
     protected enum class FixtureTone(val aspectMultiplier: Float) {
         BRIGHT(0.90f),
         DARK(1.00f),
-        HIGH_CONTRAST(1.10f)
+        HIGH_CONTRAST(1.10f), TEXT(1f), FOREST(1f), WIDE(3.65f)
     }
 
     protected data class PhotoFixture(
@@ -159,7 +160,7 @@ abstract class ViewerGlassDeviceFixture {
             otherAlbums.forEach { albumManager.setAlbumExcludedFromRecommend(it, true) }
         }
 
-        tones.forEach(::insertPhoto)
+        tones.forEachIndexed { index, tone -> insertPhoto(tone, if (tones.size > 20) "$fixtureAlbum-${index / 4}" else fixtureAlbum) }
         await("fixtures to be indexed", 30_000) {
             val images = runBlocking { repository.loadAllData().allImages }
             inserted.all { fixture -> images.any { it.uri == fixture.uri } }
@@ -340,7 +341,7 @@ abstract class ViewerGlassDeviceFixture {
         touch(down, MotionEvent.ACTION_UP, x, y)
     }
 
-    private fun swipe(fromX: Int, fromY: Int, toX: Int, toY: Int) {
+    protected fun swipe(fromX: Int, fromY: Int, toX: Int, toY: Int) {
         val down = SystemClock.uptimeMillis()
         touch(down, MotionEvent.ACTION_DOWN, fromX, fromY)
         val steps = 12
@@ -353,7 +354,7 @@ abstract class ViewerGlassDeviceFixture {
         touch(down, MotionEvent.ACTION_UP, toX, toY)
     }
 
-    private fun touch(down: Long, action: Int, x: Int, y: Int) {
+    protected fun touch(down: Long, action: Int, x: Int, y: Int) {
         val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x.toFloat(), y.toFloat(), 0)
         try {
             event.source = InputDevice.SOURCE_TOUCHSCREEN
@@ -366,7 +367,7 @@ abstract class ViewerGlassDeviceFixture {
     private fun fixtureCards(): List<AccessibilityNodeInfo> = nodes()
         .filter { node -> inserted.any { it.name == node.contentDescription?.toString() } && node.isVisibleToUser }
 
-    private fun foregroundCard(): AccessibilityNodeInfo? = fixtureCards()
+    protected fun foregroundCard(): AccessibilityNodeInfo? = fixtureCards()
         .maxByOrNull { bounds(it).let { rect -> rect.width() * rect.height() } }
 
     private fun cardBounds(): Rect? = foregroundCard()?.let(::bounds)
@@ -379,7 +380,7 @@ abstract class ViewerGlassDeviceFixture {
 
     private fun descriptions(): List<String> = nodes().mapNotNull { it.contentDescription?.toString() }
 
-    private fun nodes(): List<AccessibilityNodeInfo> = buildList {
+    protected fun nodes(): List<AccessibilityNodeInfo> = buildList {
         fun visit(node: AccessibilityNodeInfo) {
             add(node)
             for (index in 0 until node.childCount) node.getChild(index)?.let(::visit)
@@ -401,14 +402,14 @@ abstract class ViewerGlassDeviceFixture {
         error("Timed out waiting for $description. ${diagnostics()} UI=${descriptions()}")
     }
 
-    private fun insertPhoto(tone: FixtureTone) {
+    private fun insertPhoto(tone: FixtureTone, album: String) {
         val name = "glass-device-${tone.name.lowercase()}-${UUID.randomUUID()}.png"
         val uri = requireNotNull(ctx.contentResolver.insert(
             MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
             ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                 put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/$fixtureAlbum/")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/$album/")
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
         ))
@@ -430,6 +431,27 @@ abstract class ViewerGlassDeviceFixture {
                     canvas.drawColor(Color.rgb(12, 20, 46))
                     paint.color = Color.rgb(40, 53, 82)
                     for (y in 0 until height step 64) canvas.drawRect(0f, y.toFloat(), width.toFloat(), y + 12f, paint)
+                }
+                FixtureTone.TEXT -> {
+                    canvas.drawColor(Color.WHITE)
+                    paint.textSize = 22f
+                    paint.color = Color.BLACK
+                    for (y in 20..height step 27) canvas.drawText("Tabula / 明暗细节 0123456789  ".repeat(5), 0f, y.toFloat(), paint)
+                }
+                FixtureTone.FOREST, FixtureTone.WIDE -> {
+                    val random = kotlin.random.Random(93)
+                    canvas.drawColor(Color.rgb(36, 70, 58))
+                    repeat(width * 14) {
+                        val toneValue = random.nextInt(25, 177)
+                        paint.color = Color.argb(185, toneValue, toneValue + 47, toneValue / 2)
+                        val x = random.nextFloat() * width
+                        val y = random.nextFloat() * height
+                        val r = random.nextFloat() * 23 + 2
+                        canvas.save()
+                        canvas.rotate(random.nextFloat() * 180, x, y)
+                        canvas.drawOval(x-r, y-r/3, x+r, y+r/3, paint)
+                        canvas.restore()
+                    }
                 }
                 FixtureTone.HIGH_CONTRAST -> {
                     canvas.drawColor(Color.WHITE)

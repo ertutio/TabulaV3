@@ -14,6 +14,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tabula.v3.data.preferences.AppPreferences
+import com.tabula.v3.data.repository.DeckCheckpointStore
 import com.tabula.v3.data.preferences.CardStyleMode
 import com.tabula.v3.data.preferences.RecommendMode
 import com.tabula.v3.data.preferences.SwipeStyle
@@ -152,6 +153,8 @@ class CardLiveBadgeRealDeckDeviceTest {
         prefs.liquidGlassLabEnabled = enabled
         val label = "${style.name.lowercase()}-${theme.name.lowercase()}-${if (enabled) "on" else "off"}"
         val expected = enabled && Build.VERSION.SDK_INT >= 35
+        // Each comparison needs both fixtures, not the previous run's remaining card.
+        DeckCheckpointStore.get(context).save(prefs.recommendMode, emptyList())
         return ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             val screenOffset = IntArray(2)
             scenario.onActivity { activity ->

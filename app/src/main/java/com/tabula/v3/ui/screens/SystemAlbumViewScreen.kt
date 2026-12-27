@@ -81,7 +81,7 @@ fun SystemAlbumViewScreen(
     val textColor = if (isDarkTheme) Color.White else Color(0xFF1C1C1E)
     val secondaryTextColor = if (isDarkTheme) Color(0xFF8E8E93) else Color(0xFF8E8E93)
 
-    var viewerState by remember { mutableStateOf<SwipeableViewerState?>(null) }
+    var viewerState by remember(albumName, images) { mutableStateOf<SwipeableViewerState?>(null) }
     val gridState = rememberLazyGridState()
 
     // 返回拦截

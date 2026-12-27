@@ -1,5 +1,18 @@
 package com.tabula.v3.ui.components
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.Style
+import androidx.compose.material3.Icon
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
@@ -38,8 +51,13 @@ import com.tabula.v3.ui.util.HapticFeedback
 fun ModeToggle(
     isAlbumMode: Boolean,
     onModeChange: (Boolean) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    photo: android.graphics.Bitmap? = null
 ) {
+    if (LocalLiquidGlassEnabled.current) {
+        RegularNavigation(isAlbumMode, onModeChange, modifier, photo)
+        return
+    }
     val context = LocalContext.current
     val isDarkTheme = LocalIsDarkTheme.current
     
@@ -89,7 +107,7 @@ fun ModeToggle(
     }
     
     val textColor = if (isDarkTheme) Color.White else Color.Black
-    val unselectedTextColor = if (isDarkTheme) Color.Gray else Color.Gray
+    val unselectedTextColor = Color.Gray
 
     // 滑块动画
     val segmentWidth = 80.dp
@@ -205,4 +223,51 @@ fun ModeToggle(
         }
     }
 }
-
+@Composable
+private fun RegularNavigation(album: Boolean, change: (Boolean) -> Unit, modifier: Modifier, photo: android.graphics.Bitmap?) {
+    val dark = LocalIsDarkTheme.current
+    val context = LocalContext.current
+    val width = (100 * LocalDensity.current.fontScale.coerceIn(1f,1.35f)).dp
+    val pill = RoundedCornerShape(50)
+    val ink = if (dark) Color.White else Color(0xFF142039)
+    val accent = if (dark) Color(0xFFB6D9FF) else Color(0xFF084C9B)
+    val target = if (album) 1f else 0f
+    val progress by animateFloatAsState(target, spring(.93f, 460f), label = "homeMode")
+    val move = android.animation.ValueAnimator.areAnimatorsEnabled()
+    Box(modifier.widthIn(max = width * 2 + 10.dp).regularPanel(photo, 50.dp).padding(5.dp)) {
+        val direction = if (androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Ltr) 1 else -1
+        Box(Modifier.matchParentSize().graphicsLayer {
+            translationX = direction * (if (move) progress else target) * size.width / 2
+        }) {
+            Box(Modifier.fillMaxHeight().fillMaxWidth(.5f).shadow(3.dp,pill)
+                .background(Brush.verticalGradient(if (dark) listOf(Color(0xFF415672), Color(0xFF2D405C))
+                    else listOf(Color.White, Color(0xFFE5F1FF))),pill)
+                .border(1.dp, accent.copy(.26f),pill))
+        }
+        Row(Modifier.selectableGroup()) {
+            for (gallery in listOf(false,true)) {
+                val selected = album == gallery
+                val press = remember { RegularPress() }
+                val tint = if (selected) accent else ink.copy(.82f)
+                Box(Modifier.weight(1f).heightIn(min = 48.dp)
+                    .then(press.observe(true)).selectable(selected, press.source, null, role = Role.Tab) {
+                        if (gallery != album) {
+                            HapticFeedback.lightTap(context)
+                            change(gallery)
+                        }
+                    }, contentAlignment = Alignment.Center) {
+                    Box(Modifier.matchParentSize().then(press.surface(40.dp, light = !dark))
+                        .background(tint.copy(.025f),pill))
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (LocalDensity.current.fontScale <= 1.4f) {
+                            Icon(if (gallery) Icons.Outlined.GridView else Icons.Outlined.Style,
+                                null,Modifier.size(19.dp),tint = tint)
+                        }
+                        Text(if (gallery) "图库" else "卡片",color = tint, fontSize = 15.sp,
+                            maxLines = 1, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium)
+                    }
+                }
+            }
+        }
+    }
+}

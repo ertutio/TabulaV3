@@ -72,7 +72,7 @@ import kotlin.math.abs
  * 边界 2（真实接线验证，2026-11-14 协调者定稿）：判据 10' 之后追加两循环——会话内
  *      shellScript 注入 fpf-n2/fpf-n3（ensureG3Fixture 同款 base64 文本通道）→
  *      Home→2s→am start（ON_RESUME→权限修订重查+重扫描，MainActivity 生产链）→
- *      退出清理（真实 sheet onSwitchToGlobal 清批+重取）→ 生产批次日志池集相等断言
+ *      退出清理并确认「换一批」→ 生产批次日志池集相等断言
  *      （新成员入池+既有无丢失+回收站行不入池）+ deck 窗口 displayName 节点截止
  *      轮询（同批次有界水平遍历）→ 全集无重复 → 哨兵 s1 shell 面存活 → 用例末 shell 清理
  *      n2/n3 行+文件。如实登记：旧读取"晚返回"的确定性构造设备层不可行（生产 load
@@ -116,8 +116,8 @@ class FullPartialFullPhase3Test {
     /** 消费观察截止（每循环）：批次日志收敛（重扫提交）+ deck 节点洗牌位命中。 */
     private val B2_CONSUME_DEADLINE_MS = 90_000L
 
-    /** 生产全局批次重取日志锚（DeckScreen.logBatchRows，batch-site-3 = 首批重取路径）。 */
-    private val B2_BATCH_LOG_ANCHOR = "currentBatch<-[batch-site-3]:"
+    /** 生产全局批次重取日志锚（DeckScreen.logBatchRows，batch-site-5 = 确认换批路径）。 */
+    private val B2_BATCH_LOG_ANCHOR = "currentBatch<-[batch-site-5]:"
 
     @Before fun setup() {
         // 依赖门（coord/notes-B2.md §7.3）：Phase2 未成功落盘（含 phase2Pid）则本阶段
@@ -339,7 +339,7 @@ class FullPartialFullPhase3Test {
             nodeSeen = false
             val marker = "b2-global-refetch-$tag-$cycles-${SystemClock.uptimeMillis()}"
             Log.i(TAG, marker)
-            FullPartialFullUi.exitCleanupViaSheet()
+            FullPartialFullUi.requestFreshGlobalBatch()
             val dump = ui.shell("logcat -d -s DeckScreen $TAG")
             lastBatchLine = dump.substringAfter(marker, "").lineSequence()
                 .lastOrNull { it.contains(B2_BATCH_LOG_ANCHOR) } ?: ""

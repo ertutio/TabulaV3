@@ -6,9 +6,12 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -71,6 +74,8 @@ private val iOS18SheetBackground = Color(0xFFF2F2F7)
  */
 @Composable
 fun OnboardingScreen(
+    glass: Boolean = false,
+    onStyle: (Boolean) -> Unit = {},
     onSkipToMain: () -> Unit,
     onPersonalize: () -> Unit
 ) {
@@ -102,6 +107,8 @@ fun OnboardingScreen(
                     0 -> OnboardingWelcomePage()
                     1 -> OnboardingGesturePage()
                     2 -> OnboardingReadyPage(
+                        glass = glass,
+                        onStyle = onStyle,
                         onPersonalize = {
                             HapticFeedback.heavyTap(context)
                             onPersonalize()
@@ -413,12 +420,15 @@ private fun OnboardingGestureIndicator(
  */
 @Composable
 private fun OnboardingReadyPage(
+    glass: Boolean,
+    onStyle: (Boolean) -> Unit,
     onPersonalize: () -> Unit,
     onSkip: () -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .then(if (android.os.Build.VERSION.SDK_INT >= 35) Modifier.verticalScroll(rememberScrollState()) else Modifier)
             .padding(horizontal = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -428,7 +438,7 @@ private fun OnboardingReadyPage(
         Image(
             painter = painterResource(id = R.drawable.ydcat2),
             contentDescription = "Tabula 期待表情",
-            modifier = Modifier.size(150.dp),
+            modifier = Modifier.size(if (android.os.Build.VERSION.SDK_INT >= 35) 96.dp else 150.dp),
             contentScale = ContentScale.Fit
         )
         
@@ -455,6 +465,11 @@ private fun OnboardingReadyPage(
         
         Spacer(modifier = Modifier.weight(1f))
         
+        if (android.os.Build.VERSION.SDK_INT >= 35) {
+            InterfaceStyleChoice(glass, iOS18TextPrimary, onStyle)
+            Spacer(Modifier.height(16.dp))
+        }
+
         // 底部按钮区域 - iOS 18 风格
         Column(
             modifier = Modifier
@@ -473,7 +488,7 @@ private fun OnboardingReadyPage(
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(50.dp)
+                    .defaultMinSize(minHeight = 50.dp)
             ) {
                 Text(
                     text = "个性化设置",
@@ -489,7 +504,7 @@ private fun OnboardingReadyPage(
                 onClick = onSkip,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(50.dp)
+                    .defaultMinSize(minHeight = 50.dp)
             ) {
                 Text(
                     text = "不了，直接使用",

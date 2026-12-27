@@ -10,6 +10,8 @@ import com.tabula.v3.data.preferences.AppPreferences
 import com.tabula.v3.data.preferences.RecommendMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 /**
@@ -69,7 +71,9 @@ class RecommendationEngine(
                 // 身份解析不能只看 deck：屏蔽、归类和软删除都可能使同 ID
                 // 的他卷照片暂时离池。合并本批输入，避免解析集合遗漏 deck 行；
                 // 迁移之外仍只按 filteredImages 抽样。
-                migrateLegacyPickRecords(identityCandidates + allImages)
+                legacyMigrations(identityCandidates, allImages).forEach { (id, key) ->
+                    preferences.migratePickRecordToIdentity(id, key)
+                }
                 getRandomWalkBatch(filteredImages, batchSize)
             }
             RecommendMode.SIMILAR -> {
@@ -96,53 +100,80 @@ class RecommendationEngine(
         val intentRanked: Boolean = false
     )
 
+    // Computing a recommendation can outlive the pool or the screen. No photo is
+    // "shown" until the caller accepts the result on its own dispatcher.
+    private data class Proposal(
+        val batch: BatchResult,
+        val intent: RoundIntentRules.Intent? = null,
+        val newKeys: List<String> = emptyList(),
+        val reset: Boolean = false,
+        val migrations: Map<Long, String> = emptyMap()
+    )
+
     suspend fun getRecommendedBatchWithGroup(
         allImages: List<ImageFile>,
         batchSize: Int,
         identityCandidates: List<ImageFile> = allImages,
         intentCandidates: List<com.tabula.v3.data.intent.IntentCandidate> = emptyList(),
-        alreadyShownIntentKeys: Set<String> = emptySet()
-    ): BatchResult = withContext(Dispatchers.IO) {
-        if (allImages.isEmpty()) return@withContext BatchResult(emptyList(), null)
-        val filteredImages = filterExcludedAlbums(allImages)
-        if (filteredImages.isEmpty()) return@withContext BatchResult(emptyList(), null)
-        if (intentCandidates.isNotEmpty()) {
-            val available = filteredImages.filterNot { it.mediaIdentityKey() in alreadyShownIntentKeys }
-            val ranked = com.tabula.v3.data.intent.HomeIntentRanker.rank(available, intentCandidates, batchSize)
-            if (ranked.isNotEmpty()) return@withContext BatchResult(ranked, null, intentRanked = true)
-        }
-
-        when (preferences.recommendMode) {
-            RecommendMode.RANDOM_WALK -> {
-                preferences.cleanupExpiredPickRecords()
-                migrateLegacyPickRecords(identityCandidates + allImages)
-                BatchResult(getRandomWalkBatch(filteredImages, batchSize), null)
+        alreadyShownIntentKeys: Set<String> = emptySet(),
+        canMigrateLegacy: () -> Boolean = { true },
+        checkCurrent: () -> Unit = {}
+    ): BatchResult {
+        val proposal = withContext(Dispatchers.IO) {
+            val filtered = filterExcludedAlbums(allImages)
+            if (filtered.isEmpty()) return@withContext Proposal(BatchResult(emptyList(), null))
+            if (intentCandidates.isNotEmpty()) {
+                val available = filtered.filterNot { it.mediaIdentityKey() in alreadyShownIntentKeys }
+                val ranked = com.tabula.v3.data.intent.HomeIntentRanker.rank(available, intentCandidates, batchSize)
+                if (ranked.isNotEmpty()) return@withContext Proposal(BatchResult(ranked, null, intentRanked = true))
             }
-            RecommendMode.SIMILAR -> {
-                preferences.cleanupExpiredSimilarGroupRecords()
-                // 与 getSimilarBatch 同一套取组逻辑，但把组对象一并返回
-                val group = runCatching { getNextSimilarGroup(filteredImages) }.getOrNull()
-                if (group == null) {
-                    BatchResult(getRandomWalkBatch(filteredImages, batchSize), null)
-                } else {
-                    // 审计修复（#87 三轮）：**必须**复用 getSimilarBatch 的登记语义。
-                    //
-                    // getSimilarBatch 在把组交出去的同时立刻 markSimilarGroupProcessed，
-                    // 使该组进入冷却——这是"同一个组不会连续出现两次"的唯一保证。
-                    // 本方法此前只取组、不登记，于是用户若始终走普通卡片浏览
-                    // （从不进连拍选片页），点「再来一组」会反复拿到同一个组。
-                    //
-                    // 注意语义边界：这里登记的是"已出过"，不是"已处理完"。
-                    // 连拍选片页在部分回收失败时**不**推进该组进度，靠的是
-                    // 选片页自己不再调用取组入口；出组登记与提交进度是两件事，
-                    // 后者仍由 BurstCommit / markSimilarGroupProcessed 在页面上控制。
-                    markSimilarGroupProcessed(group)
-                    BatchResult(group.images, group)
+
+            when (preferences.recommendMode) {
+                RecommendMode.RANDOM_WALK -> {
+                    preferences.cleanupExpiredPickRecords()
+                    val migrations = legacyMigrations(identityCandidates, allImages)
+                    prepareRandomWalk(filtered, batchSize, roundIntent).copy(migrations = migrations)
+                }
+                RecommendMode.SIMILAR -> {
+                    val group = try {
+                        getNextSimilarGroup(filtered)
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (error: Exception) {
+                        android.util.Log.w(TAG, "Similar group unavailable", error)
+                        null
+                    }
+                    if (group == null) prepareRandomWalk(filtered, batchSize, roundIntent)
+                    else Proposal(BatchResult(group.images, group))
                 }
             }
         }
+        currentCoroutineContext().ensureActive()
+        checkCurrent()
+        currentCoroutineContext().ensureActive()
+        // No suspension between acceptance, the small in-memory preference edit
+        // and returning to Deck. A superseded one-shot intent is never consumed.
+        proposal.intent?.let { intent ->
+            synchronized(this) {
+                if (roundIntent !== intent && (roundIntent.isActive || intent.isActive)) {
+                    throw CancellationException("Round intent changed during selection")
+                }
+                // A partial or replaced identity pool cannot prove a legacy
+                // bare ID is unique, nor justify clearing other volumes' picks.
+                val fullPool = canMigrateLegacy()
+                if (intent.isActive) roundIntent = RoundIntentRules.consume(intent)
+                preferences.applyAcceptedPicks(
+                    proposal.newKeys, if (fullPool) proposal.migrations else emptyMap(),
+                    reset = fullPool && proposal.reset
+                )
+            }
+        }
+        // #87: an accepted similar group must enter cooldown even if the user
+        // never opens the burst-selection page.
+        proposal.batch.group?.let(::markSimilarGroupProcessed)
+        return proposal.batch
     }
-    
+
     /**
      * 过滤掉被屏蔽图集的照片
      * 
@@ -254,16 +285,18 @@ class RecommendationEngine(
      * MainActivity 提供完整图库和回收站身份；同一身份可能在多个快照中
      * 重复出现，先按完整身份去重，再判断裸 ID 是否唯一。
      */
-    private fun migrateLegacyPickRecords(identityCandidates: List<ImageFile>) {
+    private fun legacyMigrations(
+        candidates: List<ImageFile>,
+        rows: List<ImageFile>
+    ): Map<Long, String> {
         val legacy = preferences.getPickCooldownIndex().byLegacyBareId
-        if (legacy.isEmpty()) return
-        val candidates = identityCandidates.distinctBy { it.mediaIdentityKey() }
-        legacy.forEach { (bareId, _) ->
-            val rows = candidates.filter { it.id == bareId }
-            if (rows.size == 1) {
-                preferences.migratePickRecordToIdentity(bareId, rows.single().mediaIdentityKey())
-            }
-        }
+        if (legacy.isEmpty()) return emptyMap()
+        return (candidates.asSequence() + rows.asSequence())
+            .filter { it.id in legacy }
+            .distinctBy { it.mediaIdentityKey() }
+            .groupBy { it.id }
+            .mapNotNull { (id, matches) -> matches.singleOrNull()?.let { id to it.mediaIdentityKey() } }
+            .toMap()
     }
 
     /**
@@ -335,7 +368,17 @@ class RecommendationEngine(
         allImages: List<ImageFile>,
         batchSize: Int
     ): List<ImageFile> {
-        // 旧裸 ID 记录已在 getRecommendedBatch 用过滤前完整候选集迁移完毕
+        val picked = prepareRandomWalk(allImages, batchSize, consumeRoundIntent() ?: RoundIntentRules.clear())
+        if (picked.reset) preferences.clearAllPickRecords()
+        else preferences.recordImagesPickedByIdentity(picked.newKeys)
+        return picked.batch.images
+    }
+
+    private fun prepareRandomWalk(
+        allImages: List<ImageFile>,
+        batchSize: Int,
+        intent: RoundIntentRules.Intent
+    ): Proposal {
         val cooldown = preferences.getPickCooldownIndex()
 
         // 冷却判定按完整媒体身份（卷|ID）；旧裸 ID 键仅对未迁移记录兜底
@@ -367,13 +410,10 @@ class RecommendationEngine(
                 SourceBalanceRules.Strategy.SOURCE_BALANCED
         }
 
-        // 审计 #90：引擎自己原子消费意图——取出即清空，并发/重复取批
-        // 不会复用同一意图；界面回调不再负责清空展示状态。
-        val consumedIntent = consumeRoundIntent()
         val newlyPicked: List<ImageFile> = RoundIntentRules.sampleWithIntent(
             available = availableImages,
             batchSize = batchSize,
-            intent = consumedIntent ?: RoundIntentRules.clear(),
+            intent = intent,
             strategy = strategy,
             random = kotlin.random.Random.Default
         )
@@ -389,18 +429,15 @@ class RecommendationEngine(
             pickedAt = ::pickedAt
         )
 
-        // 只记录新抽取的照片（不在冷却中的），避免重置从冷却中补充的照片的冷却期
-        preferences.recordImagesPickedByIdentity(newlyPicked.map { it.mediaIdentityKey() })
-        
-        // 如果总照片数 <= batchSize，清理冷却池避免无限循环
-        if (allImages.size <= batchSize) {
-            android.util.Log.d(TAG, "Total images (${allImages.size}) <= batchSize ($batchSize), clearing cooldown to prevent loop")
-            preferences.clearAllPickRecords()
-        }
-        
-        return result
+        // Backfilled items retain their existing expiry. An accepted small
+        // pool clears cooldown so there is always another batch.
+        return Proposal(
+            BatchResult(result, null), intent,
+            newKeys = newlyPicked.map { it.mediaIdentityKey() },
+            reset = allImages.size <= batchSize
+        )
     }
-    
+
     /**
      * 相似推荐模式（新算法）
      * 

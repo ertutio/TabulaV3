@@ -15,6 +15,7 @@ import android.provider.MediaStore
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityEvent
 import android.app.UiAutomation
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.tabula.v3.data.model.Album
@@ -25,6 +26,7 @@ import com.tabula.v3.data.preferences.AppPreferences
 import com.tabula.v3.data.repository.AlbumManager
 import com.tabula.v3.data.repository.CopyEvidenceStore
 import com.tabula.v3.data.repository.FileOperationManager
+import com.tabula.v3.data.repository.OrganizerHistory
 import com.tabula.v3.data.repository.SystemAlbumSyncManager
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -209,6 +211,119 @@ class CloudCleanupUiTest {
         captureUiFailure("still visible: $label")
         error("UI element still present: $label")
     }
+
+    private fun withDetailGallery(block: () -> Unit) {
+        photo()
+        ActivityScenario.launch(MainActivity::class.java).use {
+            clickDetailLabel("图库")
+            awaitDetail("gallery is open") { nodes -> nodes.any { exactLabel(it, "新建图集") } }
+            block()
+        }
+    }
+
+    private fun openDetailAlbum(name: String) {
+        var previousBounds: Rect? = null
+        var lastScroll = SystemClock.uptimeMillis()
+        var lastClick = lastScroll - 1000
+        var sawDetail = false
+        val attempts = mutableListOf<String>()
+        awaitDetail("open detail title for $name", diagnostics = { "sawDetail=$sawDetail, clicks=$attempts" }) { nodes ->
+            val detailVisible = nodes.any { exactLabel(it, "返回") }
+            val galleryVisible = nodes.any { exactLabel(it, "新建图集") }
+            sawDetail = sawDetail || detailVisible
+            if (sawDetail || !galleryVisible) {
+                // During the transition both pages can be present. Stop sending input
+                // as soon as the detail is seen, even if it has the wrong title.
+                previousBounds = null
+                if (detailVisible && !galleryVisible && nodes.any { exactLabel(it, name) }) {
+                    Log.i("CloudDetailNavigation", "Opened $name after ${attempts.size} clicks")
+                    return@awaitDetail true
+                }
+                return@awaitDetail false
+            }
+
+            val node = detailClickTarget(nodes, name)
+            val bounds = node?.let { Rect().also(it::getBoundsInScreen) }
+            val stable = bounds != null && !bounds.isEmpty && bounds == previousBounds
+            previousBounds = bounds
+            val now = SystemClock.uptimeMillis()
+            if (node != null && stable && attempts.size < 3 && now - lastClick >= 1000) {
+                val accepted = node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                val attempt = "attempt=${attempts.size + 1} bounds=$bounds accepted=$accepted"
+                attempts.add(attempt)
+                Log.i("CloudDetailNavigation", "$name $attempt")
+                lastClick = now
+                previousBounds = null
+            } else if (node == null && now - lastClick >= 1000 && now - lastScroll >= 600) {
+                lastScroll = now
+                nodes.firstOrNull {
+                    it.isScrollable && it.actionList.any { action -> action.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD }
+                }?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+            }
+            false
+        }
+    }
+
+    private fun waitForDetailAlbum(name: String) {
+        awaitDetail("detail title for $name") { nodes ->
+            nodes.any { exactLabel(it, "返回") } && nodes.any { exactLabel(it, name) }
+        }
+    }
+
+    private fun clickDetailLabel(label: String) {
+        var target: AccessibilityNodeInfo? = null
+        var previousBounds: Rect? = null
+        awaitDetail("stable clickable label $label") { nodes ->
+            target = detailClickTarget(nodes, label)
+            val bounds = target?.let { node -> Rect().also(node::getBoundsInScreen) }
+            val stable = bounds != null && !bounds.isEmpty && bounds == previousBounds
+            previousBounds = bounds
+            stable
+        }
+        val node = requireNotNull(target)
+        check(node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            "Accessibility action was refused for $label at $previousBounds"
+        }
+    }
+
+    private fun detailClickTarget(nodes: List<AccessibilityNodeInfo>, label: String): AccessibilityNodeInfo? {
+        val candidates = nodes.asSequence().filter { exactLabel(it, label) }
+            .mapNotNull { node ->
+                generateSequence(node) { it.parent }
+                    .firstOrNull { it.isVisibleToUser && it.isEnabled && it.isClickable }
+            }.distinct().toList()
+        check(candidates.size <= 1) { "Ambiguous clickable label $label" }
+        return candidates.singleOrNull()
+    }
+
+    private fun exactLabel(node: AccessibilityNodeInfo, label: String): Boolean =
+        node.text?.toString() == label || node.contentDescription?.toString() == label
+
+    private fun awaitDetail(
+        description: String,
+        diagnostics: () -> String = { "" },
+        predicate: (List<AccessibilityNodeInfo>) -> Boolean
+    ) {
+        val deadline = SystemClock.uptimeMillis() + 20000
+        while (SystemClock.uptimeMillis() < deadline) {
+            val root = ins.uiAutomation.rootInActiveWindow
+            if (root?.packageName?.toString() == ctx.packageName) {
+                val nodes = buildList {
+                    fun collect(node: AccessibilityNodeInfo?) {
+                        if (node == null) return
+                        if (node.isVisibleToUser) add(node)
+                        for (i in 0 until node.childCount) collect(node.getChild(i))
+                    }
+                    collect(root)
+                }
+                if (predicate(nodes)) return
+            }
+            SystemClock.sleep(100)
+        }
+        val failure = "$description ${diagnostics()}".trim()
+        captureUiFailure(failure)
+        error("Timed out waiting for $failure")
+    }
     private fun startAndOpenDialog() {
         activity = ins.startActivitySync(Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         tap("图库")
@@ -234,18 +349,85 @@ class CloudCleanupUiTest {
         val end = SystemClock.uptimeMillis() + 20000
         while (SystemClock.uptimeMillis() < end) {
             if (predicate()) return
-            // Some Android versions require a system confirmation even for app-created media.
-            val root = ins.uiAutomation.rootInActiveWindow
-            val owner = root?.packageName?.toString().orEmpty()
-            if (owner != ctx.packageName && (owner.contains("permissioncontroller") || owner.contains("providers.media"))) {
-                val allow = listOf("Allow", "Delete", "允许", "删除").asSequence()
-                    .flatMap { root!!.findAccessibilityNodeInfosByText(it).asSequence() }
-                    .firstOrNull { it.isClickable && it.text?.toString() in setOf("Allow", "Delete", "允许", "删除") }
-                if (allow != null) { val r = Rect(); allow.getBoundsInScreen(r); shell("input tap ${r.centerX()} ${r.centerY()}") }
-            }
             SystemClock.sleep(100)
         }
         error("Timed out: $description")
+    }
+
+    private fun requestSingleSourceDeletion(source: Uri): Int {
+        check(photos.any { it.uri == source } && present(source))
+        waitFor("删除原位置的照片")
+        waitFor("检测到有 1 张照片")
+        val root = requireNotNull(ins.uiAutomation.rootInActiveWindow)
+        check(root.packageName?.toString() == ctx.packageName)
+        tap("删除原图")
+        return root.windowId
+    }
+
+    private fun awaitSingleSourceDeletion(
+        appDialogId: Int, description: String, predicate: () -> Boolean
+    ) {
+        val officialPackages = setOf(
+            "com.android.providers.media", "com.android.providers.media.module",
+            "com.google.android.providers.media.module"
+        )
+        val affirmatives = setOf("Allow", "Delete", "允许", "删除")
+        val singular = listOf(
+            "this photo", "this image", "this item", "this file", "这张照片", "这张图片", "此照片"
+        )
+        val oneItem = Regex("""(?<!\d)1\s*(?:photos?\b|images?\b|items?\b|files?\b|张照片|张图片)""", RegexOption.IGNORE_CASE)
+        val appLabel = ctx.applicationInfo.loadLabel(ctx.packageManager).toString()
+        val deadline = SystemClock.uptimeMillis() + 20_000
+        var permissionWindow: Int? = null
+        var lastClick = -1_000L
+        var attempts = 0
+        var accepted = false
+        var previousBounds: Rect? = null
+        var diagnostics = "no media confirmation window"
+        while (SystemClock.uptimeMillis() < deadline && !Thread.currentThread().isInterrupted) {
+            if (predicate()) return
+            val root = ins.uiAutomation.rootInActiveWindow
+            val owner = root?.packageName?.toString()
+            if (!accepted && root != null && owner != null && owner in officialPackages && root.windowId != appDialogId &&
+                (permissionWindow == null || permissionWindow == root.windowId)
+            ) {
+                val visible = buildList {
+                    fun collect(node: AccessibilityNodeInfo?) {
+                        if (node == null) return
+                        if (node.isVisibleToUser && node.packageName?.toString() == owner) add(node)
+                        for (i in 0 until node.childCount) collect(node.getChild(i))
+                    }
+                    collect(root)
+                }
+                val text = visible.filterNot { it.isClickable }
+                    .mapNotNull { (it.text ?: it.contentDescription)?.toString() }.joinToString(" ")
+                val matchesApp = appLabel.isNotBlank() && text.contains(appLabel)
+                val deleteRequest = text.contains("delete", ignoreCase = true) || text.contains("删除")
+                val singleItem = oneItem.containsMatchIn(text) || singular.any { text.contains(it, ignoreCase = true) }
+                val buttons = visible.filter { node ->
+                    node.isEnabled && node.isClickable &&
+                        affirmatives.any { it.equals(node.text?.toString()?.trim(), ignoreCase = true) }
+                }
+                diagnostics = "owner=$owner expectedApp=$matchesApp delete=$deleteRequest singleItem=$singleItem " +
+                    "affirmativeButtons=${buttons.size} attempts=$attempts"
+                val button = buttons.singleOrNull()?.takeIf { matchesApp && deleteRequest && singleItem }
+                val bounds = button?.let { Rect().also(it::getBoundsInScreen) }
+                if (button != null && bounds != null && !bounds.isEmpty && bounds == previousBounds &&
+                    attempts < 3 && SystemClock.uptimeMillis() - lastClick >= 1_000
+                ) {
+                    permissionWindow = root.windowId
+                    attempts++
+                    lastClick = SystemClock.uptimeMillis()
+                    accepted = button.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    Log.i("CloudDeleteConfirm", "$owner attempt=$attempts accepted=$accepted")
+                }
+                previousBounds = bounds
+            } else {
+                previousBounds = null
+            }
+            SystemClock.sleep(100)
+        }
+        error("Timed out: $description ($diagnostics, accepted=$accepted)")
     }
     @Test fun laterCandidateIsNotDeleted() = runBlocking {
         val first = photo(); archive(first)
@@ -254,8 +436,8 @@ class CloudCleanupUiTest {
         archive(later)
         assertTrue("confirmed source starts in source records", first in albums.getAllSourceImages())
         assertTrue("new source starts in source records", later in albums.getAllSourceImages())
-        tap("删除原图")
-        awaitCondition("deletion callback persisted source record cleanup") {
+        val permission = requestSingleSourceDeletion(first)
+        awaitSingleSourceDeletion(permission, "deletion callback persisted source record cleanup") {
             first !in albums.getAllSourceImages()
         }
         assertFalse("confirmed source must be deleted", present(first))
@@ -267,47 +449,23 @@ class CloudCleanupUiTest {
         // 解除注入后重试成功，真实图片出现、横幅消失。
         // 注：空相册（imageCount==0）分支由下方
         // albumDetailEmptyAlbumLoadFailureShowsErrorAndRetryShowsRealImage 专门覆盖。
-        AppPreferences(ctx).debugForceAlbumLoadFailure = true
-        try {
-            // 前一个用例失败可能遗留打开的清理对话框：先返回关闭，保证导航起点干净。
-            // 前序用例的清理可能耗尽卡片可见照片（deck 进入 empty 态，模式切换不渲染）：
-        // 先补一张新照片保证导航起点有内容。
-        photo()
-        // 前序用例可能遗留对话框/相册视图：有界重试导航到目标相册详情。
-            var navigated = false
-            repeat(3) { attempt ->
-                if (!navigated) {
-                    ins.uiAutomation.executeShellCommand("input keyevent 4").use {}
-                    SystemClock.sleep(1500)
-                    activity = ins.startActivitySync(Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    try {
-                        waitFor("图库")
-                        tap("图库")
-                        tap(albumName)
-                        waitFor("图集加载失败，当前显示为上次结果")
-                        navigated = true
-                    } catch (e: IllegalStateException) {
-                        captureUiFailure("albumDetail navigation attempt $attempt")
-                        if (attempt == 2) throw e
-                    }
-                }
+        val name = photos.single { it.path == "Pictures/Tabula/$albumName/" }.name
+        val preferences = AppPreferences(ctx)
+        withDetailGallery {
+            preferences.debugForceAlbumLoadFailure = true
+            try {
+                openDetailAlbum(albumName)
+                waitFor("图集加载失败，当前显示为上次结果")
+                waitFor("重试")
+            } finally {
+                preferences.debugForceAlbumLoadFailure = false
             }
-            waitFor("重试")
-        } finally {
-            AppPreferences(ctx).debugForceAlbumLoadFailure = false
+            clickDetailLabel("重试")
+            waitFor(name)
+            waitForDetailAlbum(albumName)
+            waitUntilGone("图集加载失败")
+            waitUntilGone("重试")
         }
-        tap("重试")
-        val end = SystemClock.uptimeMillis() + 20000
-        while (SystemClock.uptimeMillis() < end) {
-            val root = ins.uiAutomation.rootInActiveWindow
-            if (find(root, "图集加载失败") == null && find(root, "重试") == null) {
-                // 横幅消失后，真实照片应出现在详情网格中（displayName 为图集内唯一照片）
-                return@runBlocking
-            }
-            SystemClock.sleep(100)
-        }
-        captureUiFailure("banner still visible after retry")
-        error("retry did not clear the load error banner")
     }
 
     @Test fun albumDetailEmptyAlbumLoadFailureShowsErrorAndRetryShowsRealImage() = runBlocking {
@@ -323,41 +481,24 @@ class CloudCleanupUiTest {
             "metadata-only album must surface as empty album",
             albums.albums.value.any { it.name == emptyAlbumName && it.imageCount == 0 }
         )
-        AppPreferences(ctx).debugForceAlbumLoadFailure = true
-        try {
-            // 前序用例可能耗尽卡片可见照片（deck 空态不渲染图库入口）：先补一张。
-            photo()
-            var navigated = false
-            repeat(3) { attempt ->
-                if (!navigated) {
-                    ins.uiAutomation.executeShellCommand("input keyevent 4").use {}
-                    SystemClock.sleep(1500)
-                    activity = ins.startActivitySync(Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    try {
-                        waitFor("图库")
-                        tap("图库")
-                        tap(emptyAlbumName)
-                        // 空态分支专属文案，区分于非空相册的"当前显示为上次结果"。
-                        waitFor("图集加载失败，未能获取照片")
-                        navigated = true
-                    } catch (e: IllegalStateException) {
-                        captureUiFailure("empty album navigation attempt $attempt")
-                        if (attempt == 2) throw e
-                    }
-                }
+        val preferences = AppPreferences(ctx)
+        withDetailGallery {
+            preferences.debugForceAlbumLoadFailure = true
+            try {
+                openDetailAlbum(emptyAlbumName)
+                waitFor("图集加载失败，未能获取照片")
+                waitFor("重试")
+            } finally {
+                preferences.debugForceAlbumLoadFailure = false
             }
-            waitFor("重试")
-        } finally {
-            AppPreferences(ctx).debugForceAlbumLoadFailure = false
+            val retryPhoto = photo("Tabula/$emptyAlbumName")
+            val photoName = displayNameOf(retryPhoto)
+            clickDetailLabel("重试")
+            waitFor(photoName)
+            waitForDetailAlbum(emptyAlbumName)
+            assertNull("empty-state error row must be gone after retry",
+                find(ins.uiAutomation.rootInActiveWindow, "图集加载失败，未能获取照片"))
         }
-        // 重试前放入真实照片：解除注入后的重试查询应返回并渲染它，
-        // 证明重试走真实详情查询而非仅清除错误状态。
-        val retryPhoto = photo("Tabula/$emptyAlbumName")
-        val photoName = displayNameOf(retryPhoto)
-        tap("重试")
-        waitFor(photoName)
-        assertNull("empty-state error row must be gone after retry",
-            find(ins.uiAutomation.rootInActiveWindow, "图集加载失败，未能获取照片"))
     }
 
     @Test fun albumDetailSlowLoadSwitchShowsNewAlbumContentAndCancelIsSafe() = runBlocking {
@@ -374,41 +515,21 @@ class CloudCleanupUiTest {
         val basePhotoName = displayNameOf(basePhoto)
         AppPreferences(ctx).debugAlbumLoadDelayMs = 4000L
         try {
-            photo()
-            var navigated = false
-            repeat(3) { attempt ->
-                if (!navigated) {
-                    ins.uiAutomation.executeShellCommand("input keyevent 4").use {}
-                    SystemClock.sleep(1500)
-                    activity = ins.startActivitySync(Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    try {
-                        waitFor("图库")
-                        tap("图库")
-                        tap(albumName)
-                        waitFor("返回")
-                        navigated = true
-                    } catch (e: IllegalStateException) {
-                        captureUiFailure("slow-load navigation attempt $attempt")
-                        if (attempt == 2) throw e
-                    }
-                }
+            withDetailGallery {
+                openDetailAlbum(albumName)
+                // Return during the guarded slow load, then reopen in this same activity.
+                SystemClock.sleep(1500)
+                shell("input keyevent 4")
+                waitUntilGone("返回")
+                openDetailAlbum(albumName)
+                waitFor(basePhotoName, timeout = 20000)
+                shell("input keyevent 4")
+                waitUntilGone("返回")
+                openDetailAlbum(switchAlbumName)
+                waitFor(switchPhotoName, timeout = 20000)
+                assertNull("previous album photo must not leak into the switched page",
+                    find(ins.uiAutomation.rootInActiveWindow, basePhotoName))
             }
-            // 1) 取消路径：仍在 4 秒延迟窗口内返回。
-            SystemClock.sleep(1500)
-            ins.uiAutomation.executeShellCommand("input keyevent 4").use {}
-            waitUntilGone("返回")
-            waitFor(albumName)
-            // 2) 重开：被取消的首查之后，慢加载正常完成并显示真实照片。
-            tap(albumName)
-            waitFor(basePhotoName, timeout = 20000)
-            ins.uiAutomation.executeShellCommand("input keyevent 4").use {}
-            waitUntilGone("返回")
-            waitFor(albumName)
-            // 3) 切换：新页显示新图集照片，旧图集照片不得出现在新页面。
-            tap(switchAlbumName)
-            waitFor(switchPhotoName, timeout = 20000)
-            assertNull("previous album photo must not leak into the switched page",
-                find(ins.uiAutomation.rootInActiveWindow, basePhotoName))
         } finally {
             AppPreferences(ctx).debugAlbumLoadDelayMs = 0L
         }
@@ -423,51 +544,28 @@ class CloudCleanupUiTest {
         val baseAlbum = albums.albums.value.single { it.name == albumName }
         val request = DebugAlbumLoadGate.arm(baseAlbum.id)
         try {
-            photo()
-            activity = ins.startActivitySync(Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            tap("图库")
-            // Confirm navigation in this Activity using the same armed request.
-            // API36 evidence showed the gallery still open after a single coordinate tap.
-            val navigationDeadline = SystemClock.uptimeMillis() + 20000
-            var navigationAttempts = 0
-            var lastNavigationAttempt = 0L
-            while (SystemClock.uptimeMillis() < navigationDeadline) {
-                val root = ins.uiAutomation.rootInActiveWindow
-                if (request.entered || find(root, "返回") != null) break
-                val now = SystemClock.uptimeMillis()
-                if (root?.packageName?.toString() == ctx.packageName &&
-                    find(root, "新建图集")?.text?.toString() == "新建图集" &&
-                    navigationAttempts < 3 && now - lastNavigationAttempt >= 1000
-                ) {
-                    var albumNode = find(root, albumName)
-                    while (albumNode != null && !albumNode.isClickable) {
-                        albumNode = albumNode.parent
-                    }
-                    val clickableAlbum = albumNode
-                    if (clickableAlbum != null && clickableAlbum.isVisibleToUser && clickableAlbum.isEnabled) {
-                        val bounds = Rect().also { clickableAlbum.getBoundsInScreen(it) }
-                        val clicked = clickableAlbum.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                        navigationAttempts++
-                        lastNavigationAttempt = now
-                        Log.i("CloudLateNavigation", "attempt=$navigationAttempts bounds=$bounds clicked=$clicked")
-                    }
+            withDetailGallery {
+                try {
+                    openDetailAlbum(albumName)
+                    awaitCondition("old album request entered: ${request.albumId}") { request.entered }
+                    assertFalse("old request must stay blocked until explicitly released", request.completed)
+                    shell("input keyevent 4")
+                    waitUntilGone("返回")
+                    openDetailAlbum(switchAlbumName)
+                    waitFor(switchPhotoName)
+                    assertFalse("new page must render before old request completes", request.completed)
+                    request.release()
+                    awaitCondition("old album request completed after release") { request.completed }
+                    ins.waitForIdleSync()
+                    assertNull("late previous-album result must not leak into the new page",
+                        find(ins.uiAutomation.rootInActiveWindow, basePhotoName))
+                    waitFor(switchPhotoName)
+                    waitForDetailAlbum(switchAlbumName)
+                } finally {
+                    // Release before ActivityScenario closes, even if an assertion fails.
+                    request.release()
                 }
-                SystemClock.sleep(100)
             }
-            waitFor("返回", timeout = 1000)
-            awaitCondition("old album request entered: ${request.albumId}") { request.entered }
-            assertFalse("old request must stay blocked until explicitly released", request.completed)
-            shell("input keyevent 4")
-            waitUntilGone("返回")
-            tap(switchAlbumName)
-            waitFor(switchPhotoName)
-            assertFalse("new page must render before old request completes", request.completed)
-            request.release()
-            awaitCondition("old album request completed after release") { request.completed }
-            ins.waitForIdleSync()
-            assertNull("late previous-album result must not leak into the new page",
-                find(ins.uiAutomation.rootInActiveWindow, basePhotoName))
-            waitFor(switchPhotoName)
         } finally {
             request.release()
             DebugAlbumLoadGate.reset()
@@ -480,8 +578,11 @@ class CloudCleanupUiTest {
         val fixtureIds = setOf(ContentUris.parseId(source), ContentUris.parseId(protection))
         val fixtureNames = listOf(displayNameOf(source), displayNameOf(protection))
         val target = albums.albums.value.single { it.name == albumName }
-        val beforeImages = albums.getAlbumDetailImages(target.id).map { it.id }.toSet()
+        val beforeImages = albums.getAlbumDetailImages(target.id).map { it.uri }.toSet()
         val beforeSources = albums.getAllSourceImages().toSet()
+        val evidence = CopyEvidenceStore(ctx)
+        val beforeEvidence = evidence.loadAll()
+        val failureTitle = "未能确认归档成功 · $albumName"
         val preferences = AppPreferences(ctx)
         val previousMode = preferences.tagSelectionMode
         preferences.tagSelectionMode = TagSelectionMode.LIST_POPUP
@@ -521,7 +622,7 @@ class CloudCleanupUiTest {
                 UiAutomation.AccessibilityEventFilter { event ->
                     event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED &&
                         event.packageName?.toString() == ctx.packageName &&
-                        event.text.any { it.toString() == "归档失败，照片未复制" }
+                        event.text.any { it.toString() == failureTitle }
                 }, 30000
             )
             completed.recycle()
@@ -530,9 +631,15 @@ class CloudCleanupUiTest {
             assertTrue("the actual classified source must remain", present(classifiedSource))
             assertTrue("other synthetic source must remain", present(source) && present(protection))
             assertEquals("copy failure must not add a source ledger record", beforeSources, albums.getAllSourceImages().toSet())
-            assertNull("copy failure must not persist copy evidence", CopyEvidenceStore(ctx).get(classifiedSource.toString()))
+            assertNull("copy failure must not persist copy evidence", evidence.get(classifiedSource.toString()))
+            assertEquals("copy failure must not change the copy evidence ledger", beforeEvidence, evidence.loadAll())
             assertEquals("copy failure must not create a target copy", beforeImages,
-                albums.getAlbumDetailImages(target.id).map { it.id }.toSet())
+                albums.getAlbumDetailImages(target.id).map { it.uri }.toSet())
+            val history = OrganizerHistory.read(ctx).single { it.title == failureTitle }
+            assertTrue("history must identify the classified source",
+                history.detail.lineSequence().first() in
+                    setOf(displayNameOf(classifiedSource), ContentUris.parseId(classifiedSource).toString()))
+            assertEquals("history must record original retention", "原图已保留", history.detail.lineSequence().last())
         } finally {
             SystemAlbumSyncManager.debugForceArchiveCopyFailure = false
             preferences.tagSelectionMode = previousMode
@@ -546,22 +653,27 @@ class CloudCleanupUiTest {
         assertTrue(source in albums.getAllSourceImages())
         FileOperationManager.debugForceUnknownUris = setOf(source.toString())
         val permissionFailure = java.util.concurrent.atomic.AtomicReference<Throwable?>()
-        val permissionThread = Thread {
-            try { awaitCondition("physical source deletion") { !present(source) } }
-            catch (e: Throwable) { permissionFailure.set(e) }
-        }
+        var permissionThread: Thread? = null
         try {
             val event = ins.uiAutomation.executeAndWaitForEvent(
-                { permissionThread.start(); tap("删除原图") },
+                {
+                    val permission = requestSingleSourceDeletion(source)
+                    permissionThread = Thread {
+                        try { awaitSingleSourceDeletion(permission, "physical source deletion") { !present(source) } }
+                        catch (e: Throwable) { permissionFailure.set(e) }
+                    }.also { it.start() }
+                },
                 UiAutomation.AccessibilityEventFilter { event ->
                     event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED &&
+                        event.packageName?.toString() == ctx.packageName &&
                         event.text.any { text -> text.toString().contains("尚未确认删除") &&
                             text.toString().contains("无法确认删除结果") }
                 }, 30000
             )
             event.recycle()
-            permissionThread.join(25000)
-            assertFalse("permission handling must finish", permissionThread.isAlive)
+            val worker = requireNotNull(permissionThread)
+            worker.join(25000)
+            assertFalse("permission handling must finish", worker.isAlive)
             permissionFailure.get()?.let { throw AssertionError("system delete did not finish", it) }
             // The real system delete occurred. UNKNOWN is injected only into the subsequent
             // verification; retaining the record is conservative, not evidence the file exists.
@@ -569,8 +681,7 @@ class CloudCleanupUiTest {
             assertTrue("unknown source record must remain for later reconciliation", source in albums.getAllSourceImages())
         } finally {
             FileOperationManager.debugForceUnknownUris = emptySet()
-            permissionThread.interrupt()
-            permissionThread.join(25000)
+            permissionThread?.let { it.interrupt(); it.join(25000) }
         }
     }
 

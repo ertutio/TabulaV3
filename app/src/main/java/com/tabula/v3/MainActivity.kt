@@ -104,12 +104,16 @@ import com.tabula.v3.data.repository.mediaIdentityKey
 import com.tabula.v3.data.repository.copyImagesResultMessage
 import com.tabula.v3.data.repository.moveImagesResultMessage
 import com.tabula.v3.data.repository.isSameRecycleRecord
+import com.tabula.v3.data.repository.publishRestoreIfCurrent
 import com.tabula.v3.data.repository.matchesSameMediaIdentity
 import com.tabula.v3.data.repository.partitionByConfirmedIdentity
 import com.tabula.v3.data.repository.projectSnapshot
 import com.tabula.v3.data.repository.RecycleBinManager
 import com.tabula.v3.data.repository.RecommendationEngine
 import com.tabula.v3.data.repository.AlbumCleanupEngine
+import com.tabula.v3.data.repository.DeckCheckpointStore
+import com.tabula.v3.ui.screens.DeckProgress
+import com.tabula.v3.ui.screens.DeckProgress.Outcome
 import com.tabula.v3.data.repository.AlbumCleanupInfo
 import com.tabula.v3.permission.MediaPermissionPolicy
 import com.tabula.v3.permission.DeletePermissionSession
@@ -252,7 +256,6 @@ private suspend fun resolveMediaVolumeName(context: Context, uri: Uri): String? 
  * 取消纪律（既有语义，保持不变）：调用方取消在任意挂起点传播为
  * CancellationException 原样抛出——apply/onError 均不会为被取消的扫描执行；
  * onFinally 仅做 UI 收尾（isLoading），不承载提交。
- * load 默认为真实生产链（loadAllData + loadRecycleBin）；生产接线不注入。
  */
 internal suspend fun loadAndApplyMediaSnapshot(
     context: Context,
@@ -264,9 +267,12 @@ internal suspend fun loadAndApplyMediaSnapshot(
     onError: (Exception) -> Unit,
     onFinally: () -> Unit,
     load: suspend () -> Pair<LocalImageRepository.LoadResult, List<ImageFile>> = {
+        if (BuildConfig.DEBUG) MediaLoadTestHook.beforeRead()
         Pair(LocalImageRepository(context).loadAllData(), recycleBinManager.loadRecycleBin())
     },
     onLibraryLoaded: ((List<ImageFile>) -> Unit)? = null,
+    stillCurrent: () -> Boolean = { true },
+    canCommit: () -> Boolean = { true },
     apply: (LocalImageRepository.LoadResult, List<ImageFile>) -> Unit
 ) {
     try {
@@ -281,20 +287,37 @@ internal suspend fun loadAndApplyMediaSnapshot(
             }
         }
         val loadedData = withContext(Dispatchers.IO) {
+            ensureActive()
+            if (!stillCurrent()) throw CancellationException("Media access changed before query")
             val loadResult = load()
+            ensureActive()
+            if (!stillCurrent()) throw CancellationException("Media access changed during load")
             // 浏览/推荐由"快照 − 软删除集合"派生，相册计数与封面同步重算。
             val projected = projectSnapshot(loadResult.first, loadResult.second)
-            albumManager.initialize(preloadedBuckets = projected.systemBuckets)
+            ensureActive()
+            if (!stillCurrent()) throw CancellationException("Media access changed before album initialization")
+            val albums = albumManager.prepareProjection(projected.systemBuckets)
             MediaLoadTestHook.parkBeforeCommit(projected.allImages.size)
             ensureActive()
+            if (!stillCurrent()) throw CancellationException("Media access changed before cache refresh")
             onLibraryLoaded?.invoke(loadResult.first.allImages)
-            Pair(projected, loadResult.second)
+            Triple(projected, loadResult.second, albums)
+        }
+        var albums = loadedData.third
+        while (true) {
+            if (!stillCurrent()) throw CancellationException("Media access changed before commit")
+            if (!canCommit()) return
+            if (albumManager.publishProjection(albums)) break
+            // A private edit raced this load. Reuse the projected media rows
+            // but rebuild their album labels and targets from the current file.
+            albums = albumManager.prepareProjection(loadedData.first.systemBuckets)
         }
         apply(loadedData.first, loadedData.second)
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        Log.e("TabulaApp", "Could not load/reconcile recycle bin", e)
+        if (!stillCurrent()) throw CancellationException("Media access changed before failure")
+        Log.e("TabulaApp", "Could not load media or reconcile recycle bin", e)
         onError(e)
     } finally {
         onFinally()
@@ -329,6 +352,8 @@ class MainActivity : ComponentActivity() {
     // 不覆盖新权限态）。
     private var mediaAccessRevision by mutableStateOf(0)
     private var lastAccessLevel: MediaPermissionPolicy.MediaAccessLevel? = null
+    @Volatile private var stopped = false
+
     private val intentOcrCache by lazy { IntentOcrCache.get(this) }
     private val intentReviewSession by lazy { IntentReviewSessionStore(applicationContext) }
     private val intentVerdictCache by lazy {
@@ -345,6 +370,7 @@ class MainActivity : ComponentActivity() {
     private fun invalidateIntentGeneration() = intentRuntime.invalidate()
 
     override fun onDestroy() {
+        stopped = true
         invalidateIntentGeneration()
         super.onDestroy()
     }
@@ -424,7 +450,7 @@ class MainActivity : ComponentActivity() {
             val preferences = remember { AppPreferences(context) }
             var currentTheme by remember { mutableStateOf(preferences.themeMode) }
             
-            // 液态玻璃实验室功能（独立于主题）
+            // 液态玻璃风格（独立于主题）
             var liquidGlassLabEnabled by remember { mutableStateOf(preferences.liquidGlassLabEnabled) }
 
             // 根据设置决定深色模式
@@ -435,7 +461,7 @@ class MainActivity : ComponentActivity() {
                 ThemeMode.LIQUID_GLASS -> false  // 兼容旧数据，降级为 SYSTEM 行为
             }
             
-            // 是否启用液态玻璃效果（来自实验室设置，而非主题）
+            // 是否启用液态玻璃效果（来自界面风格，而非主题）
             val liquidGlassEnabled = liquidGlassLabEnabled && android.os.Build.VERSION.SDK_INT >= 35
 
             TabulaTheme(darkTheme = darkTheme, liquidGlassEnabled = liquidGlassEnabled) {
@@ -448,6 +474,8 @@ class MainActivity : ComponentActivity() {
                         intentRuntime = intentRuntime,
                         activityLifecycle = lifecycle,
                         isMediaSnapshotCurrent = { revision -> hasPermission && revision == mediaAccessRevision },
+                        hasFullLibraryAccess = { lastAccessLevel == MediaPermissionPolicy.MediaAccessLevel.FULL },
+                        mediaLoadActive = { !stopped },
                         onThemeChange = { theme -> currentTheme = theme },
                         onRequestDeletePermission = { intentSender, callback ->
                             deletePermissionSession.launch(callback) {
@@ -459,7 +487,7 @@ class MainActivity : ComponentActivity() {
                         liquidGlassLabEnabled = liquidGlassLabEnabled,
                         onLiquidGlassLabEnabledChange = { enabled ->
                             liquidGlassLabEnabled = enabled
-                            preferences.liquidGlassLabEnabled = enabled
+                            preferences.chooseStyle(enabled)
                         }
                     )
                 } else {
@@ -486,11 +514,13 @@ class MainActivity : ComponentActivity() {
         // 修改了允许访问的照片选择，或后台期间外部增删改了媒体）——级别变化
         // 或带权限回前台都会触发按现有快照契约的刷新。
         checkPermission(foregroundRefresh = true)
+        stopped = false
         // 返回应用时隐藏流体云
         FluidCloudService.hide(this)
     }
     
     override fun onStop() {
+        stopped = true
         super.onStop()
         // Photo access can change while the activity is stopped.
         invalidateIntentGeneration()
@@ -567,9 +597,11 @@ private fun TabulaApp(
     pendingShortcut: CleanupShortcut?,
     onShortcutConsumed: (CleanupShortcut) -> Unit,
     mediaAccessRevision: Int,
+    hasFullLibraryAccess: () -> Boolean,
     intentRuntime: IntentScanRuntime,
     activityLifecycle: Lifecycle,
     isMediaSnapshotCurrent: (Int) -> Boolean,
+    mediaLoadActive: () -> Boolean,
     onThemeChange: (ThemeMode) -> Unit,
     onRequestDeletePermission: (android.content.IntentSender, (Boolean) -> Unit) -> Unit,
     deletePermissionInFlight: Boolean = false,
@@ -583,6 +615,14 @@ private fun TabulaApp(
     // ========== 使用前须知状态 ==========
     // 只在首次启动时显示，确认后不再弹出
     var showDisclaimer by rememberSaveable { mutableStateOf(!preferences.hasAcknowledgedDisclaimer) }
+
+    var offerGlass by remember(preferences) {
+        mutableStateOf(preferences.shouldOfferGlass(android.os.Build.VERSION.SDK_INT))
+    }
+    fun chooseStyle(glass: Boolean) {
+        offerGlass = false
+        onLiquidGlassLabEnabledChange(glass)
+    }
 
     // ========== 引导流程状态 ==========
     // 只在首次启动时显示引导流程
@@ -745,7 +785,9 @@ private fun TabulaApp(
     }
 
     var isDeletingRecycleBin by remember { mutableStateOf(false) }
-    var recycleBinLoadError by remember { mutableStateOf(false) }
+    var loadErrorTitle by remember { mutableStateOf<String?>(null) }
+    var needsFirstLoadRetry by remember { mutableStateOf(false) }
+    val recycleBinLoadError = loadErrorTitle != null || needsFirstLoadRetry
     var recycleBinLoadRevision by remember { mutableIntStateOf(0) }
     var systemBuckets by remember { mutableStateOf<List<LocalImageRepository.SystemBucket>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
@@ -793,6 +835,7 @@ private fun TabulaApp(
      */
     fun capturedTicket(): Ticket = Ticket.None.capture(sessionBatchIds)
 
+    val albumChange by albumManager.mediaChanges.collectAsState()
     val albums by albumManager.albums.collectAsState()
     val albumMappings by albumManager.mappings.collectAsState()
     val excludedAlbumCount by albumManager.excludedAlbumCount.collectAsState()
@@ -804,6 +847,15 @@ private fun TabulaApp(
     // 图集清理模式状态（提升到 TabulaApp 级别，避免导航时丢失）
     var isAlbumCleanupMode by remember { mutableStateOf(false) }
     var selectedCleanupAlbum by remember { mutableStateOf<Album?>(null) }
+    var selectedMonth by remember { mutableStateOf<com.tabula.v3.ui.components.MonthInfo?>(null) }
+    val deckStore = remember { DeckCheckpointStore.get(context) }
+    val deckProgress = remember { DeckProgress(deckStore::save) }
+    DisposableEffect(deckProgress) {
+        onDispose { deckProgress.detach() }
+    }
+    var showDeckHistory by remember { mutableStateOf(false) }
+    // An undo window or a write may finish while either history dialog is visible.
+    var historyRevision by remember { mutableIntStateOf(0) }
 
     // #90：模式隔离的单一判据——只有随机漫步的**普通整理模式**才记录、
     // 展示、接受本轮意图。进入或退出专清、切到相似推荐时这套状态全部清掉。
@@ -897,9 +949,9 @@ private fun TabulaApp(
     }
     
     // ========== 原图删除提醒状态 ==========
-    var showSourceImageDeletionDialog by remember { mutableStateOf(false) }
+    var sourceCleanupDialog by remember { mutableStateOf<AlbumManager.CleanableUrisResult?>(null) }
+    var cleaningSources by remember { mutableStateOf(false) }
     var pendingSourceImageUris by remember { mutableStateOf<List<android.net.Uri>>(emptyList()) }
-    var dialogSourceImageUris by remember { mutableStateOf<List<android.net.Uri>>(emptyList()) }
     var unverifiedSourceImageCount by remember { mutableIntStateOf(0) }
     var sourceImageDeletionStrategy by remember { mutableStateOf(preferences.sourceImageDeletionStrategy) }
     
@@ -912,11 +964,10 @@ private fun TabulaApp(
             if (cleanableResult.sourceUris.isNotEmpty() &&
                 sourceImageDeletionStrategy == SourceImageDeletionStrategy.ASK_EVERY_TIME
             ) {
-                dialogSourceImageUris = cleanableResult.sourceUris.toList()
-                showSourceImageDeletionDialog = true
+                if (!cleaningSources && sourceCleanupDialog == null) sourceCleanupDialog = cleanableResult
             } else if (cleanableResult.sourceUris.isEmpty()) {
                 // 清理候选变化后不能留下过期列表或确认框。
-                showSourceImageDeletionDialog = false
+                sourceCleanupDialog = null
             }
         }
     }
@@ -1085,7 +1136,15 @@ private fun TabulaApp(
         return false
     }
 
-    fun applyCleanupRecords(records: List<ImageFile>) {
+    fun canApplyBinSnapshot(revision: Long): Boolean {
+        if (revision == recycleBinManager.revision && isMediaSnapshotCurrent(mediaAccessRevision)) return true
+        // Never publish an older full list over a newer addition or restore.
+        recycleBinLoadRevision++
+        return false
+    }
+
+    fun applyCleanupRecords(records: List<ImageFile>, revision: Long) {
+        if (!canApplyBinSnapshot(revision)) return
         val moved = records.mapTo(hashSetOf(), ::cleanupIdentityKey)
         allImages = allImages.filterNot { cleanupIdentityKey(it) in moved }
         imagesForSorting = imagesForSorting.filterNot { cleanupIdentityKey(it) in moved }
@@ -1201,13 +1260,16 @@ private fun TabulaApp(
     // 经 CancellationException 原样退出，apply/error 不为被取消扫描执行。
     LaunchedEffect(
         mediaAccessRevision,
+        albumChange,
         deletionRecoveryRevision,
         deletePermissionInFlight,
         recycleBinLoadRevision,
         IntentCommitController.revision,
         isDeletingRecycleBin
     ) {
+        val changeAtStart = albumChange
         val loadRevision = recycleBinLoadRevision
+        val binAtStart = recycleBinManager.revision
         val commitRevision = IntentCommitController.revision
         val intentMediaChanged = cleanup.intentMediaRevision != mediaAccessRevision
         if (intentMediaChanged) cleanup.beforeMediaRefresh()
@@ -1222,22 +1284,33 @@ private fun TabulaApp(
                 Toast.makeText(context, "上次删除尚有无法核对的照片，请检查照片访问权限或存储卷后重试", Toast.LENGTH_LONG).show()
             },
             onError = {
-                recycleBinLoadError = true
-                Toast.makeText(context, "回收站记录未能读取或核对，原记录已保留，请重试", Toast.LENGTH_LONG).show()
+                loadErrorTitle = if (it is RecycleBinPersistenceException) "回收站记录未能读取" else "未能加载照片"
+                // Closing the alert does not turn an unverified first read into an empty library.
+                needsFirstLoadRetry = appliedMediaRevision < 0 && allImages.isEmpty()
             },
             onFinally = { isLoading = false },
+            stillCurrent = { mediaLoadActive() && isMediaSnapshotCurrent(mediaAccessRevision) },
             onLibraryLoaded = (intentRuntime.ocrCache::retainAccessible).takeIf { ocrCacheMediaRevision != mediaAccessRevision },
-            apply = applySnapshot@{ projected, deleted ->
+            canCommit = {
                 if (loadRevision != recycleBinLoadRevision || commitRevision != IntentCommitController.revision ||
-                    !isMediaSnapshotCurrent(mediaAccessRevision)
-                ) return@applySnapshot
+                    changeAtStart != albumManager.mediaChanges.value || isDeletingRecycleBin
+                ) {
+                    false
+                } else if (binAtStart != recycleBinManager.revision) {
+                    // Invalidate only an overlapping read, never reload for an idle single-card write.
+                    recycleBinLoadRevision++
+                    false
+                } else true
+            },
+            apply = { projected, deleted ->
                 appliedMediaRevision = mediaAccessRevision
                 ocrCacheMediaRevision = mediaAccessRevision
                 allImages = projected.allImages
                 imagesForSorting = projected.imagesExcludingTabula
                 systemBuckets = projected.systemBuckets
                 deletedImages = deleted
-                recycleBinLoadError = false
+                loadErrorTitle = null
+                needsFirstLoadRetry = false
                 if (intentMediaChanged && isMediaSnapshotCurrent(mediaAccessRevision)) {
                     recomputeStagedCleanupSelection {
                         if (!isMediaSnapshotCurrent(mediaAccessRevision)) return@recomputeStagedCleanupSelection
@@ -1252,8 +1325,8 @@ private fun TabulaApp(
 
     // A shortcut may arrive while the app is showing permissions, the disclaimer or an
     // in-flight system request. Only consume it after this foreground's snapshot is applied.
+    val lifecycleState by activityLifecycle.currentStateFlow.collectAsState()
     if (pendingShortcut != null) {
-        val lifecycleState by activityLifecycle.currentStateFlow.collectAsState()
         val ready = lifecycleState == Lifecycle.State.RESUMED &&
             !showOnboarding && !showDisclaimer && currentScreen != AppScreen.DISCLAIMER &&
             appliedMediaRevision == mediaAccessRevision && cleanup.intentMediaReady() &&
@@ -1275,19 +1348,26 @@ private fun TabulaApp(
         }
     }
 
-    if (recycleBinLoadError) {
+    fun retryMediaLoad() {
+        if (loadErrorTitle == null && (!needsFirstLoadRetry || isLoading)) return
+        loadErrorTitle = null
+        if (needsFirstLoadRetry) isLoading = true
+        recycleBinLoadRevision++
+    }
+
+    loadErrorTitle?.let { title ->
         androidx.compose.material3.AlertDialog(
-            onDismissRequest = { recycleBinLoadError = false },
-            title = { Text("回收站记录未能读取") },
-            text = { Text("无法读取或保存回收站记录。原有记录未清空，请重试。") },
+            onDismissRequest = { loadErrorTitle = null },
+            title = { Text(title) },
+            text = { Text("暂时无法核对照片和回收站记录。请稍后重试。") },
             confirmButton = {
-                Button(onClick = { recycleBinLoadError = false; recycleBinLoadRevision++ }) { Text("重试") }
+                Button(onClick = ::retryMediaLoad) { Text("重试") }
             }
         )
     }
 
     fun deleteRecycleBinImages(images: List<ImageFile>) {
-        if (isDeletingRecycleBin || deletePermissionInFlight || images.isEmpty()) return
+        if (isDeletingRecycleBin || cleaningSources || deletePermissionInFlight || images.isEmpty()) return
         val snapshot = images.toList()
         // 审计意见（#88 四轮）：在**用户点删除的这一刻**冻结副本证据快照。
         //
@@ -1315,6 +1395,13 @@ private fun TabulaApp(
                 var recoveredCount = 0
                 val summary = deleteRecycleBinSelection(
                     snapshot.map { it.uri }, recycleBinManager,
+                    selectedRecords = snapshot,
+                    verifySelection = { receipts ->
+                        val visible = LocalImageRepository(context).visibleRestoreRows(receipts)
+                        com.tabula.v3.data.repository.matchesRecycleSelection(receipts, visible) &&
+                            (receipts.size == snapshot.size ||
+                                reverifyDuplicatesBeforeDeletion(receipts, evidenceSnapshot))
+                    },
                     request = fileOperationManager::deleteImages,
                     resolveVolume = { resolveMediaVolumeName(context, it) },
                     permission = { result ->
@@ -1364,6 +1451,8 @@ private fun TabulaApp(
      */
     fun restoreImagesInOneTransaction(images: List<ImageFile>, undo: BatchRecycleUndo? = null, history: Boolean = false) {
         if (images.isEmpty() || isDeletingRecycleBin || deletePermissionInFlight) return
+        fun accessCurrent() = mediaLoadActive() && isMediaSnapshotCurrent(mediaAccessRevision)
+        if (!accessCurrent()) return
         if (undo != null) batchUndoInFlight = true
         scope.launch {
             try {
@@ -1437,7 +1526,11 @@ private fun TabulaApp(
                 }
                 // 单一记录事务：只移除核验通过的条目；未知项原样保留。
                 val removeStart = if (measureUndo) SystemClock.elapsedRealtime() else 0L
-                val result = recycleBinManager.removeBatchRecords(restorable, missing)
+                val result = recycleBinManager.removeBatchRecords(restorable, missing, ::accessCurrent)
+                if (result.stale) {
+                    refreshChangedPhotos()
+                    return@launch
+                }
                 if (measureUndo) {
                     val end = SystemClock.elapsedRealtime()
                     Log.i("SubmitUndoBenchmark", JSONObject()
@@ -1468,17 +1561,19 @@ private fun TabulaApp(
                         "restored=${restored.map { it.mediaIdentityKey() }} " +
                         "dropped=${dropped.map { it.mediaIdentityKey() }} alreadyRestored=$alreadyRestored"
                 }
-                deletedImages = deletedImages.filterNot { row ->
-                    removed.any { it.isSameRecycleRecord(row) }
-                }
                 val restoredImages = restored.map { visibleByIdentity.getValue(it.mediaIdentityKey()) }
-                restoredImages.forEach { image ->
-                    if (allImages.none { it.matchesSameMediaIdentity(image) }) allImages = allImages + image
-                    val isInTabulaAlbum = albums.any { album ->
-                        album.systemAlbumPath?.trimEnd('/')?.substringAfterLast('/') == image.bucketDisplayName
+                val published = recycleBinManager.publishRestoreIfCurrent(result, ::accessCurrent) {
+                    deletedImages = deletedImages.filterNot { row ->
+                        removed.any { it.isSameRecycleRecord(row) }
                     }
-                    if (!isInTabulaAlbum && imagesForSorting.none { it.matchesSameMediaIdentity(image) }) {
-                        imagesForSorting = imagesForSorting + image
+                    restoredImages.forEach { image ->
+                        if (allImages.none { it.matchesSameMediaIdentity(image) }) allImages = allImages + image
+                        val isInTabulaAlbum = albums.any { album ->
+                            album.systemAlbumPath?.trimEnd('/')?.substringAfterLast('/') == image.bucketDisplayName
+                        }
+                        if (!isInTabulaAlbum && imagesForSorting.none { it.matchesSameMediaIdentity(image) }) {
+                            imagesForSorting = imagesForSorting + image
+                        }
                     }
                 }
                 // 恢复改变软删除集合，推荐派生集合同步失效（与移除路径对称）。
@@ -1488,9 +1583,10 @@ private fun TabulaApp(
                         restored.take(3).joinToString("、") { it.displayName })
                 }
                 // 重新查询媒体与持久回收站，统一刷新照片、相册数量和封面。
-                if (removed.isNotEmpty() || alreadyRestored > 0) recycleBinLoadRevision++
+                if (!published || removed.isNotEmpty() || alreadyRestored > 0) recycleBinLoadRevision++
                 if (undo != null) {
-                    if (restored.isNotEmpty()) {
+                    // Recording history can suspend. Check freshness again before touching a live selection.
+                    if (published && restored.isNotEmpty() && accessCurrent() && result.revision == recycleBinManager.revision) {
                         when (currentScreen) {
                             AppScreen.INTENT_BATCH, AppScreen.STAGED_CLEANUP -> {
                                 val intentGeneration = intentRuntime.generation.get()
@@ -1598,49 +1694,48 @@ private fun TabulaApp(
         }
     }
     
-    /**
-     * 批量删除原图（清理功能）
-     * 
-     * @param uris 待删除的 URI 列表
-     * @param onResult 回调，返回成功删除的 URI 列表
-     */
-    fun performDeleteUris(uris: List<android.net.Uri>, onResult: (BatchDeleteSummary<android.net.Uri>) -> Unit) {
-        if (uris.isEmpty()) {
-            onResult(BatchDeleteSummary(emptySet(), emptySet(), false, null))
-            return
-        }
-        
+    // Bind each batch to the original confirmation, including the verified copy.
+    fun performDeleteUris(confirmed: AlbumManager.CleanableUrisResult) {
+        if (cleaningSources || deletePermissionInFlight || isDeletingRecycleBin) return
+        cleaningSources = true
         scope.launch {
-            // C2/T04：原图清理入口接入串行按项批处理（分批/取消不请求后续批/部分成功/UNKNOWN 隔离）。
-            val summary = deleteInBatches(
-                items = uris,
-                deleteBatch = { batch ->
-                    deleteMediaUrisBatch(
-                        batch,
-                        request = fileOperationManager::deleteImages,
-                        permission = { result ->
-                            suspendCancellableCoroutine { continuation ->
-                                onRequestDeletePermission(result.intentSender) { allowed ->
-                                    if (continuation.isActive) continuation.resume(allowed)
+            try {
+                val summary = albumManager.deleteVerifiedSources(
+                    confirmed,
+                    request = { batch ->
+                        deleteMediaUrisBatch(
+                            batch,
+                            request = fileOperationManager::deleteImages,
+                            permission = { result ->
+                                suspendCancellableCoroutine { continuation ->
+                                    onRequestDeletePermission(result.intentSender) { allowed ->
+                                        if (continuation.isActive) continuation.resume(allowed)
+                                    }
                                 }
-                            }
-                        },
-                        verify = fileOperationManager::verifyDeletionState
-                    )
-                },
-                onDeleted = { confirmed ->
-                    withContext(NonCancellable) {
-                        val keys = confirmed.map { it.toString() }.toSet()
-                        albumManager.clearDeletedUris(keys)
-                        allImages = allImages.filter { it.uri.toString() !in keys }
-                        imagesForSorting = imagesForSorting.filter { it.uri.toString() !in keys }
-                        pendingSourceImageUris = pendingSourceImageUris.filter { it !in confirmed }
+                            },
+                            verify = fileOperationManager::verifyDeletionState
+                        )
+                    },
+                    onDeleted = { confirmed ->
+                        withContext(NonCancellable) {
+                            val keys = confirmed.map { it.toString() }.toSet()
+                            albumManager.clearDeletedUris(keys)
+                            allImages = allImages.filter { it.uri.toString() !in keys }
+                            imagesForSorting = imagesForSorting.filter { it.uri.toString() !in keys }
+                            pendingSourceImageUris = pendingSourceImageUris.filter { it !in confirmed }
+                        }
                     }
-                }
-            )
-            val deletedUris = summary.deleted.map { it.toString() }.toSet()
-            Log.d("TabulaApp", "Cleanup deleted: ${deletedUris.size}/${uris.size}")
-            onResult(summary)
+                )
+                pendingSourceImageUris = confirmed.sourceUris.filter { it in summary.remaining }
+                Toast.makeText(context, mediaDeletionMessage(summary, "原图"), Toast.LENGTH_LONG).show()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                Log.w("TabulaApp", "Source verification or cleanup failed", error)
+                Toast.makeText(context, "未能完成原图核对或清理，已停止后续操作", Toast.LENGTH_LONG).show()
+            } finally {
+                cleaningSources = false
+            }
         }
     }
 
@@ -1668,6 +1763,7 @@ private fun TabulaApp(
      */
     fun commitPendingArchiveWithFeedback(
         action: AlbumManager.PendingArchive,
+        report: com.tabula.v3.ui.screens.ActionReport,
         snapshot: List<ImageFile> = allImages + deletedImages
     ) {
         scope.launch {
@@ -1691,6 +1787,7 @@ private fun TabulaApp(
                 AlbumManager.ArchiveCommitOutcome.COMMITTED,
                 AlbumManager.ArchiveCommitOutcome.COPY_FAILED -> {
                     val result = when {
+                        receipt.failureReason != null -> receipt.failureReason
                         receipt.ambiguousTarget -> "多个位置有同名图集，未复制"
                         outcome == AlbumManager.ArchiveCommitOutcome.COPY_FAILED -> "未能确认归档成功"
                         receipt.reused -> "已复用副本"
@@ -1699,15 +1796,36 @@ private fun TabulaApp(
                     val detail = if (receipt.destinationUri == null) "原图已保留" else
                         "${receipt.byteCount} 字节 · ${receipt.destinationUri}" +
                             if (receipt.evidenceRecorded) "" else " · 未保存副本凭证"
+                    val location = action.copyTarget?.let { target ->
+                        if (target.relativePath == null) "" else
+                            (if (target.volumeName == "external_primary") "内部存储" else target.volumeName) +
+                                "/${target.relativePath}\n"
+                    }.orEmpty()
                     val saved = com.tabula.v3.data.repository.OrganizerHistory.record(context,
-                        "$result · ${action.albumName}", "${archivedImage?.displayName ?: action.imageId}\n$detail")
-                    Toast.makeText(context, "$result · ${action.albumName}" +
+                        "$result · ${action.displayName}", "${archivedImage?.displayName ?: action.imageId}\n$location$detail")
+                    if (saved) historyRevision++
+                    report(when {
+                        outcome == AlbumManager.ArchiveCommitOutcome.COPY_FAILED -> Outcome.FAILED
+                        receipt.reused -> Outcome.REUSED
+                        else -> Outcome.CREATED
+                    }, result)
+                    Toast.makeText(context, "$result · ${action.displayName}" +
                         if (saved) "" else "（历史未保存）", Toast.LENGTH_SHORT).show()
                 }
-                AlbumManager.ArchiveCommitOutcome.NOT_CLAIMED ->
+                AlbumManager.ArchiveCommitOutcome.NOT_CLAIMED -> {
+                    report(Outcome.FAILED, "未能确认归档结果，请核对整理历史")
                     android.util.Log.w("TabulaApp", "Archive action not claimed (already committed/cancelled): ${action.id}")
+                }
             }
         }
+    }
+
+    if (showDeckHistory) {
+        com.tabula.v3.ui.screens.OrganizerHistoryDialog(
+            onDismiss = { showDeckHistory = false },
+            historyRevision = historyRevision,
+            restore = { restoreImagesInOneTransaction(it, history = true) }
+        )
     }
 
     val pendingArchive = remember { mutableStateOf<((Boolean) -> Unit)?>(null) }
@@ -1813,6 +1931,48 @@ private fun TabulaApp(
             batchSize = currentBatchSize,
             isLoading = isLoading,
             topBarDisplayMode = currentTopBarMode,
+            progress = deckProgress,
+            onHistory = { showDeckHistory = true },
+            onStyleOffer = if (offerGlass && pendingShortcut == null && lifecycleState == Lifecycle.State.RESUMED &&
+                currentScreen == AppScreen.DECK && !showOnboarding && !showDisclaimer &&
+                !isAlbumMode && !isAlbumCleanupMode && !enteringCleanup && !cleanup.intentOnHome &&
+                !showDeckHistory && !showIntentAssistKeyDialog && !isDeletingRecycleBin &&
+                !deletePermissionInFlight && !cleaningSources && sourceCleanupDialog == null &&
+                loadErrorTitle == null && !needsFirstLoadRetry && pendingBatchUndos.isEmpty() &&
+                !IntentCommitController.saving && deckProgress.current?.resumed != true
+            ) ::chooseStyle else null,
+            onRetryFirstLoad = if (needsFirstLoadRetry) ::retryMediaLoad else null,
+            libraryReady = appliedMediaRevision == mediaAccessRevision && !recycleBinLoadError,
+            libraryIsCurrent = { mediaLoadActive() && isMediaSnapshotCurrent(mediaAccessRevision) },
+            retryOrdinary = retry@{ owner, rows ->
+                if (rows !== imagesForSorting || owner !== deckProgress.current || owner.mode != preferences.recommendMode ||
+                    !mediaLoadActive() || !isMediaSnapshotCurrent(mediaAccessRevision) || isAlbumCleanupMode
+                ) throw CancellationException("Batch changed before retry")
+                val failed = owner.retryRows(rows, albumManager.getExcludedAlbumIds())
+                if (failed.isNotEmpty()) {
+                    activeSimilarGroup = null
+                    homeIntentReasons = emptyMap()
+                    deckProgress.begin(owner.mode, resumed = false, persist = true)
+                }
+                failed
+            },
+            restoreOrdinary = restore@{ rows ->
+                if (preferHomeIntentRanking && preferences.stagedCleanupSourceKeys.isNotEmpty() ||
+                    cleanup.intentOnHome || pendingShortcut != null
+                ) return@restore emptyList()
+                val mode = preferences.recommendMode
+                val blocked = albumManager.getExcludedAlbumIds()
+                val restored = deckStore.restore(mode, rows).filterNot { it.bucketDisplayName in blocked }
+                if (!mediaLoadActive() || !isMediaSnapshotCurrent(mediaAccessRevision) ||
+                    rows !== imagesForSorting || mode != preferences.recommendMode || isAlbumCleanupMode
+                ) throw CancellationException("Library changed during restore")
+                if (restored.isNotEmpty()) {
+                    activeSimilarGroup = null
+                    homeIntentReasons = emptyMap()
+                    deckProgress.begin(mode, resumed = true, persist = true)
+                }
+                restored
+            },
             onKeep = { kept: ImageFile ->
                 preferences.totalReviewedCount++
                 // #90：成功保留也计入本轮统计（只在随机漫步普通整理模式）
@@ -1831,20 +1991,51 @@ private fun TabulaApp(
             onBatchChanged = { batch -> currentDeckBatch = batch },
             // #90 第五轮：上滑发起删除时用于绑定凭证（当前会话/批次）
             currentIntentTicket = { capturedTicket() },
-            onRemove = { pending ->
+            onRemove = { pending, report ->
                 // #90 第五轮：凭证由卡片的待删除记录带下来（上滑那一刻绑定的），
                 // 这里**不再**重取当前批次——撤销超时/被顶掉时可能已经换批，
                 // 重取会把旧批的动作记到新批统计上。
                 val image = pending.image
                 val deleteTicket = pending.ticket
                 scope.launch {
+                    var written = false
+                    var added = false
                     try {
-                        recycleBinManager.addToRecycleBin(image)
-                        albumCleanupEngine.recordUserRemovedImage(image)
-                        val persisted = recycleBinManager.loadRecycleBin()
+                        if (BuildConfig.DEBUG) PendingDeleteTestHook.beforeWrite(image.mediaIdentityKey())
+                        val addition = recycleBinManager.addVerifiedPhoto(
+                            image,
+                            isCurrent = { isMediaSnapshotCurrent(mediaAccessRevision) },
+                            visible = LocalImageRepository(context)::visibleRestoreRows
+                        )
+                        if (addition.stale) {
+                            val reason = "照片已更改或无法访问，未移入回收站"
+                            report(Outcome.FAILED, reason)
+                            Toast.makeText(context, reason, Toast.LENGTH_LONG).show()
+                            return@launch
+                        }
+                        val stored = addition.records.singleOrNull { it.matchesSameMediaIdentity(image) }
+                        if (stored == null || stored.copy(deletedAt = 0L) != image) {
+                            val reason = "回收站中已有不同版本，未能确认这张照片"
+                            report(Outcome.FAILED, reason)
+                            Toast.makeText(context, reason, Toast.LENGTH_LONG).show()
+                            return@launch
+                        }
+                        written = true
+                        added = addition.added.isNotEmpty()
+                        // The bin transaction is durable now. Failure of secondary
+                        // bookkeeping cannot change the user-visible outcome.
+                        try {
+                            albumCleanupEngine.recordUserRemovedImage(image)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w("TabulaApp", "Could not update cleanup progress", e)
+                            Toast.makeText(context, "照片已在回收站，专清进度未能同步", Toast.LENGTH_LONG).show()
+                        }
+                        val persisted = addition.records
                         // 写成功后才记账；只有发起时那批仍有效才计入
                         val beforeKeys = roundSession.currentBatchIdentityKeys
-                        if (tracksRoundIntent) {
+                        if (added && tracksRoundIntent) {
                             roundSession = DeferredActionLedger.onDeletePersisted(
                                 session = roundSession,
                                 pending = DeferredActionLedger.Pending(image, deleteTicket),
@@ -1863,19 +2054,34 @@ private fun TabulaApp(
                         )
                         // 即时状态与刷新后的投影同口径：按媒体身份（卷, ID）过滤，
                         // 跨卷同数值 ID 的其他照片不受本次回收影响。
-                        allImages = allImages.filterNot { row -> persisted.any { it.matchesSameMediaIdentity(row) } }
-                        imagesForSorting =
-                            imagesForSorting.filterNot { row -> persisted.any { it.matchesSameMediaIdentity(row) } }
-                        deletedImages = persisted
+                        if (canApplyBinSnapshot(addition.revision)) {
+                            val keys = persisted.mapTo(hashSetOf()) { it.mediaIdentityKey() }
+                            val legacy = persisted.filter { it.volumeName == null }.mapTo(hashSetOf()) { it.id }
+                            fun hidden(row: ImageFile) = if (row.volumeName == null) persisted.any { it.id == row.id }
+                            else row.id in legacy || row.mediaIdentityKey() in keys
+                            allImages = allImages.filterNot(::hidden)
+                            imagesForSorting = imagesForSorting.filterNot(::hidden)
+                            deletedImages = persisted
+                        }
+                        if (added) historyRevision++
                         if (cleanup.intentOnHome && cleanup.intentScan?.images.orEmpty().any { it.matchesSameMediaIdentity(image) }) {
                             cleanup.leaveIntentBatch()
                         }
-                        preferences.totalReviewedCount++
-                        preferences.totalDeletedCount++
+                        report(if (added) Outcome.BINNED else Outcome.ALREADY_BINNED, null)
+                        if (added) {
+                            preferences.totalReviewedCount++
+                            preferences.totalDeletedCount++
+                        }
                         recommendationEngine.invalidateSimilarGroupCache()
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
+                        if (written) {
+                            report(if (added) Outcome.BINNED else Outcome.ALREADY_BINNED, null)
+                            Log.w("TabulaApp", "Bin saved but projection failed", e)
+                            Toast.makeText(context, "照片已在回收站，请重新打开以刷新", Toast.LENGTH_LONG).show()
+                            return@launch
+                        }
                         // 失败回退：这张不计入本轮。同样只有发起时那批仍然有效
                         // 才回退——换批后撤销旧动作不能删掉新批次里的记录
                         roundSession = DeferredActionLedger.onDeleteFailed(
@@ -1883,6 +2089,7 @@ private fun TabulaApp(
                             pending = DeferredActionLedger.Pending(image, deleteTicket),
                             currentIds = sessionBatchIds
                         )
+                        report(Outcome.FAILED, "回收站记录写入失败，原图已保留")
                         Log.e("TabulaApp", "Could not mark photo for deletion", e)
                         Toast.makeText(context, "未能保存回收站记录，照片仍保留在待整理照片中", Toast.LENGTH_LONG).show()
                     }
@@ -1900,16 +2107,15 @@ private fun TabulaApp(
             },
             albums = albums,
             systemBuckets = systemBuckets,
-            onAlbumSelect = { imageId, imageUri, albumId ->
+            onAlbumSelect = { image, album, report ->
                 settleArchive(commit = true)
-                val album = albums.find { it.id == albumId }
-                val action = albumManager.queueImageToAlbum(
-                    imageId, imageUri, albumId, album?.name ?: albumId, capturedTicket(),
-                    album?.copyTarget ?: com.tabula.v3.data.model.AlbumCopyTarget(null, null)
-                )
+                val action = albumManager.queueSelectedArchive(image, album, capturedTicket())
                 pendingArchive.value = { commit ->
-                    if (commit) commitPendingArchiveWithFeedback(action)
-                    else albumManager.cancelPendingArchive(action.id)
+                    if (commit) commitPendingArchiveWithFeedback(action, report)
+                    else {
+                        albumManager.cancelPendingArchive(action.id)
+                        report(Outcome.CANCELLED, null)
+                    }
                 }
             },
             onCreateAlbum = { name, color, emoji ->
@@ -1924,7 +2130,7 @@ private fun TabulaApp(
                     }
                 }
             },
-            onCreateAlbumAndClassify = { name, color, emoji, image ->
+            onCreateAlbumAndClassify = { name, color, emoji, image, report ->
                 settleArchive(commit = true)
                 val ticket = capturedTicket()
                 val creation = scope.async {
@@ -1940,12 +2146,14 @@ private fun TabulaApp(
                 // Undo cancels the copy, even when the new album is still being created.
                 pendingArchive.value = { commit ->
                     if (commit) scope.launch {
-                        val album = creation.await() ?: return@launch
-                        val action = albumManager.queueImageToAlbum(
-                            image.id, image.uri.toString(), album.id, album.name, ticket, album.copyTarget
-                        )
-                        commitPendingArchiveWithFeedback(action)
-                    }
+                        val album = creation.await()
+                        if (album == null) {
+                            report(Outcome.FAILED, "图集创建失败，原图已保留")
+                            return@launch
+                        }
+                        val action = albumManager.queueSelectedArchive(image, album, ticket)
+                        commitPendingArchiveWithFeedback(action, report)
+                    } else report(Outcome.CANCELLED, null)
                 }
             },
             onUndoAlbumAction = { settleArchive(commit = false) },
@@ -1979,6 +2187,15 @@ private fun TabulaApp(
             getRecommendedBatch = { images, size ->
                 // 审计修复（#87）：用带组身份的入口，把推荐引擎实际用到的
                 // SimilarGroup 记下来交给 DeckScreen；不再让 UI 猜组。
+                val requestedMode = preferences.recommendMode
+                val requestedRound = deckProgress.current
+                fun checkBatchOwner() {
+                    if (!mediaLoadActive() || !isMediaSnapshotCurrent(mediaAccessRevision) ||
+                        images !== imagesForSorting || requestedRound !== deckProgress.current ||
+                        requestedMode != preferences.recommendMode || isAlbumCleanupMode
+                    ) throw CancellationException("Stale recommendation request")
+                }
+                checkBatchOwner()
                 val sourceKeys = preferences.stagedCleanupSourceKeys
                 val mediaAtRequest = cleanup.intentMediaRevision
                 val provider = textReview.provider
@@ -2017,11 +2234,22 @@ private fun TabulaApp(
                             .filterNot { intentIdentityOf(it) in excludedLive }
                     }
                 } else emptyList()
+                checkBatchOwner()
+                // Album exclusions can keep the Deck unchanged while another
+                // volume gains a row with the same ID as a pick from 4.3.
+                val visibleAtSelection = allImages
+                val binAtSelection = deletedImages
+                val identities = visibleAtSelection + binAtSelection
+                fun completeIdentityPool() = hasFullLibraryAccess() &&
+                    visibleAtSelection === allImages && binAtSelection === deletedImages
                 val result = recommendationEngine.getRecommendedBatchWithGroup(
-                    images, size, identityCandidates = allImages + deletedImages,
+                    images, size, identityCandidates = identities,
+                    canMigrateLegacy = ::completeIdentityPool,
                     intentCandidates = rankedCandidates,
-                    alreadyShownIntentKeys = shownHomeIntentKeys.toSet()
+                    alreadyShownIntentKeys = shownHomeIntentKeys.toSet(),
+                    checkCurrent = ::checkBatchOwner
                 )
+                checkBatchOwner()
                 val priorityCandidates = rankedCandidates.asSequence().filter {
                     it.verdict.recommendation == com.tabula.v3.data.intent.IntentRecommendation.RECOMMEND ||
                         it.verdict.recommendation == com.tabula.v3.data.intent.IntentRecommendation.LOWER_PRIORITY
@@ -2033,12 +2261,19 @@ private fun TabulaApp(
                         provider != textReview.provider || useAggressive != cleanup.aggressiveRules
                     ) {
                         homeIntentReasons = emptyMap()
-                        recommendationEngine.getRecommendedBatchWithGroup(
-                            images, size, identityCandidates = allImages + deletedImages
-                        ).also { activeSimilarGroup = it.group }.images
-                            .filter { photo -> mediaAtRequest == cleanup.intentMediaRevision && cleanup.intentMediaReady() &&
+                        val fallback = recommendationEngine.getRecommendedBatchWithGroup(
+                            images, size, identityCandidates = identities,
+                            canMigrateLegacy = ::completeIdentityPool,
+                            checkCurrent = ::checkBatchOwner
+                        )
+                        checkBatchOwner()
+                        val rows = fallback.images.filter { photo ->
+                            mediaAtRequest == cleanup.intentMediaRevision && cleanup.intentMediaReady() &&
                                 imagesForSorting.any { it.matchesSameMediaIdentity(photo) }
-                            }.let { return@DeckScreen it }
+                        }
+                        activeSimilarGroup = fallback.group
+                        deckProgress.begin(requestedMode, resumed = false, persist = rows.isNotEmpty())
+                        return@DeckScreen rows
                     } else result.images.filter(::isCurrentHomeReviewPhoto)
                 }
                 homeIntentReasons = if (result.intentRanked) {
@@ -2050,6 +2285,7 @@ private fun TabulaApp(
                     }.toMap()
                 } else emptyMap()
                 activeSimilarGroup = result.group
+                deckProgress.begin(requestedMode, resumed = false, persist = published.isNotEmpty() && !result.intentRanked)
                 published
             },
             // 推荐模式刷新触发器（切换算法时刷新批次）
@@ -2104,26 +2340,8 @@ private fun TabulaApp(
             },
             // 刷新按钮回调（系统相册集成后，不需要同步，只需刷新）
             onSyncClick = {
-                scope.launch {
-                    Toast.makeText(context, "正在刷新图库...", Toast.LENGTH_SHORT).show()
-                    try {
-                        // 刷新图集列表和图片列表
-                        val repository = LocalImageRepository(context)
-                        val refreshedData = withContext(Dispatchers.IO) {
-                            val loadResult = repository.loadAllData()
-                            val projected = projectSnapshot(loadResult, deletedImages)
-                            albumManager.refreshAlbumsFromSystem(projected.systemBuckets)
-                            projected
-                        }
-                        systemBuckets = refreshedData.systemBuckets
-                        allImages = refreshedData.allImages
-                        imagesForSorting = refreshedData.imagesExcludingTabula
-                        Toast.makeText(context, "刷新完成", Toast.LENGTH_SHORT).show()
-                    } catch (e: Exception) {
-                        Log.e("TabulaApp", "Refresh failed", e)
-                        Toast.makeText(context, "刷新失败: ${e.message}", Toast.LENGTH_SHORT).show()
-                    }
-                }
+                recycleBinLoadRevision++
+                Toast.makeText(context, "正在刷新图库…", Toast.LENGTH_SHORT).show()
             },
             showHdrBadges = showHdrBadges,
             showMotionBadges = showMotionBadges,
@@ -2178,6 +2396,8 @@ private fun TabulaApp(
             // 图集清理模式状态（提升到 TabulaApp 级别）
             isAlbumCleanupMode = isAlbumCleanupMode,
             onAlbumCleanupModeChange = { isAlbumCleanupMode = it },
+            restoredMonth = selectedMonth,
+            onMonthChange = { selectedMonth = it },
             selectedCleanupAlbum = selectedCleanupAlbum,
             onSelectedCleanupAlbumChange = { selectedCleanupAlbum = it },
             pinnedAlbumNames = pinnedAlbumNames,
@@ -2191,10 +2411,9 @@ private fun TabulaApp(
                     pendingSourceImageUris = cleanableResult.sourceUris
                     unverifiedSourceImageCount = cleanableResult.unverifiedSourceCount
                     if (cleanableResult.sourceUris.isNotEmpty()) {
-                        dialogSourceImageUris = cleanableResult.sourceUris.toList()
-                        showSourceImageDeletionDialog = true
+                        if (!cleaningSources && sourceCleanupDialog == null) sourceCleanupDialog = cleanableResult
                     } else {
-                        showSourceImageDeletionDialog = false
+                        sourceCleanupDialog = null
                         if (cleanableResult.unverifiedSourceCount > 0) {
                             Toast.makeText(
                                 context,
@@ -2266,6 +2485,8 @@ private fun TabulaApp(
             imageCount = allImages.size,
             trashCount = deletedImages.size,
             onThemeChange = onThemeChange,
+            liquidGlassLabEnabled = liquidGlassLabEnabled,
+            onLiquidGlassLabEnabledChange = ::chooseStyle,
             onBatchSizeChange = { size -> currentBatchSize = size },
             onTopBarModeChange = { mode -> currentTopBarMode = mode },
             showHdrBadges = showHdrBadges,
@@ -2333,6 +2554,7 @@ private fun TabulaApp(
                 pinnedAlbumNames = preferences.pinnedAlbumNames
                 staged.refresh(allImages, deletedImages)
             },
+            historyRevision = historyRevision,
             onHistoryRestore = { restoreImagesInOneTransaction(it, history = true) },
             onNavigateToRelayReview = {
                 relayReviewOrigin = AppScreen.SETTINGS
@@ -2373,6 +2595,7 @@ private fun TabulaApp(
                         try {
                             if (!cleanupPhotosReady(requested.mapNotNull { it.image })) return@launch
                             var records = emptyList<ImageFile>()
+                            var binRevision = recycleBinManager.revision
                             var added = 0
                             val transaction = RelayRecycleTransaction(
                                 recycleWrite = { photos ->
@@ -2382,7 +2605,10 @@ private fun TabulaApp(
                                     check(!result.stale)
                                     added = result.added.size
                                 },
-                                recycleRead = { recycleBinManager.loadRecycleBin().also { records = it } },
+                                recycleRead = {
+                                    binRevision = recycleBinManager.revision
+                                    recycleBinManager.loadRecycleBin().also { records = it }
+                                },
                                 markRemove = { marks ->
                                     check(shareRelayStore.removeExact(marks) is ShareRelayStore.WriteResult.Ok)
                                 },
@@ -2392,7 +2618,7 @@ private fun TabulaApp(
                             if (outcome is RelayRecycleTransaction.Outcome.Done ||
                                 outcome is RelayRecycleTransaction.Outcome.MarkRemovalFailed
                             ) {
-                                applyCleanupRecords(records)
+                                applyCleanupRecords(records, binRevision)
                             } else if (added > 0) {
                                 recycleBinLoadRevision++
                             }
@@ -2495,8 +2721,6 @@ private fun TabulaApp(
                 fluidCloudEnabled = enabled
                 preferences.fluidCloudEnabled = enabled
             },
-            liquidGlassLabEnabled = liquidGlassLabEnabled,
-            onLiquidGlassLabEnabledChange = onLiquidGlassLabEnabledChange,
             // 标签收纳设置
             tagSelectionMode = tagSelectionMode,
             tagSwitchSpeed = tagSwitchSpeed,
@@ -2572,7 +2796,7 @@ private fun TabulaApp(
                 // scope.launch { albumManager.resetAlbumOrder() } // 方法不存在
             },
             onRefreshAlbums = {
-                 scope.launch { albumManager.refreshAlbumsFromSystem() }
+                 recycleBinLoadRevision++
             },
             onNavigateBack = { currentScreen = AppScreen.SETTINGS }
         )
@@ -2652,7 +2876,12 @@ private fun TabulaApp(
                 }
             },
             allImages = allImages,
-            getImagesForAlbum = { albumId -> albumManager.getImageIdsForAlbum(albumId) },
+            libraryReady = appliedMediaRevision == mediaAccessRevision && !recycleBinLoadError,
+            libraryIsCurrent = { mediaLoadActive() && isMediaSnapshotCurrent(mediaAccessRevision) },
+            onRefreshAlbumLibrary = {
+                appliedMediaRevision = -1
+                recycleBinLoadRevision++
+            },
             getAlbumImages = { albumId ->
                 // C0-DETAIL-EMPTY-RETRY 探针接缝（仅 debug 构建）：强制详情加载失败。
                 if (BuildConfig.DEBUG && preferences.debugForceAlbumLoadFailure) {
@@ -2679,8 +2908,14 @@ private fun TabulaApp(
                     }
                 }
             },
-            onUpdateAlbum = { album ->
-                scope.launch { albumManager.updateAlbum(album) }
+            onSetDisplayName = { album, display ->
+                scope.launch {
+                    fun canEdit() = mediaLoadActive() && isMediaSnapshotCurrent(mediaAccessRevision) &&
+                        appliedMediaRevision == mediaAccessRevision && !recycleBinLoadError
+                    if (!canEdit() || !albumManager.setDisplayName(album, display, ::canEdit)) {
+                        Toast.makeText(context, "显示名称未保存，请核对相册位置、重名和可用空间", Toast.LENGTH_LONG).show()
+                    }
+                }
             },
             onSetCover = { albumName, image ->
                 scope.launch { albumManager.setAlbumCover(albumName, image) }
@@ -2752,7 +2987,7 @@ private fun TabulaApp(
                     // 执行永久删除操作
                     performDeleteBatch(imagesToDelete) { summary ->
                         if (summary.deleted.isNotEmpty()) {
-                            scope.launch { albumManager.refreshAlbumsFromSystem() }
+                            recycleBinLoadRevision++
                         }
                         Toast.makeText(context, mediaDeletionMessage(summary, "图片"), Toast.LENGTH_LONG).show()
                     }
@@ -2762,23 +2997,13 @@ private fun TabulaApp(
     }
 
     val systemAlbumViewContent: @Composable () -> Unit = {
-        var bucketImages by remember(selectedBucketName) { mutableStateOf<List<ImageFile>>(emptyList()) }
-        LaunchedEffect(selectedBucketName) {
-            val bucketName = selectedBucketName
-            if (bucketName.isNullOrBlank()) {
-                bucketImages = emptyList()
-                return@LaunchedEffect
-            }
-
-            bucketImages = runCatching {
-                withContext(Dispatchers.IO) {
-                    LocalImageRepository(context).getImagesByBucket(bucketName)
-                }
-            }.onFailure { error ->
-                Log.e("TabulaApp", "Failed to load system bucket: $bucketName", error)
-            }.getOrDefault(emptyList())
+        val ready = appliedMediaRevision == mediaAccessRevision && !recycleBinLoadError
+        val bucketImages = remember(selectedBucketName, allImages, ready) {
+            val name = selectedBucketName
+            if (!ready || name.isNullOrBlank()) emptyList()
+            else allImages.filter { it.bucketDisplayName == name }
         }
-        
+
         SystemAlbumViewScreen(
             albumName = selectedBucketName ?: "",
             images = bucketImages,
@@ -2902,7 +3127,7 @@ private fun TabulaApp(
                                 refreshChangedPhotos()
                                 return@launch
                             }
-                            applyCleanupRecords(result.records)
+                            applyCleanupRecords(result.records, result.revision)
                             val message = when (val count = result.added.size) {
                                 0 -> "所选照片已在回收站"
                                 else -> "$count 张照片已移入回收站"
@@ -3067,9 +3292,11 @@ private fun TabulaApp(
                 IntentCommitController.submit(
                     cleanup, publishedSelectionKeys, batchUndoInFlight, recycleBinManager,
                     applyReceipt = { receipt ->
-                        allImages = allImages.filterNot { cleanupIdentityKey(it) in receipt.confirmedKeys }
-                        imagesForSorting = imagesForSorting.filterNot { cleanupIdentityKey(it) in receipt.confirmedKeys }
-                        deletedImages = receipt.addition.records
+                        if (canApplyBinSnapshot(receipt.addition.revision)) {
+                            allImages = allImages.filterNot { cleanupIdentityKey(it) in receipt.confirmedKeys }
+                            imagesForSorting = imagesForSorting.filterNot { cleanupIdentityKey(it) in receipt.confirmedKeys }
+                            deletedImages = receipt.addition.records
+                        }
                         recommendationEngine.invalidateSimilarGroupCache()
                     },
                     refresh = ::recomputeStagedCleanupSelection,
@@ -3214,10 +3441,12 @@ private fun TabulaApp(
                             // 部分成功：同步真实回收站状态，不声称整组未提交，
                             // 也不推进原组进度（失败的留待下次处理）。
                             if (result.succeeded.isNotEmpty()) {
-                                val okKeys = result.succeeded.map { it.mediaIdentityKey() }.toSet()
-                                allImages = allImages.filterNot { it.mediaIdentityKey() in okKeys }
-                                imagesForSorting = imagesForSorting.filterNot { it.mediaIdentityKey() in okKeys }
-                                deletedImages = addition.records
+                                if (canApplyBinSnapshot(addition.revision)) {
+                                    val okKeys = result.succeeded.map { it.mediaIdentityKey() }.toSet()
+                                    allImages = allImages.filterNot { it.mediaIdentityKey() in okKeys }
+                                    imagesForSorting = imagesForSorting.filterNot { it.mediaIdentityKey() in okKeys }
+                                    deletedImages = addition.records
+                                }
                                 preferences.totalReviewedCount += result.succeeded.size
                                 preferences.totalDeletedCount += result.succeeded.size
                             }
@@ -3321,6 +3550,8 @@ private fun TabulaApp(
     // ========== 引导流程处理（全屏，独立于主导航） ==========
     if (currentScreen == AppScreen.ONBOARDING) {
         OnboardingScreen(
+            glass = liquidGlassLabEnabled,
+            onStyle = ::chooseStyle,
             onSkipToMain = {
                 preferences.hasCompletedOnboarding = true
                 showOnboarding = false
@@ -3461,42 +3692,17 @@ private fun TabulaApp(
         )
         
         // ========== 原图删除提醒对话框 ==========
-        if (showSourceImageDeletionDialog) {
+        sourceCleanupDialog?.let { confirmed ->
             SourceImageDeletionDialog(
-                imageCount = dialogSourceImageUris.size,
+                imageCount = confirmed.sourceUris.size,
                 onConfirm = {
-                    // 只允许删除用户在弹窗中确认的候选；新出现的候选留待下次确认。
-                    val confirmedUris = dialogSourceImageUris.toSet()
-                    showSourceImageDeletionDialog = false
-                    scope.launch {
-                        // 仍对候选逐项深度复核，并限制到弹窗确认时的集合。
-                        val cleanableResult = albumManager.getReverifiedCleanableUrisForAllAlbums()
-                        val urisToDelete = cleanableResult.sourceUris.filter { it in confirmedUris }
-                        pendingSourceImageUris = urisToDelete
-                        unverifiedSourceImageCount = cleanableResult.unverifiedSourceCount
-                        if (urisToDelete.isEmpty()) {
-                            if (cleanableResult.unverifiedSourceCount > 0) {
-                                Toast.makeText(
-                                    context,
-                                    "副本尚未验证，已保留 ${cleanableResult.unverifiedSourceCount} 张原图",
-                                    Toast.LENGTH_LONG
-                                ).show()
-                            } else {
-                                Toast.makeText(context, "没有需要清理的原图", Toast.LENGTH_SHORT).show()
-                            }
-                            return@launch
-                        }
-
-                        pendingSourceImageUris = urisToDelete
-                        Toast.makeText(context, "正在删除 ${urisToDelete.size} 张原图...", Toast.LENGTH_SHORT).show()
-                        performDeleteUris(urisToDelete) { summary ->
-                            pendingSourceImageUris = urisToDelete.filter { it in summary.remaining }
-                            Toast.makeText(context, mediaDeletionMessage(summary, "原图"), Toast.LENGTH_LONG).show()
-                        }
+                    if (sourceCleanupDialog === confirmed) {
+                        sourceCleanupDialog = null
+                        performDeleteUris(confirmed)
                     }
                 },
                 onDismiss = {
-                    showSourceImageDeletionDialog = false
+                    sourceCleanupDialog = null
                 },
                 isDarkTheme = LocalIsDarkTheme.current
             )

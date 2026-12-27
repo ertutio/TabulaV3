@@ -160,6 +160,8 @@ internal fun deckCleanupPrefetchRequest(
     return ImageRequest.Builder(context)
         .data(spec.data)
         .size(spec.size)
+        .scale(coil.size.Scale.FIT)
+        .precision(coil.size.Precision.INEXACT)
         .memoryCacheKey(spec.memoryCacheKey)
         .diskCacheKey(spec.diskCacheKey)
         .allowHardware(false)

@@ -2,6 +2,7 @@ package com.tabula.v3.ui.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
@@ -452,7 +453,7 @@ private fun SelectionIndicator(
         if (isSelected) {
             Icon(
                 imageVector = Icons.Rounded.CheckCircle,
-                contentDescription = "?????",
+                contentDescription = "已选择",
                 tint = Color.White,
                 modifier = Modifier.size(18.dp)
             )
@@ -573,7 +574,7 @@ private fun AppAlbumCard(
 
         // 标题
         Text(
-            text = album.name,
+            text = album.displayName,
             color = textColor,
             fontSize = 14.sp,
             fontWeight = FontWeight.Medium,
@@ -705,7 +706,7 @@ private fun AppAlbumGridCard(
 
         // ???? - 3????????????
         Text(
-            text = album.name,
+            text = album.displayName,
             color = textColor,
             fontSize = 13.sp,
             fontWeight = FontWeight.Medium,
@@ -840,26 +841,37 @@ private fun CreateAlbumCard(
 ) {
     val context = LocalContext.current
 
+    val glass = regularEnabled()
+    val press = remember { RegularPress() }
+    val create = {
+        HapticFeedback.lightTap(context)
+        onClick()
+    }
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = modifier
-            .clickable {
-                HapticFeedback.lightTap(context)
-                onClick()
-            }
+            .then(if (glass) Modifier.then(press.observe(true)).clickable(
+                press.source, null, role = androidx.compose.ui.semantics.Role.Button, onClick = create
+            ) else Modifier.clickable(onClick = create))
     ) {
         // ???? - ??? + ??
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(1f)
-                .clip(RoundedCornerShape(12.dp))
-                .background(if (isDarkTheme) Color(0xFF2C2C2E) else Color(0xFFE5E5EA)),
+                .then(if (glass) Modifier.regularPanel(null, 20.dp)
+                    else Modifier.clip(RoundedCornerShape(12.dp))
+                        .background(if (isDarkTheme) Color(0xFF2C2C2E) else Color(0xFFE5E5EA))),
             contentAlignment = Alignment.Center
         ) {
+            if (glass) {
+                val focused by press.source.collectIsFocusedAsState()
+                Box(Modifier.matchParentSize().then(press.surface(20.dp, light = !isDarkTheme))
+                    .then(if (focused) Modifier.border(2.dp, regularAccent(), RoundedCornerShape(20.dp)) else Modifier))
+            }
             Text(
                 text = "+",
-                color = if (isDarkTheme) Color(0xFF8E8E93) else Color(0xFF636366),
+                color = if (glass) regularAccent() else if (isDarkTheme) Color(0xFF8E8E93) else Color(0xFF636366),
                 fontSize = 48.sp,
                 fontWeight = FontWeight.Light
             )
@@ -899,26 +911,37 @@ private fun CreateAlbumCardHorizontal(
 ) {
     val context = LocalContext.current
 
+    val glass = regularEnabled()
+    val press = remember { RegularPress() }
+    val create = {
+        HapticFeedback.lightTap(context)
+        onClick()
+    }
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
             .width(140.dp)
-            .clickable {
-                HapticFeedback.lightTap(context)
-                onClick()
-            }
+            .then(if (glass) Modifier.then(press.observe(true)).clickable(
+                press.source, null, role = androidx.compose.ui.semantics.Role.Button, onClick = create
+            ) else Modifier.clickable(onClick = create))
     ) {
         // ???? - ??? + ??
         Box(
             modifier = Modifier
                 .size(140.dp)
-                .clip(RoundedCornerShape(16.dp))
-                .background(if (isDarkTheme) Color(0xFF2C2C2E) else Color(0xFFE5E5EA)),
+                .then(if (glass) Modifier.regularPanel(null, 20.dp)
+                    else Modifier.clip(RoundedCornerShape(16.dp))
+                        .background(if (isDarkTheme) Color(0xFF2C2C2E) else Color(0xFFE5E5EA))),
             contentAlignment = Alignment.Center
         ) {
+            if (glass) {
+                val focused by press.source.collectIsFocusedAsState()
+                Box(Modifier.matchParentSize().then(press.surface(20.dp, light = !isDarkTheme))
+                    .then(if (focused) Modifier.border(2.dp, regularAccent(), RoundedCornerShape(20.dp)) else Modifier))
+            }
             Text(
                 text = "+",
-                color = if (isDarkTheme) Color(0xFF8E8E93) else Color(0xFF636366),
+                color = if (glass) regularAccent() else if (isDarkTheme) Color(0xFF8E8E93) else Color(0xFF636366),
                 fontSize = 56.sp,
                 fontWeight = FontWeight.Light
             )
@@ -1044,19 +1067,11 @@ private fun DraggableAlbumsGridInternal(
     val density = LocalDensity.current
     val coroutineScope = rememberCoroutineScope()
     
-    // ========== ?????????? ==========
-    // ??????????????????????????????? StateFlow ??????? UI "????"
-    var orderedAlbums by remember { mutableStateOf(albums) }
-    
-    // ?????? albums ?????????????????????????????????
-    // ??? albums ?? ID ?????? key??????? order ??????????????
-    val albumIds = remember(albums) { albums.map { it.id }.toSet() }
-    LaunchedEffect(albumIds) {
-        // ?? albums ????????????????/?????????????
-        orderedAlbums = albums
-    }
-    
-    // ?????
+    // Keep an optimistic drag order, but always render the current cover, label and target.
+    val byId = remember(albums) { albums.associateBy(Album::id) }
+    var orderedIds by remember(byId.keys) { mutableStateOf(byId.keys.toList()) }
+    val orderedAlbums = remember(byId, orderedIds) { orderedIds.map(byId::getValue) }
+
     var draggingAlbumId by remember { mutableStateOf<String?>(null) }
     var draggingStartIndex by remember { mutableIntStateOf(-1) }
     var currentTargetIndex by remember { mutableIntStateOf(-1) }  // ????????????
@@ -1361,7 +1376,7 @@ private fun DraggableAlbumsGridInternal(
                                             Modifier
                                         }
                                     )
-                                    .pointerInput(isSelectionMode, album.id) {
+                                    .pointerInput(isSelectionMode, album.id, albumIndex, byId.keys) {
                                         if (!isSelectionMode) {
                                             detectDragGesturesAfterLongPress(
                                                 onDragStart = { startOffset ->
@@ -1406,12 +1421,13 @@ private fun DraggableAlbumsGridInternal(
                                                         val targetIdx = currentTargetIndex
                                                         val startIdx = draggingStartIndex
                                                         HapticFeedback.lightTap(context)
-                                                        if (targetIdx != startIdx && targetIdx >= 0) {
-                                                            val newList = orderedAlbums.toMutableList()
-                                                            val item = newList.removeAt(startIdx)
-                                                            newList.add(targetIdx, item)
-                                                            orderedAlbums = newList
-                                                            onReorder(newList.map { it.id })
+                                                        if (targetIdx != startIdx && targetIdx in orderedIds.indices &&
+                                                            orderedIds.getOrNull(startIdx) == album.id
+                                                        ) {
+                                                            val next = orderedIds.toMutableList()
+                                                            next.add(targetIdx, next.removeAt(startIdx))
+                                                            orderedIds = next
+                                                            onReorder(next)
                                                         }
                                                     }
                                                     // ?????????????

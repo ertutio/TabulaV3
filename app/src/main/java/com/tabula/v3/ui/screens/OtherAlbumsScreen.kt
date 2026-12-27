@@ -215,7 +215,7 @@ private fun OtherAlbumRow(
         // 名称和数量
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = album.name,
+                text = album.displayName,
                 color = textColor,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Medium,

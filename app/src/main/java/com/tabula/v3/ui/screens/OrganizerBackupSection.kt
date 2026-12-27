@@ -99,15 +99,17 @@ fun OrganizerBackupSection(onRestored: () -> Unit) {
                 "备份偏好、查看次数、常用图集和长期保留记录，不含原图。文件含图集名称摘要和照片内容摘要，未加密，请妥善保管。",
                 style = MaterialTheme.typography.bodyMedium, color = colors.onSurface
             )
+            val actionInk = if (com.tabula.v3.ui.components.regularEnabled())
+                com.tabula.v3.ui.components.regularAccent() else Color.Unspecified
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                 TextButton(onClick = {
                     runCatching { save.launch("Tabula-" + System.currentTimeMillis() + ".json") }
                         .onFailure { notice = "未找到可用的文件选择器。" }
-                }) { Text("导出备份") }
+                }) { Text("导出备份", color = actionInk) }
                 TextButton(onClick = {
                     runCatching { open.launch(arrayOf("application/json", "application/octet-stream")) }
                         .onFailure { notice = "未找到可用的文件选择器。" }
-                }) { Text("从文件恢复") }
+                }) { Text("从文件恢复", color = actionInk) }
             }
         }
     }

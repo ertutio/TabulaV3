@@ -6,10 +6,12 @@ import android.os.SystemClock
 import android.util.Log
 import android.util.AtomicFile
 import com.tabula.v3.BuildConfig
+import com.tabula.v3.data.cleanup.cleanupSelectionIsCurrent
 import com.tabula.v3.data.preferences.AppPreferences
 import com.tabula.v3.data.model.ImageFile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -60,7 +62,7 @@ class RecycleBinManager internal constructor(
     constructor(context: Context) : this(
         AtomicRecycleBinStorage(File(context.filesDir, "recycle_bin.json")),
         AtomicRecycleBinStorage(File(context.filesDir, "recycle_bin_pending.json")),
-        { rows -> AppPreferences(context).acknowledgeCleanupMembers(rows.map { it.mediaIdentityKey() }.toSet()) }
+        { rows -> AppPreferences(context).acknowledgeCleanupRows(rows) }
     )
 
     companion object {
@@ -81,18 +83,27 @@ class RecycleBinManager internal constructor(
     private val mutex = Mutex()
     private var lastInsertionTime = 0L
 
+    // In-process freshness of the persisted list. Callers apply snapshots on
+    // Main where completion order can differ from the IO mutex acquisition order.
+    @Volatile
+    internal var revision = 0L
+        private set
+
     internal data class BatchAddition(
         val added: List<ImageFile>,
         val records: List<ImageFile>,
-        val stale: Boolean = false
+        val stale: Boolean = false,
+        val revision: Long = 0L
     )
     internal data class BatchRemoval(
         val restored: List<ImageFile>,
         val missing: List<ImageFile>,
-        val alreadyRestored: Int
+        val alreadyRestored: Int,
+        val revision: Long,
+        val stale: Boolean = false
     )
 
-    private suspend fun <T> transaction(action: () -> T): T = withContext(Dispatchers.IO) {
+    private suspend fun <T> transaction(action: suspend () -> T): T = withContext(Dispatchers.IO) {
         mutex.withLock {
             try {
                 action()
@@ -119,10 +130,36 @@ class RecycleBinManager internal constructor(
         // The caller may hold a generation lock to claim here. Release it before any
         // storage access, including legacy migration and AtomicFile read-back.
         if (claimIfCurrent?.invoke() == false) {
-            return@transaction BatchAddition(emptyList(), emptyList(), stale = true)
+            return@transaction rejectedAddition()
         }
+        addUnlocked(images, traceIntent = claimIfCurrent != null)
+    }
+
+    /** Single-card writes may have waited for undo and other bin transactions.
+     * Check only this photo, under the bin mutex, after reading the current file.
+     * The provider lookup must not re-enter the bin. No commands are replayed. */
+    internal suspend fun addVerifiedPhoto(
+        image: ImageFile,
+        isCurrent: () -> Boolean,
+        visible: suspend (List<ImageFile>) -> Map<String, ImageFile>
+    ): BatchAddition = transaction {
+        if (!isCurrent()) return@transaction rejectedAddition()
+        addUnlocked(listOf(image), traceIntent = false) { rows ->
+            isCurrent() && cleanupSelectionIsCurrent(rows, visible) && isCurrent()
+        }
+    }
+
+    private fun rejectedAddition() =
+        BatchAddition(emptyList(), emptyList(), stale = true, revision = revision)
+
+    private suspend fun addUnlocked(
+        images: List<ImageFile>,
+        traceIntent: Boolean,
+        checkRows: (suspend (List<ImageFile>) -> Boolean)? = null
+    ): BatchAddition {
         var needsMigration = false
         val items = loadUnlocked { needsMigration = true }.toMutableList()
+        if (checkRows?.invoke(images) == false) return rejectedAddition()
         val added = mutableListOf<ImageFile>()
         // Even two writes in the same millisecond must have distinct undo receipts.
         val now = maxOf(System.currentTimeMillis(), lastInsertionTime + 1)
@@ -136,26 +173,31 @@ class RecycleBinManager internal constructor(
         if (needsMigration || added.isNotEmpty()) saveUnlocked(items)
         if (added.isNotEmpty()) {
             lastInsertionTime = now
-            if (BuildConfig.DEBUG && claimIfCurrent != null) {
+            if (BuildConfig.DEBUG && traceIntent) {
                 Log.i("SubmitUndoBenchmark", JSONObject()
                     .put("phase", "intent-bin-persisted").put("receipt", now)
                     .put("atElapsedMs", SystemClock.elapsedRealtime()).toString())
             }
         }
-        BatchAddition(added, items)
+        return BatchAddition(added, items, revision = revision)
     }
 
     internal suspend fun removeBatchRecords(
         restorable: List<ImageFile>,
-        missing: List<ImageFile>
+        missing: List<ImageFile>,
+        isCurrent: () -> Boolean = { true }
     ) = transaction {
+        fun rejected() = BatchRemoval(emptyList(), emptyList(), 0, revision, stale = true)
+        if (!isCurrent()) return@transaction rejected()
         val items = loadUnlocked()
         val pending = pendingUnlocked().toSet()
+        if (!isCurrent()) return@transaction rejected()
         // Check the receipt again under the write lock. A restored and subsequently
         // re-added photo belongs to its new batch, even when its media ID is unchanged.
         val available = items.filter { it.uri !in pending }
         val restored = restorable.filter { receipt -> available.any { receipt.isSameRecycleRecord(it) } }
         val dropped = missing.filter { receipt -> available.any { receipt.isSameRecycleRecord(it) } }
+        if (!isCurrent()) return@transaction rejected()
         if (dropped.isNotEmpty()) beforeDiscard(dropped)
         val removed = restored + dropped
         if (removed.isNotEmpty()) {
@@ -164,7 +206,7 @@ class RecycleBinManager internal constructor(
         val alreadyRestored = restorable.count { receipt ->
             receipt.uri !in pending && items.none { it.matchesSameMediaIdentity(receipt) }
         }
-        BatchRemoval(restored, dropped, alreadyRestored)
+        BatchRemoval(restored, dropped, alreadyRestored, revision)
     }
 
     suspend fun removeFromRecycleBin(image: ImageFile) = removeAllFromRecycleBin(listOf(image))
@@ -190,6 +232,51 @@ class RecycleBinManager internal constructor(
     suspend fun getRecycleBinCount(): Int = loadRecycleBin().size
 
     suspend fun pendingDeletionUris(): List<Uri> = transaction { pendingUnlocked() }
+
+    // A pending URI may belong to a live Android confirmation or to a recovery
+    // read already outside the mutex. Neither is an abandoned journal entry.
+    // All accesses are under mutex, even the cancellation cleanup below.
+    private val activePending = mutableSetOf<Uri>()
+
+    /**
+     * Null selection recovers unowned entries. A new deletion must instead claim
+     * all the exact receipts before sending its request. Never hold the IO lock
+     * during a permission prompt, result query, or callback into another action.
+     */
+    internal suspend fun <T> withPendingOwnership(
+        selected: List<ImageFile>? = null,
+        action: suspend (owned: List<Uri>, busy: Set<Uri>) -> T
+    ): T {
+        var owned = emptyList<Uri>()
+        try {
+            val busy = transaction {
+                val pending = pendingUnlocked()
+                val inUse = pending.filterTo(mutableSetOf()) { it in activePending }
+                if (selected == null) {
+                    owned = pending.filterNot { it in inUse }
+                } else {
+                    val uris = selected.mapTo(linkedSetOf()) { it.uri }
+                    val live = loadUnlocked().filter { it.uri in uris }
+                    if (uris.isNotEmpty() && uris.size == selected.size && live.size == uris.size &&
+                        pending.none { it in uris } && uris.none { it in activePending } &&
+                        selected.all { receipt -> live.any { it.isSameRecycleRecord(receipt) } }
+                    ) {
+                        savePendingUnlocked(pending + uris)
+                        owned = uris.toList()
+                    }
+                }
+                activePending.addAll(owned)
+                inUse
+            }
+            return action(owned, busy)
+        } finally {
+            // Cancellation can occur while withContext(IO) delivers its result.
+            // Drop only the transient owner, never the durable recovery evidence.
+            if (owned.isNotEmpty()) withContext(NonCancellable) {
+                mutex.withLock { activePending.removeAll(owned.toSet()) }
+            }
+        }
+    }
 
     /** Persist intent before handing any irreversible request to the system. */
     suspend fun beginDeletion(uris: List<Uri>) = transaction {
@@ -247,6 +334,7 @@ class RecycleBinManager internal constructor(
                 id = obj.getLong("id"),
                 uri = Uri.parse(obj.getString("uri")),
                 displayName = obj.getString("displayName"),
+                dateAdded = obj.optLong("dateAdded", 0L),
                 dateModified = obj.getLong("dateModified"),
                 size = obj.getLong("size"),
                 width = obj.getInt("width"),
@@ -275,6 +363,7 @@ class RecycleBinManager internal constructor(
                 put("uri", image.uri.toString())
                 put("displayName", image.displayName)
                 put("dateModified", image.dateModified)
+                put("dateAdded", image.dateAdded)
                 put("size", image.size)
                 put("width", image.width)
                 put("height", image.height)
@@ -286,7 +375,19 @@ class RecycleBinManager internal constructor(
             })
         }
         storage.write(array.toString())
+        revision++
     }
+}
+
+/** A late IO completion must not reinsert a row after a new bin write or a permission change. */
+internal inline fun RecycleBinManager.publishRestoreIfCurrent(
+    result: RecycleBinManager.BatchRemoval,
+    isCurrent: () -> Boolean,
+    apply: () -> Unit
+): Boolean {
+    if (result.stale || !isCurrent() || result.revision != revision) return false
+    apply()
+    return true
 }
 
 internal fun ImageFile.isSameRecycleRecord(other: ImageFile): Boolean =

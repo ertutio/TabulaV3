@@ -79,7 +79,7 @@ import org.junit.runner.RunWith
  *     模式现值重选触发 deck 从当前已提交池重取——释放标记后 DeckScreen
  *     site-4/7/8 批次行 id 集 == 47 池集，且第二次点击后必须有site-4（若旧扫描释放后曾提交 2 行覆盖，
  *     重取批/同步批次出现 2 行事件即红灯；池 ≤ batchSize 50 → 整池重取确定
- *     性成立）；logcat 无 TabulaApp "Could not load/reconcile recycle bin"
+ *     性成立）；logcat 无 TabulaApp "Could not load media or reconcile recycle bin"
  *     错误行（CancellationException 原样重抛不落 onError——PR50 语义的设备面）。
  *     **清理状态面**：暂停前已经真实生产写入口建立 组{g1,g2}+断点+已处理
  *     （FPF Phase1 建组模式复制，见下方"建组模式登记"），步骤5 以新
@@ -218,7 +218,7 @@ class StaleScanLateReturnDeviceTest {
     private val POST_RELEASE_REFETCH_MARKER = "stale-post-release-refetch-boundary:"
 
     /** 生产加载-提交失败日志行（loadAndApplyMediaSnapshot onError 路径，TabulaApp tag）。 */
-    private val LOAD_ERROR_LOG = "Could not load/reconcile recycle bin"
+    private val LOAD_ERROR_LOG = "Could not load media or reconcile recycle bin"
 
     /**
      * 消费面动作边界标记：批次断言只认该标记**之后**的 DeckScreen 批次事件
@@ -891,10 +891,10 @@ class StaleScanLateReturnDeviceTest {
                     ui.saveScreenshot("unexpected-deck-marker-missing-after-release")
                     error("释放后 deck 标记必须持续在窗（取消不得重置消费面）")
                 }
-                if (ui.find(root, RECYCLE_ERROR_DIALOG) != null) {
+                if (ui.find(root, RECYCLE_ERROR_DIALOG) != null || ui.find(root, "未能加载照片") != null) {
                     ui.dumpTree("unexpected-recycle-error-dialog")
                     ui.saveScreenshot("unexpected-recycle-error-dialog")
-                    error("释放后不得出现'回收站记录未能读取'对话框（取消不得误报加载失败）")
+                    error("释放后不得出现回收站或照片加载错误（取消不得误报加载失败）")
                 }
                 val face = visibleDisplayNameListOrNull(ctx)
                 if (face != null) {
@@ -931,7 +931,7 @@ class StaleScanLateReturnDeviceTest {
         // batchSize 50 → 整池，随机漫步自清冷却，重取确定性成立）。断言：释放标记
         // 后 site-4/7/8 批次行 id 集均 == 47 池集，且第二次点击标记后必须出现
         // site-4 全池重取事件（无事件/仅动作前日志 = 红灯 fail-closed）。错误面：
-        // TabulaApp "Could not load/reconcile recycle bin" 必须缺席（
+        // TabulaApp "Could not load media or reconcile recycle bin" 必须缺席（
         // CancellationException 原样重抛不落 onError——PR50 语义的设备面）。
         openSettingsFromDeck()
         assertTrue(

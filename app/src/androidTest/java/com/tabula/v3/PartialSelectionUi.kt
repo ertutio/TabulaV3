@@ -43,11 +43,11 @@ internal object PartialSelectionUi {
     val SELECT_PHOTOS_CANDIDATES = listOf(
         "Select photos", "Select photos and videos", "Select photos & videos",
         "Allow limited access", "Select more photos", "仅选择照片", "选择照片和视频", "选择照片"
-    )
+    ).flatMap { listOf(it, it.uppercase()) }.distinct()
 
     /** 系统权限对话框出现的候选文案（用于等待对话框出现）。 */
     val DIALOG_CANDIDATES = SELECT_PHOTOS_CANDIDATES + listOf(
-        "Allow all", "Don't allow", "全部允许", "不允许"
+        "Allow all", "ALLOW ALL", "Don't allow", "DON’T ALLOW", "全部允许", "不允许"
     )
 
     /** 首次 UiAutomation 获取是否已上报（仅诊断用）。 */
@@ -407,7 +407,7 @@ internal object PartialSelectionUi {
      * 抛出（选择器大概率已关——树滞后/窗口已切，不盲点）。
      */
     private fun locateAndTapConfirm(): String {
-        val regex = Regex("^(Add|添加|完成|Done|Confirm|确认|Allow)([ ]?[（(]?\\d+[)）]?)?$")
+        val regex = Regex("^(Add|添加|完成|Done|Confirm|确认|Allow)([ ]?[（(]?\\d+[)）]?)?$", RegexOption.IGNORE_CASE)
         val a11yDeadline = SystemClock.uptimeMillis() + 8000
         while (SystemClock.uptimeMillis() < a11yDeadline) {
             val matches = mutableListOf<AccessibilityNodeInfo>()
@@ -583,7 +583,7 @@ internal object PartialSelectionUi {
      * "Settings"，run 42492426169 树 dump 实证：点行仅切模式不开选择器，
      * 改选须经此入口）。应用已处 PARTIAL 时该入口即活。
      */
-    val SETTINGS_SELECTION_GEAR_DESC = "Settings"
+    private val selectionActions = listOf("Edit selected photos for this app", "Settings")
 
     /**
      * 改选路径（裁决 (c)：ACTION_PICK_IMAGES 确认不更新持久 user-selected 集，
@@ -711,6 +711,8 @@ internal object PartialSelectionUi {
             }
             SystemClock.sleep(200)
         }
+        dumpTree("missing-marker-$tag")
+        saveScreenshot("missing-marker-$tag")
         return false
     }
 
@@ -718,7 +720,7 @@ internal object PartialSelectionUi {
     fun tapSettingsSelectionGear(timeoutMs: Long = 15000) {
         val deadline = SystemClock.uptimeMillis() + timeoutMs
         while (SystemClock.uptimeMillis() < deadline) {
-            val gear = find(ins.uiAutomation.rootInActiveWindow, SETTINGS_SELECTION_GEAR_DESC)
+            val gear = findDialogAction(ins.uiAutomation.rootInActiveWindow, selectionActions)
             if (gear != null) {
                 val bounds = Rect().also { gear.getBoundsInScreen(it) }
                 if (!bounds.isEmpty) {
@@ -730,7 +732,7 @@ internal object PartialSelectionUi {
         }
         dumpTree("missing-settings-gear")
         saveScreenshot("missing-settings-gear")
-        error("settings selection gear (desc=) not found")
+        error("settings selection action not found: $selectionActions")
     }
 
     /**

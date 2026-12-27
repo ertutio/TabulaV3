@@ -25,7 +25,7 @@ import com.tabula.v3.ui.components.LocalLiquidGlassBackdrop
  * 调用方据此渲染接入前的原始按钮——画面与接入前逐像素一致，而不是"少画一层"。
  *
  * @param photo 已经解码好的照片；null 表示来源不可用（图被删、解码失败、尚未加载）
- * @param liquidGlassEnabled 液态玻璃实验室开关（生产入口的 Android 15+ 判定由调用方保证）
+ * @param liquidGlassEnabled 液态玻璃风格选择（生产入口的 Android 15+ 判定由调用方保证）
  * @param scrimHeightPx 顶部渐变遮罩高度；必须与屏幕上的遮罩用同一套数值，
  *        否则采样层会采到"没被压暗的照片"，比周围亮一截
  * @param background 照片之外的底色（默认黑，与全屏查看器的既有底一致）
