@@ -325,6 +325,38 @@ class CloudRestoreUiTest {
         assertTrue(RecycleBinManager(ctx).loadRecycleBin().isEmpty())
     }
 
+    @Test fun clearRetiresOnlyConfirmedMissingRecords(): Unit = runBlocking {
+        check(trash.loadRecycleBin().isEmpty() && trash.pendingDeletionUris().isEmpty())
+        val missing = photo(bucket)
+        val changed = photo(bucket)
+        val anchor = photo("CloudAnchor" + UUID.randomUUID().toString().take(8))
+        val rows = LocalImageRepository(ctx).getAllImages()
+        val original = rows.single { it.id == missing.id }
+        val other = rows.single { it.id == changed.id }
+        check(original.uri == primaryItem(missing.uri) && original.volumeName == MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        // A stale receipt for a still-visible file must never authorize deletion.
+        val receipts = listOf(original, other.copy(size = other.size + 1))
+        photos.addAll(receipts)
+        trash.addAllToRecycleBin(receipts)
+        fixtures.removeFixture(fixtureRows.single { it.id == missing.id })
+        activity = ins.startActivitySync(Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        waitFor("图库")
+        gesture("回收站")
+        waitFor("2 项待处理")
+        gesture("清空")
+        waitFor("清空回收站")
+        val dialog = ins.uiAutomation.rootInActiveWindow
+        check(dialog.packageName?.toString() == ctx.packageName)
+        var button = dialog.findAccessibilityNodeInfosByText("清空").single { it.text?.toString() == "清空" }
+        while (!button.isClickable) button = requireNotNull(button.parent)
+        check(button.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        waitFor("1 项待处理")
+        val persisted = RecycleBinManager(ctx)
+        assertEquals(listOf(other.uri), persisted.loadRecycleBin().map { it.uri })
+        assertTrue(persisted.pendingDeletionUris().isEmpty())
+        assertTrue(present(other.uri) && present(anchor.uri))
+    }
+
     @After fun cleanup() = runBlocking {
         if (!probeAllowed) return@runBlocking
         activity?.let { current ->

@@ -8,7 +8,7 @@ on:
       restore_only:
         type: boolean
         default: false
-        description: 'Run manual restore UI with normal, unknown and system-trashed images on API 36'
+        description: 'Run restore and stale recycle record UI checks on API 36'
 
 permissions:
   contents: read
@@ -57,7 +57,7 @@ jobs:
             timeout 420s adb shell am instrument -w -r -e allowSyntheticMediaProbe true -e class com.tabula.v3.CloudRestoreUiTest com.tabula.v3.recyclebin.test.test/androidx.test.runner.AndroidJUnitRunner > artifacts/restore.txt
             cat artifacts/restore.txt
             adb logcat -d -s CloudUiFailure AndroidRuntime > artifacts/diagnostics.txt
-            grep -Fx 'OK (4 tests)' artifacts/restore.txt
+            grep -Fx 'OK (5 tests)' artifacts/restore.txt
       - uses: ./.github/actions/robolectric
         if: ${{ !inputs.restore_only }}
       - name: Run all functional tests and build release

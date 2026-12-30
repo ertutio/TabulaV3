@@ -81,18 +81,74 @@ internal suspend fun reconcileRecycleBinDeletion(
 
 /** Compare the persisted version. Older receipts lack DATE_ADDED and may use
  * the aggregate URI. The provider must still identify one unambiguous row. */
-internal fun matchesRecycleSelection(
-    selected: List<ImageFile>,
-    visible: Map<String, ImageFile>
-): Boolean = selected.isNotEmpty() && selected.size == visible.size && selected.all { receipt ->
-    val row = visible[receipt.mediaIdentityKey()] ?: return@all false
+private fun matchesRecycleRow(receipt: ImageFile, row: ImageFile): Boolean {
     val knownVolume = receipt.volumeName
-    row.volumeName != null && (knownVolume == null || knownVolume == row.volumeName) &&
+    return row.volumeName != null && (knownVolume == null || knownVolume == row.volumeName) &&
         (receipt.uri == row.uri || isAggregateMediaUri(receipt.uri)) &&
         (receipt.dateAdded == 0L || receipt.dateAdded == row.dateAdded) &&
         (receipt.relativePath == null || receipt.relativePath == row.relativePath) &&
         receipt.copy(uri = row.uri, volumeName = row.volumeName, relativePath = row.relativePath,
             deletedAt = 0L, dateAdded = row.dateAdded) == row
+}
+
+internal fun matchesRecycleSelection(
+    selected: List<ImageFile>,
+    visible: Map<String, ImageFile>
+): Boolean = selected.isNotEmpty() && selected.size == visible.size && selected.all { receipt ->
+    visible[receipt.mediaIdentityKey()]?.let { matchesRecycleRow(receipt, it) } == true
+}
+
+/** A missing gallery row alone can also mean a trashed, pending or inaccessible photo.
+ * Only an independent, volume-specific absence check may retire a receipt locally. */
+private suspend fun prepareRecycleBatch(
+    batch: List<Uri>,
+    snapshot: List<ImageFile>,
+    manager: RecycleBinManager,
+    resolveVolume: suspend (Uri) -> String?,
+    verify: suspend (List<Uri>) -> DeletionVerification,
+    visibleRows: suspend (List<ImageFile>) -> Map<String, ImageFile>,
+    fullAccessRevision: () -> Int?,
+    onMissing: (List<ImageFile>) -> Unit
+): List<Uri> {
+    if (batch.isEmpty()) return emptyList()
+    // A system confirmation may refresh access between batches. Require one
+    // uninterrupted full-access revision only for this batch's absence check.
+    val revision = fullAccessRevision()
+    val live = manager.loadRecycleBin()
+    val (confirmed, _) = partitionByConfirmedIdentity(batch, live, resolveVolume)
+    val selected = snapshot.groupBy { it.uri }
+    val current = live.groupBy { it.uri }
+    val identityCounts = live.groupingBy { it.mediaIdentityKey() }.eachCount()
+    val candidates = confirmed.mapNotNull { uri ->
+        val receipt = selected[uri]?.singleOrNull() ?: return@mapNotNull null
+        receipt.takeIf {
+            identityCounts[it.mediaIdentityKey()] == 1 && current[uri]?.singleOrNull()?.isSameRecycleRecord(it) == true
+        }
+    }
+    if (candidates.isEmpty()) return emptyList()
+    val visible = visibleRows(candidates)
+    val invisible = candidates.filter { receipt ->
+        receipt.mediaIdentityKey() !in visible &&
+            !receipt.volumeName.isNullOrBlank() && !isAggregateMediaUri(receipt.uri) &&
+            receipt.uri == imageItemUri(receipt.volumeName, receipt.id)
+    }
+    if (invisible.isNotEmpty() && revision != null && fullAccessRevision() == revision) {
+        val presence = verify(invisible.map { it.uri })
+        val missing = invisible.filter { receipt ->
+            receipt.uri in presence.deleted && receipt.uri !in presence.unknown && receipt.uri !in presence.existing
+        }
+        // The restore transaction rechecks pending ownership and the exact recycle
+        // receipt under the write lock. Never report a rejected/stale removal.
+        if (missing.isNotEmpty()) {
+            val dropped = manager.removeBatchRecords(emptyList(), missing) {
+                fullAccessRevision() == revision
+            }.missing
+            if (dropped.isNotEmpty()) onMissing(dropped)
+        }
+    }
+    return candidates.filter { receipt ->
+        visible[receipt.mediaIdentityKey()]?.let { matchesRecycleRow(receipt, it) } == true
+    }.map { it.uri }
 }
 
 /** Shared by the recycle-bin UI and recovery regression tests. */
@@ -106,24 +162,43 @@ internal suspend fun deleteRecycleBinSelection(
     onRecovered: suspend (DeletionVerification) -> Unit = {},
     selectedRecords: List<ImageFile>? = null,
     verifySelection: suspend (List<ImageFile>) -> Boolean = { true },
+    visibleRows: (suspend (List<ImageFile>) -> Map<String, ImageFile>)? = null,
+    fullAccessRevision: () -> Int? = { null },
+    onMissing: (List<ImageFile>) -> Unit = {},
     onDeleted: suspend (Set<Uri>) -> Unit = {}
 ): BatchDeleteSummary<Uri> {
     // Capture the selection before recovery and hold it across prompts and splits.
     val snapshot = selectedRecords ?: manager.loadRecycleBin()
     val recovered = reconcileRecycleBinDeletion(manager, resolveVolume, verify)
     onRecovered(recovered)
+    val dropped = mutableSetOf<Uri>()
+    val excluded = mutableSetOf<Uri>()
     // A pending UNKNOWN has an unresolved earlier request. Only reconciliation may
     // release it; another request could also clear its journal on error or denial.
     val summary = deleteInBatches(
         items = uris.filterNot { it in recovered.deleted || it in recovered.unknown },
         deleteBatch = { batch ->
-            deleteRecycleBinBatch(batch, manager, request, permission, verify, resolveVolume,
-                snapshot, verifySelection)
+            val ready = if (visibleRows == null) batch else {
+                // Splitting an invalid Android request must not retry omitted records.
+                val candidates = prepareRecycleBatch(batch - excluded, snapshot, manager,
+                    resolveVolume, verify, visibleRows, fullAccessRevision) { removed ->
+                    dropped.addAll(removed.map { it.uri })
+                    onMissing(removed)
+                }
+                excluded.addAll(batch - candidates.toSet())
+                candidates
+            }
+            if (ready.isEmpty()) BatchDeleteResult.Completed(emptySet())
+            else deleteRecycleBinBatch(ready, manager, request, permission, verify, resolveVolume,
+                snapshot) { receipts ->
+                verifySelection(receipts) && (visibleRows == null ||
+                    matchesRecycleSelection(receipts, visibleRows(receipts)))
+            }
         },
         onDeleted = onDeleted
     )
     // Report only selected unresolved items, rather than every historical UNKNOWN.
-    return summary.copy(remaining = summary.remaining + uris.toSet().intersect(recovered.unknown))
+    return summary.copy(remaining = (summary.remaining - dropped) + uris.toSet().intersect(recovered.unknown))
 }
 
 internal suspend fun deleteRecycleBinBatch(
