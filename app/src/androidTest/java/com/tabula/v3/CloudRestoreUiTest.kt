@@ -95,10 +95,11 @@ class CloudRestoreUiTest {
         logMediaIdentity(uri, "insert-published")
         return image
     }
-    private fun find(node: AccessibilityNodeInfo?, text: String): AccessibilityNodeInfo? {
+    private fun find(node: AccessibilityNodeInfo?, text: String, exact: Boolean = false): AccessibilityNodeInfo? {
         if (node == null) return null
-        if (node.isVisibleToUser && (node.text?.toString()?.contains(text) == true || node.contentDescription?.toString()?.contains(text) == true)) return node
-        for (i in 0 until node.childCount) find(node.getChild(i), text)?.let { return it }
+        fun matches(value: CharSequence?) = if (exact) value?.toString() == text else value?.contains(text) == true
+        if (node.isVisibleToUser && (matches(node.text) || matches(node.contentDescription))) return node
+        for (i in 0 until node.childCount) find(node.getChild(i), text, exact)?.let { return it }
         return null
     }
     private fun captureUiFailure(label: String) {
@@ -124,10 +125,10 @@ class CloudRestoreUiTest {
             }
         } catch (e: Exception) { Log.e("CloudUiFailure", "Could not capture UI evidence", e) }
     }
-    private fun waitFor(text: String): AccessibilityNodeInfo {
+    private fun waitFor(text: String, exact: Boolean = false): AccessibilityNodeInfo {
         val end = SystemClock.uptimeMillis() + 20000
         while (SystemClock.uptimeMillis() < end) {
-            find(ins.uiAutomation.rootInActiveWindow, text)?.let { return it }
+            find(ins.uiAutomation.rootInActiveWindow, text, exact)?.let { return it }
             SystemClock.sleep(100)
         }
         captureUiFailure(text)
@@ -345,9 +346,8 @@ class CloudRestoreUiTest {
         waitFor("2 项待处理")
         gesture("清空")
         waitFor("清空回收站")
-        val dialog = ins.uiAutomation.rootInActiveWindow
-        check(dialog.packageName?.toString() == ctx.packageName)
-        var button = dialog.findAccessibilityNodeInfosByText("清空").single { it.text?.toString() == "清空" }
+        var button = waitFor("清空", exact = true)
+        check(button.packageName?.toString() == ctx.packageName)
         while (!button.isClickable) button = requireNotNull(button.parent)
         check(button.performAction(AccessibilityNodeInfo.ACTION_CLICK))
         waitFor("1 项待处理")
