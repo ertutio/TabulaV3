@@ -95,7 +95,7 @@ class FreezeDataTest {
 
     @Test
     fun verify() = runBlocking {
-        assertEquals(27, BuildConfig.VERSION_CODE)
+        assertEquals(28, BuildConfig.VERSION_CODE)
         val expected = JSONObject(state.readText())
         albums.initialize() // Load the persisted source ledger in this new process, as MainActivity does.
         assertEquals(expected.getString("media"), snapshot(gallery.getAllImages()))
@@ -119,7 +119,7 @@ class FreezeDataTest {
             check(gallery.loadAllData().allImages.any { it.uri == recycled.uri })
             assertEquals(expected.getString("media"), snapshot(gallery.getAllImages()))
             verifyAlbumState(expected)
-            println("freeze-data verify version=27 originals=53 copies=1 records=0 restoredViaUi=true")
+            println("freeze-data verify version=28 originals=53 copies=1 records=0 restoredViaUi=true")
         } finally {
             ins.runOnMainSync { activity.finish() }
         }

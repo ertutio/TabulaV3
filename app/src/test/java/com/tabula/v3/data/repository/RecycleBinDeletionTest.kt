@@ -22,6 +22,150 @@ class RecycleBinDeletionTest {
         volumeName = "external_primary"
     )
 
+    @Test fun mixedCleanupOnlyRequestsCurrentPhotosAndRetiresConfirmedAbsencesAcrossPrompts() = runBlocking {
+        val records = MemoryRecycleBinStorage()
+        val journal = MemoryRecycleBinStorage()
+        val manager = RecycleBinManager(records, journal)
+        val photos = (1L..102L).map { id ->
+            if (id == 5L) fixturePhoto(id).copy(volumeName = "external_primary") else volumePhoto(id)
+        }
+        val receipts = manager.addBatchToRecycleBin(photos).added
+        val missing = receipts.filter { it.id == 1L || it.id == 101L }
+        val hidden = receipts[1] // system trash or pending media
+        val unknown = receipts[2]
+        val changed = receipts[3]
+        val ambiguous = receipts[4] // unresolved legacy aggregate URI
+        val keep = listOf(hidden, unknown, changed, ambiguous)
+        val valid = receipts - missing.toSet() - keep.toSet()
+        val requests = mutableListOf<List<Uri>>()
+        val removed = mutableListOf<Long>()
+        var revision = 1
+        var pending = emptyList<Uri>()
+        val result = deleteRecycleBinSelection(
+            receipts.map { it.uri }, manager,
+            selectedRecords = receipts,
+            fullAccessRevision = { revision },
+            visibleRows = { batch ->
+                assertFalse(ambiguous in batch)
+                batch.filter { it in valid || it == changed }.associate {
+                    it.mediaIdentityKey() to it.copy(deletedAt = 0, size = if (it == changed) 999 else it.size)
+                }
+            },
+            verifySelection = { batch ->
+                assertTrue(batch.all { it in valid })
+                true
+            },
+            request = { batch ->
+                assertEquals(batch, manager.pendingDeletionUris())
+                requests += batch
+                pending = batch
+                permissionNeeded(batch)
+            },
+            permission = { revision++; true },
+            verify = { batch ->
+                if (batch == pending) {
+                    pending = emptyList()
+                    DeletionVerification(batch.toSet(), emptySet(), emptySet())
+                } else {
+                    assertTrue(batch.all { it in listOf(hidden.uri, unknown.uri) || it in missing.map { row -> row.uri } })
+                    DeletionVerification(batch.intersect(missing.map { it.uri }.toSet()),
+                        batch.intersect(setOf(hidden.uri)), batch.intersect(setOf(unknown.uri)))
+                }
+            },
+            onMissing = { batch -> removed.addAll(batch.map { it.id }) }
+        )
+        assertEquals(listOf(1L, 101L), removed)
+        assertEquals(listOf(95, 1), requests.map { it.size })
+        assertEquals(valid.map { it.uri }, requests.flatten())
+        assertEquals(requests.flatten().toSet(), result.deleted)
+        assertEquals(keep.map { it.uri }.toSet(), result.remaining)
+        val reopened = RecycleBinManager(records, journal)
+        assertEquals(keep, reopened.loadRecycleBin())
+        assertTrue(reopened.pendingDeletionUris().isEmpty())
+    }
+
+    @Test fun missingCleanupCannotDiscardARecycledAgainOrPendingReceiptOrUseStaleAccess() = runBlocking {
+        for (race in listOf("recycled", "pending", "access", "partial", "none")) {
+            val records = MemoryRecycleBinStorage()
+            val journal = MemoryRecycleBinStorage()
+            val manager = RecycleBinManager(records, journal)
+            val photo = volumePhoto(1)
+            val receipt = manager.addBatchToRecycleBin(listOf(photo)).added.single()
+            var current = receipt
+            var revision: Int? = if (race == "partial") null else 1
+            var removed = 0
+            val result = deleteRecycleBinSelection(
+                listOf(receipt.uri), manager,
+                selectedRecords = listOf(receipt),
+                fullAccessRevision = { revision },
+                visibleRows = { emptyMap() },
+                request = { error("Invisible rows cannot trigger deletion") },
+                permission = { error("No prompt for a missing record") },
+                verify = { batch ->
+                    when (race) {
+                        "recycled" -> {
+                            manager.removeBatchRecords(listOf(receipt), emptyList())
+                            current = manager.addBatchToRecycleBin(listOf(photo)).added.single()
+                        }
+                        "pending" -> manager.beginDeletion(batch)
+                        "access" -> revision = 2
+                        "partial" -> error("Cannot confirm missing with partial access")
+                    }
+                    DeletionVerification(batch.toSet(), emptySet(), emptySet())
+                },
+                onMissing = { removed += it.size },
+                onDeleted = { error("No physical deletion occurred") }
+            )
+            val reopened = RecycleBinManager(records, journal)
+            assertEquals(if (race == "none") 1 else 0, removed)
+            assertEquals(if (race == "none") emptyList() else listOf(current), reopened.loadRecycleBin())
+            assertEquals(if (race == "none") emptySet() else setOf(receipt.uri), result.remaining)
+            assertEquals(if (race == "pending") listOf(receipt.uri) else emptyList(), reopened.pendingDeletionUris())
+            assertTrue(result.deleted.isEmpty())
+        }
+    }
+
+    @Test fun missingCleanupDoesNotBypassDuplicateOrFinalMediaCheckOrReportDeniedPhotos() = runBlocking {
+        for (stop in listOf("duplicate", "changed", "denied", "save")) {
+            val records = MemoryRecycleBinStorage()
+            val journal = MemoryRecycleBinStorage()
+            val manager = RecycleBinManager(records, journal)
+            val receipts = manager.addBatchToRecycleBin(listOf(volumePhoto(1), volumePhoto(2))).added
+            val (missing, valid) = receipts
+            var retired = false
+            records.failWrite = stop == "save"
+            try {
+                val result = deleteRecycleBinSelection(
+                    receipts.map { it.uri }, manager,
+                    selectedRecords = receipts,
+                    fullAccessRevision = { 1 },
+                    visibleRows = {
+                        val row = valid.copy(deletedAt = 0, size = if (retired && stop == "changed") 999 else valid.size)
+                        mapOf(valid.mediaIdentityKey() to row)
+                    },
+                    verifySelection = { assertEquals(listOf(valid), it); stop != "duplicate" },
+                    request = { assertEquals("denied", stop); permissionNeeded(it) },
+                    permission = { false },
+                    verify = {
+                        assertEquals(listOf(missing.uri), it)
+                        DeletionVerification(it.toSet(), emptySet(), emptySet())
+                    },
+                    onMissing = { assertEquals(listOf(missing), it); retired = true }
+                )
+                assertTrue(retired)
+                assertEquals(stop == "denied", result.cancelled)
+                assertEquals(setOf(valid.uri), result.remaining)
+                assertTrue(result.deleted.isEmpty())
+            } catch (e: RecycleBinPersistenceException) {
+                assertEquals("save", stop)
+                assertFalse(retired)
+            }
+            val reopened = RecycleBinManager(records, journal)
+            assertEquals(if (stop == "save") receipts else listOf(valid), reopened.loadRecycleBin())
+            assertTrue(reopened.pendingDeletionUris().isEmpty())
+        }
+    }
+
     @Test fun activePermissionClaimSurvivesRecoveryAndApprovalDeletesOnlyOnce() = runBlocking {
         assertPermissionClaimSurvivesRecovery(approved = true)
     }

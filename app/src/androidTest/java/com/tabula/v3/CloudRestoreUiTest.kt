@@ -95,10 +95,11 @@ class CloudRestoreUiTest {
         logMediaIdentity(uri, "insert-published")
         return image
     }
-    private fun find(node: AccessibilityNodeInfo?, text: String): AccessibilityNodeInfo? {
+    private fun find(node: AccessibilityNodeInfo?, text: String, exact: Boolean = false): AccessibilityNodeInfo? {
         if (node == null) return null
-        if (node.isVisibleToUser && (node.text?.toString()?.contains(text) == true || node.contentDescription?.toString()?.contains(text) == true)) return node
-        for (i in 0 until node.childCount) find(node.getChild(i), text)?.let { return it }
+        fun matches(value: CharSequence?) = if (exact) value?.toString() == text else value?.contains(text) == true
+        if (node.isVisibleToUser && (matches(node.text) || matches(node.contentDescription))) return node
+        for (i in 0 until node.childCount) find(node.getChild(i), text, exact)?.let { return it }
         return null
     }
     private fun captureUiFailure(label: String) {
@@ -124,10 +125,10 @@ class CloudRestoreUiTest {
             }
         } catch (e: Exception) { Log.e("CloudUiFailure", "Could not capture UI evidence", e) }
     }
-    private fun waitFor(text: String): AccessibilityNodeInfo {
+    private fun waitFor(text: String, exact: Boolean = false): AccessibilityNodeInfo {
         val end = SystemClock.uptimeMillis() + 20000
         while (SystemClock.uptimeMillis() < end) {
-            find(ins.uiAutomation.rootInActiveWindow, text)?.let { return it }
+            find(ins.uiAutomation.rootInActiveWindow, text, exact)?.let { return it }
             SystemClock.sleep(100)
         }
         captureUiFailure(text)
@@ -323,6 +324,37 @@ class CloudRestoreUiTest {
         gesture("恢复")
         awaitAlbum(2, setOf(visible.id, hidden.id))
         assertTrue(RecycleBinManager(ctx).loadRecycleBin().isEmpty())
+    }
+
+    @Test fun clearRetiresOnlyConfirmedMissingRecords(): Unit = runBlocking {
+        check(trash.loadRecycleBin().isEmpty() && trash.pendingDeletionUris().isEmpty())
+        val missing = photo(bucket)
+        val changed = photo(bucket)
+        val anchor = photo("CloudAnchor" + UUID.randomUUID().toString().take(8))
+        val rows = LocalImageRepository(ctx).getAllImages()
+        val original = rows.single { it.id == missing.id }
+        val other = rows.single { it.id == changed.id }
+        check(original.uri == primaryItem(missing.uri) && original.volumeName == MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        // A stale receipt for a still-visible file must never authorize deletion.
+        val receipts = listOf(original, other.copy(size = other.size + 1))
+        photos.addAll(receipts)
+        trash.addAllToRecycleBin(receipts)
+        fixtures.removeFixture(fixtureRows.single { it.id == missing.id })
+        activity = ins.startActivitySync(Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        waitFor("图库")
+        gesture("回收站")
+        waitFor("2 项待处理")
+        gesture("清空")
+        waitFor("清空回收站")
+        var button = waitFor("清空", exact = true)
+        check(button.packageName?.toString() == ctx.packageName)
+        while (!button.isClickable) button = requireNotNull(button.parent)
+        check(button.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        waitFor("1 项待处理")
+        val persisted = RecycleBinManager(ctx)
+        assertEquals(listOf(other.uri), persisted.loadRecycleBin().map { it.uri })
+        assertTrue(persisted.pendingDeletionUris().isEmpty())
+        assertTrue(present(other.uri) && present(anchor.uri))
     }
 
     @After fun cleanup() = runBlocking {

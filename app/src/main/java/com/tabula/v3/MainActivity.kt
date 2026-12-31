@@ -755,6 +755,7 @@ private fun TabulaApp(
     }
 
     val mediaIsCurrent by rememberUpdatedState(isMediaSnapshotCurrent)
+    val latestMediaRevision by rememberUpdatedState(mediaAccessRevision)
     var appliedMediaRevision by remember { mutableIntStateOf(-1) }
     val enteringCleanup by rememberUpdatedState(pendingShortcut != null)
     val cleanup = remember(scope, intentRuntime, preferences) {
@@ -1393,14 +1394,25 @@ private fun TabulaApp(
                 }
 
                 var recoveredCount = 0
+                var missingCount = 0
                 val summary = deleteRecycleBinSelection(
                     snapshot.map { it.uri }, recycleBinManager,
                     selectedRecords = snapshot,
+                    visibleRows = LocalImageRepository(context)::visibleRestoreRows,
+                    fullAccessRevision = {
+                        latestMediaRevision.takeIf {
+                            mediaLoadActive() && hasFullLibraryAccess() && mediaIsCurrent(it)
+                        }
+                    },
+                    onMissing = { removed ->
+                        missingCount += removed.size
+                        deletedImages = deletedImages.filterNot { row ->
+                            removed.any { it.isSameRecycleRecord(row) }
+                        }
+                    },
                     verifySelection = { receipts ->
-                        val visible = LocalImageRepository(context).visibleRestoreRows(receipts)
-                        com.tabula.v3.data.repository.matchesRecycleSelection(receipts, visible) &&
-                            (receipts.size == snapshot.size ||
-                                reverifyDuplicatesBeforeDeletion(receipts, evidenceSnapshot))
+                        receipts.size == snapshot.size ||
+                            reverifyDuplicatesBeforeDeletion(receipts, evidenceSnapshot)
                     },
                     request = fileOperationManager::deleteImages,
                     resolveVolume = { resolveMediaVolumeName(context, it) },
@@ -1413,7 +1425,7 @@ private fun TabulaApp(
                     },
                     verify = fileOperationManager::verifyDeletionState,
                     onRecovered = { recovered ->
-                        recoveredCount = recovered.deleted.size
+                        recoveredCount = snapshot.count { it.uri in recovered.deleted }
                         removeConfirmedFromState(recovered.deleted)
                         if (recovered.unknown.isNotEmpty()) {
                             Toast.makeText(context, "上次删除尚有无法核对的照片，已保留；其余照片将继续处理", Toast.LENGTH_LONG).show()
@@ -1421,14 +1433,17 @@ private fun TabulaApp(
                     },
                     onDeleted = { removeConfirmedFromState(it) }
                 )
-                val processed = summary.deleted.size + recoveredCount
-                val message = when {
-                    summary.cancelled -> "已取消，已处理 ${processed} 张，剩余 ${summary.remaining.size} 张"
-                    summary.error != null -> "已处理 ${processed} 张，剩余 ${summary.remaining.size} 张；${summary.error}"
-                    summary.remaining.isEmpty() -> "已处理 ${processed} 张照片"
-                    else -> "已处理 ${processed} 张，${summary.remaining.size} 张未能删除，请重试"
+                val remaining = snapshot.count { it.uri in summary.remaining }
+                val message = buildList {
+                    if (summary.cancelled) add("已取消")
+                    if (summary.deleted.isNotEmpty()) add("已删除 ${summary.deleted.size} 张照片")
+                    if (missingCount > 0) add("已清理 ${missingCount} 条原图缺失的记录")
+                    if (recoveredCount > 0) add("已核对上次删除的 ${recoveredCount} 张照片")
+                    if (remaining > 0) add("已保留 ${remaining} 条记录")
+                    if (summary.error != null) add(summary.error)
+                    else if (!summary.cancelled && remaining > 0) add("请检查照片是否有变动、访问权限和存储卷")
                 }
-                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                Toast.makeText(context, message.joinToString("，"), Toast.LENGTH_LONG).show()
             } catch (e: CancellationException) {
                 throw e // Recovery queries the journal instead of re-deleting.
             } catch (e: RecycleBinCommitException) {
